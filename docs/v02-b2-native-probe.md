@@ -1,0 +1,21 @@
+# B2: restore the original correlated native observation protocol
+
+Source: RelaySelf Draft #1080, exact head
+`d8d7f1d9337d4a4e1937009ce9230f386f0e4716`.
+The older MOVE issuer uses a single native session, strictly increasing
+sequence numbers and a unique probe request ID. An unsolicited observation
+is not a substitute for a start/STOP readback.
+
+This slice ports only the B2 read-only probe wire contract from that head:
+`observe` optionally carries a request ID, the bridge accepts it once per
+native session and echoes it only on the corresponding `probe` observation.
+Ordinary push and uncorrelated probe formats remain compatible. IDs are
+bounded ASCII in both languages. This does not enable MOVE, reserve a WAL
+row, authorize an effect, or claim that a correlated probe proves settling.
+
+The legacy `PhysicalActionJournal` and `PhysicalIssueAdmission` with verified
+canonical MOVE source/proof requirements are not present on current main.
+The bounded DEV issuer uses a single explicitly provisioned ledger only
+for an isolated fresh owner (see [MOVE](v02-b2-move-transaction.md)). Never
+open it alongside an existing owner or migrate an unresolved physical
+journal. A fresh probe alone never clears an unresolved effect.

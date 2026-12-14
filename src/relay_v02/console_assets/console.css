@@ -22,3 +22,20 @@ pre{font:14px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anyw
 #prompt,#soul{margin-top:1rem}
 [hidden]{display:none!important}
 @media(max-width:700px){body{display:block;padding-bottom:4.5rem}header{align-items:flex-start}.live small{flex-basis:100%;text-align:right}nav{position:fixed;bottom:0;left:0;right:0;background:var(--bg);padding:.45rem;display:grid;grid-template-columns:repeat(5,1fr);border-top:1px solid var(--line);z-index:1}nav button{padding:.4rem}}
+
+#login{max-width:28rem} #login label{display:block} #password{display:block;width:100%;margin:.45rem 0 .8rem;padding:.55rem;font:inherit} #auth-message{color:var(--muted)}
+
+#paper-chat{grid-column:3;grid-row:2;min-width:0;padding:1.25rem;display:flex;flex-direction:column;gap:.65rem;border-left:1px solid var(--line);background:var(--panel)}
+body:has(#paper-chat:not([hidden])){grid-template-columns:12rem minmax(0,1fr) minmax(18rem,25rem)}
+#paper-chat h2{font-size:1.15rem}
+.chat-heading,.chat-compose{display:flex;align-items:center;justify-content:space-between;gap:.55rem}
+#chat-text{font:inherit;min-width:0;width:100%;padding:.6rem;border:1px solid var(--line);border-radius:.4rem}
+#chat-log{padding:.75rem;background:var(--bg);border-radius:.5rem;min-height:8rem;max-height:42vh;overflow-y:auto;line-height:1.85;font:inherit}
+#chat-source,#chat-form label{font-size:.9rem;color:var(--muted)}
+#chat-send{white-space:nowrap;color:var(--accent)}
+#chat-result{margin:0;overflow-wrap:anywhere}
+@media(max-width:1000px){
+  body:has(#paper-chat:not([hidden])){grid-template-columns:12rem minmax(0,1fr)}
+  #paper-chat{position:fixed;inset:0 0 0 auto;z-index:4;width:min(100%,26rem);overflow:auto;padding:1.25rem 1rem max(1rem,env(safe-area-inset-bottom))}
+  #chat-log{flex:1;max-height:none;min-height:6rem}
+}

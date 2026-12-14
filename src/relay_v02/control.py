@@ -5,7 +5,6 @@ import json
 import os
 import stat
 from contextlib import asynccontextmanager
-from dataclasses import asdict
 from pathlib import Path
 
 from .persistence import joined_io
@@ -122,8 +121,10 @@ def inspect(session, target, options):
         summary = dict(
             body=execution.capability.current(),
             active=list(execution.active()),
-            goals=[asdict(goal) for goal in execution.capability.goals.values()],
-            operations=sorted(session.supported_operations),
+            goals=[goal.view() for goal in execution.capability.goals.values()],
+            operations=sorted(execution.capability.operations),
+            body_available=p.body_available,
+            body_epoch=p.body_epoch,
             perception_sequence=p.sequence,
             cognition=cognition.phase,
             save=save,
@@ -144,9 +145,11 @@ def inspect(session, target, options):
         return dict(
             phase=cognition.phase,
             latest=decision,
+            latest_think=cognition.latest_think,
+            wait_timeouts=cognition.wait_timeouts,
             active=list(execution.active()),
             reflex_active=bool(session.reflex.running and not session.reflex.running.done()),
-            goals=[asdict(goal) for goal in execution.capability.goals.values()],
+            goals=[goal.view() for goal in execution.capability.goals.values()],
         )
     if target == "timeline":
         after = options.get("after")

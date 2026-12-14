@@ -16,7 +16,7 @@ class Memory:
         self.dropped = 0
 
     def accept(self, event):
-        if event["event_type"] == "RUN_ENDED":
+        if event["event_type"] in ("RUN_ENDED", "BODY_DIED", "BODY_RESTORED"):
             try:
                 self.queue.put_nowait(event)
             except asyncio.QueueFull:

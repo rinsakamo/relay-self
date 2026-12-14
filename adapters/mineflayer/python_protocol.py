@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Union
@@ -21,6 +23,7 @@ _OBSERVATION_KINDS = frozenset(
         "time",
         "inventory",
         "entities",
+        "entity_renewed",
         "move",
         "forcedMove",
         "probe",
@@ -54,6 +57,8 @@ class MineflayerLaunchConfig:
     port: int = 25565
     username: str = "RelaySelf"
     version: str | None = None
+    chat: str = "off"
+    move: str = "off"
 
     def __post_init__(self) -> None:
         _require_text("host", self.host)
@@ -61,6 +66,21 @@ class MineflayerLaunchConfig:
         _require_text("username", self.username)
         if self.version is not None:
             _require_text("version", self.version)
+        if self.chat != "off" and (
+            self.chat not in ("receive", "reply_public")
+            or self.host != "127.0.0.1"
+            or self.port == 25565
+            or self.version != "1.21.8"
+        ):
+            raise MineflayerAdapterProtocolError("chat requires an isolated supported DEV world")
+
+        if self.move != "off" and (
+            self.move != "adjacent_once"
+            or self.host != "127.0.0.1"
+            or self.port == 25565
+            or self.version != "1.21.8"
+        ):
+            raise MineflayerAdapterProtocolError("adjacent_once requires isolated DEV")
 
     def argv(
         self,
@@ -83,6 +103,10 @@ class MineflayerLaunchConfig:
         ]
         if self.version is not None:
             values.extend(["--version", self.version])
+        if self.chat != "off":
+            values.extend(["--chat", self.chat])
+        if self.move != "off":
+            values.extend(["--move", self.move])
         return tuple(values)
 
 
@@ -198,6 +222,36 @@ class MineflayerNearbyEntitiesCoverage:
 
 
 @dataclass(frozen=True, slots=True)
+class MineflayerActor:
+    entity_id: int
+    spawn_seq: int
+
+    def __post_init__(self) -> None:
+        _require_non_negative_int("controlled actor ID", self.entity_id)
+        _require_non_negative_int("controlled actor spawn", self.spawn_seq)
+        if self.spawn_seq == 0:
+            raise MineflayerAdapterProtocolError("controlled actor requires a spawn")
+
+
+@dataclass(frozen=True, slots=True)
+class MineflayerFooting:
+    """Only one measured cardinal offset. No coordinate or action command."""
+
+    source_seq: int
+    dx: int
+    dz: int
+    issued: bool
+
+    def __post_init__(self):
+        if (
+            type(self.source_seq) is not int or not 0 < self.source_seq < 2**53
+            or type(self.dx) is not int or type(self.dz) is not int
+            or abs(self.dx) + abs(self.dz) != 1 or type(self.issued) is not bool
+        ):
+            raise MineflayerAdapterProtocolError("invalid adjacent footing")
+
+
+@dataclass(frozen=True, slots=True)
 class MineflayerSnapshot:
     health: float
     food: float
@@ -208,8 +262,19 @@ class MineflayerSnapshot:
     inventory: tuple[MineflayerInventoryItem, ...]
     nearby_entities: tuple[MineflayerEntityFact, ...]
     nearby_entities_coverage: MineflayerNearbyEntitiesCoverage
+    # Missing on historical streams. No operation may infer a grant from omission.
+    hand_ready: bool = False
+    nearby_ready: bool = False
+    actor: MineflayerActor | None = None
+    footing: MineflayerFooting | None = None
 
     def __post_init__(self) -> None:
+        if self.footing is not None and not isinstance(self.footing, MineflayerFooting):
+            raise MineflayerAdapterProtocolError("untyped adjacent footing")
+        if self.actor is not None and not isinstance(self.actor, MineflayerActor):
+            raise MineflayerAdapterProtocolError("invalid controlled actor")
+        _require_bool("hand readiness", self.hand_ready)
+        _require_bool("nearby readiness", self.nearby_ready)
         _require_non_negative_number("health", self.health)
         _require_non_negative_number("food", self.food)
         _require_non_negative_number("food_saturation", self.food_saturation)
@@ -308,6 +373,7 @@ class MineflayerAdapterStarted(MineflayerMessage):
 class MineflayerObservation(MineflayerMessage):
     kind: str
     snapshot: MineflayerSnapshot
+    request_id: str | None = None
 
     def __post_init__(self) -> None:
         MineflayerMessage.__post_init__(self)
@@ -319,6 +385,71 @@ class MineflayerObservation(MineflayerMessage):
             raise MineflayerAdapterProtocolError(
                 "observation snapshot must be MineflayerSnapshot"
             )
+        step, row = self.snapshot.footing, self.snapshot
+        if step is not None and (
+            row.actor is None or not row.actor.spawn_seq <= step.source_seq <= self.seq
+            or not row.nearby_ready or row.nearby_entities
+            or row.nearby_entities_coverage.truncated
+            or row.nearby_entities_coverage.candidate_count != 0
+            or not row.health or row.time is None or self.kind in ("death", "respawn")
+        ):
+            raise MineflayerAdapterProtocolError("unconfirmed adjacent footing")
+        if self.request_id is not None:
+            _require_probe_request_id(self.request_id)
+            if self.kind != "probe":
+                raise MineflayerAdapterProtocolError(
+                    "request_id is only supported on probe observations"
+                )
+
+
+def plain_line(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and value.isprintable()
+        and "§" not in value
+        and len(value.encode("utf-16-le")) <= 512
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MineflayerChatInput(MineflayerMessage):
+    sender: str | None
+    text: str
+
+    def __post_init__(self):
+        MineflayerMessage.__post_init__(self)
+        if isinstance(self.text, str):
+            normalized = "".join(
+                " " if unicodedata.category(c) == "Zs" else c for c in self.text
+            )
+            object.__setattr__(self, "text", normalized)
+        if not plain_line(self.text) or self.seq < 1:
+            raise MineflayerAdapterProtocolError("invalid public chat text")
+        if self.sender is not None and (
+            not isinstance(self.sender, str)
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.sender)
+        ):
+            raise MineflayerAdapterProtocolError("invalid public chat source")
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoredSpeech(MineflayerMessage):
+    """Unsupported dialogue data; preserve stream identity, not malformed text."""
+
+
+@dataclass(frozen=True, slots=True)
+class MineflayerChatResult(MineflayerMessage):
+    request_id: str
+    input_seq: int
+    status: str
+
+    def __post_init__(self):
+        MineflayerMessage.__post_init__(self)
+        _require_probe_request_id(self.request_id)
+        _require_seq(self.input_seq)
+        if self.status not in ("SENT", "REJECTED", "UNKNOWN") or not 0 < self.input_seq < self.seq:
+            raise MineflayerAdapterProtocolError("invalid public send result")
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,10 +457,15 @@ class MineflayerEntityHurt(MineflayerMessage):
     entity_id: int
     source_entity_id: int | None
     actor_entity_id: int
+    witness: str | None = None
 
     def __post_init__(self) -> None:
         MineflayerMessage.__post_init__(self)
         _require_non_negative_int("hurt entity_id", self.entity_id)
+        if self.witness is not None:
+            _require_probe_request_id(self.witness)
+            if self.actor_entity_id != self.source_entity_id or self.actor_entity_id == self.entity_id:
+                raise MineflayerAdapterProtocolError("contradictory actor attribution")
         if self.source_entity_id is not None:
             _require_non_negative_int(
                 "hurt source_entity_id",
@@ -407,6 +543,9 @@ MineflayerDecodedMessage = Union[
     MineflayerAdapterStarted,
     MineflayerObservation,
     MineflayerEntityHurt,
+    MineflayerChatInput,
+    IgnoredSpeech,
+    MineflayerChatResult,
     MineflayerEffectResult,
     MineflayerConnectionEnd,
     MineflayerAdapterErrorMessage,
@@ -421,6 +560,7 @@ class MineflayerStreamDecoder:
     def __init__(self) -> None:
         self._session_id: str | None = None
         self._next_seq = 0
+        self._move = "off"
 
     @property
     def session_id(self) -> str | None:
@@ -431,7 +571,7 @@ class MineflayerStreamDecoder:
         return self._next_seq
 
     def decode(self, line: str) -> MineflayerDecodedMessage:
-        message = parse_mineflayer_line(line)
+        message = parse_mineflayer_line(line, move=self._move)
 
         if self._session_id is None:
             if not isinstance(message, MineflayerAdapterStarted):
@@ -443,9 +583,12 @@ class MineflayerStreamDecoder:
                     "first bridge message must have seq 0"
                 )
             self._session_id = message.session_id
+            self._move = message.config.move
             self._next_seq = 1
             return message
 
+        if isinstance(message, MineflayerAdapterStarted):
+            raise MineflayerAdapterProtocolError("repeated adapter_started")
         if message.session_id != self._session_id:
             raise MineflayerAdapterProtocolError(
                 "bridge session_id changed within one stream"
@@ -460,13 +603,22 @@ class MineflayerStreamDecoder:
         return message
 
 
-def parse_mineflayer_line(line: str) -> MineflayerDecodedMessage:
+def _unique_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise MineflayerAdapterProtocolError("duplicate JSON key")
+    return value
+
+
+def parse_mineflayer_line(line: str, *, move: str = "off") -> MineflayerDecodedMessage:
+    if move not in ("off", "adjacent_once"):
+        raise MineflayerAdapterProtocolError("unsupported MOVE scope")
     if not isinstance(line, str) or not line.strip():
         raise MineflayerAdapterProtocolError(
             "Mineflayer bridge line must be non-empty text"
         )
     try:
-        raw = json.loads(line)
+        raw = json.loads(line, object_pairs_hook=_unique_object)
     except json.JSONDecodeError as exc:
         raise MineflayerAdapterProtocolError(
             f"Mineflayer bridge line is invalid JSON: {exc.msg}"
@@ -500,16 +652,35 @@ def parse_mineflayer_line(line: str) -> MineflayerDecodedMessage:
         )
 
     if message_type == "observation":
-        _require_exact_keys(
-            "observation",
-            payload,
-            {"type", "session_id", "seq", "kind", "snapshot"},
-        )
+        keys = {"type", "session_id", "seq", "kind", "snapshot"}
+        if "request_id" in payload:
+            keys.add("request_id")
+            _require_probe_request_id(payload["request_id"])
+        _require_exact_keys("observation", payload, keys)
         return MineflayerObservation(
             session_id=session_id,
             seq=seq,
             kind=_decoded_text("observation kind", payload["kind"]),
-            snapshot=_decode_snapshot(payload["snapshot"]),
+            snapshot=_decode_snapshot(payload["snapshot"], move),
+            request_id=payload.get("request_id"),
+        )
+
+    if message_type == "public_speech":
+        _require_exact_keys("speech", payload, {"type", "session_id", "seq", "sender", "text"})
+        try:
+            return MineflayerChatInput(session_id, seq, payload["sender"], payload["text"])
+        except MineflayerAdapterProtocolError:
+            # Node and Python can ship different Unicode tables. Drop only
+            # the unsupported utterance, not a physical reader or its WAL.
+            return IgnoredSpeech(session_id, seq)
+
+    if message_type == "chat_result":
+        _require_exact_keys(
+            "chat result", payload,
+            {"type", "session_id", "seq", "input_seq", "request_id", "status"},
+        )
+        return MineflayerChatResult(
+            session_id, seq, payload["request_id"], payload["input_seq"], payload["status"]
         )
 
     if message_type == "entity_hurt":
@@ -523,8 +694,10 @@ def parse_mineflayer_line(line: str) -> MineflayerDecodedMessage:
                 "entity_id",
                 "source_entity_id",
                 "actor_entity_id",
-            },
+            } | ({"witness"} if "witness" in payload else set()),
         )
+        if "witness" in payload:
+            _require_probe_request_id(payload["witness"])
         source_entity_id = payload["source_entity_id"]
         if source_entity_id is not None:
             source_entity_id = _decoded_non_negative_int(
@@ -539,6 +712,7 @@ def parse_mineflayer_line(line: str) -> MineflayerDecodedMessage:
                 payload["entity_id"],
             ),
             source_entity_id=source_entity_id,
+            witness=payload.get("witness"),
             actor_entity_id=_decoded_non_negative_int(
                 "hurt actor_entity_id",
                 payload["actor_entity_id"],
@@ -621,29 +795,30 @@ def parse_mineflayer_line(line: str) -> MineflayerDecodedMessage:
 
 
 def encode_set_control(
-    action_id: str,
-    *,
-    control: str,
-    state: bool,
+    action_id: str, *, control: str, state: bool, pulse_ms: int | None = None
 ) -> str:
     _require_text("action_id", action_id)
     if control not in _CONTROLS:
-        raise MineflayerAdapterProtocolError(
-            f"unsupported Mineflayer control: {control}"
-        )
+        raise MineflayerAdapterProtocolError(f"unsupported Mineflayer control: {control}")
     if not isinstance(state, bool):
-        raise MineflayerAdapterProtocolError(
-            "Mineflayer control state must be boolean"
-        )
-    return _encode_command(
-        {
-            "type": "effect",
-            "action_id": action_id,
-            "effect": "set_control",
-            "control": control,
-            "state": state,
-        }
-    )
+        raise MineflayerAdapterProtocolError("Mineflayer control state must be boolean")
+    command = {
+        "type": "effect",
+        "action_id": action_id,
+        "effect": "set_control",
+        "control": control,
+        "state": state,
+    }
+    if pulse_ms is not None:
+        if (
+            type(pulse_ms) is not int
+            or pulse_ms != 200
+            or not state
+            or control not in ("forward", "back", "left", "right")
+        ):
+            raise MineflayerAdapterProtocolError("timed MOVE requires a 200 ms directional start")
+        command["pulse_ms"] = pulse_ms
+    return _encode_command(command)
 
 
 def encode_clear_controls(action_id: str) -> str:
@@ -714,8 +889,68 @@ def encode_attack_entity(action_id: str, *, entity_id: int) -> str:
     )
 
 
-def encode_observe() -> str:
-    return _encode_command({"type": "observe"})
+def _require_probe_request_id(value: object) -> None:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value):
+        raise MineflayerAdapterProtocolError("probe request_id must be 1..128 ASCII identifier characters")
+
+
+def bind_witness(
+    encoded: str, witness: str | None, *, remaining: float | None = None,
+    seen_since: int | None = None, step_seq: int | None = None,
+) -> str:
+    """Bind a native effect to the most recent probe of this body, not just its numeric ID."""
+    if witness is None:
+        if remaining is not None or seen_since is not None or step_seq is not None:
+            raise MineflayerAdapterProtocolError("native target must be bound to a probe")
+        return encoded
+    _require_probe_request_id(witness)
+    message = json.loads(encoded)
+    if message.get("type") != "effect" or message.get("effect") not in (
+        "set_control", "clear_controls", "equip_item", "consume_held", "attack_entity"
+    ):
+        raise MineflayerAdapterProtocolError("unsupported witnessed effect")
+    if message["effect"] == "attack_entity":
+        _require_non_negative_int("seen_since", seen_since)
+        message["seen_since"] = seen_since
+    elif seen_since is not None:
+        raise MineflayerAdapterProtocolError("unexpected NPC generation")
+    if remaining is not None:
+        _require_non_negative_number("remaining", remaining)
+        if message.get("effect") != "set_control" or message.get("pulse_ms") != 200:
+            raise MineflayerAdapterProtocolError("approach requires a timed MOVE")
+        message["remaining"] = remaining
+    if step_seq is not None:
+        if (
+            type(step_seq) is not int or not 0 < step_seq < 2**53 or remaining is None
+            or message.get("control") != "forward" or message.get("state") is not True
+        ):
+            raise MineflayerAdapterProtocolError("invalid adjacent MOVE binding")
+        message["step_seq"] = step_seq
+    return _encode_command(dict(message, witness=witness))
+
+
+def encode_chat_reply(request_id: str, input_seq: int, text: str, expires_at: int) -> str:
+    _require_probe_request_id(request_id)
+    _require_seq(input_seq)
+    if (
+        not plain_line(text)
+        or text.lstrip().startswith("/")
+        or input_seq < 1
+        or type(expires_at) is not int
+        or expires_at <= 0
+    ):
+        raise MineflayerAdapterProtocolError("invalid public reply")
+    return _encode_command(dict(
+        type="chat_reply", request_id=request_id, input_seq=input_seq,
+        text=text, expires_at=expires_at,
+    ))
+
+
+def encode_observe(request_id: str | None = None) -> str:
+    if request_id is None:
+        return _encode_command({"type": "observe"})
+    _require_probe_request_id(request_id)
+    return _encode_command({"type": "observe", "request_id": request_id})
 
 
 def encode_shutdown() -> str:
@@ -736,8 +971,10 @@ def _decode_launch_config(value: object) -> MineflayerLaunchConfig:
     _require_exact_keys(
         "adapter config",
         payload,
-        {"host", "port", "username", "version"},
+        {"host", "port", "username", "version"} | (payload.keys() & {"chat", "move"}),
     )
+    if "move" in payload and payload["move"] != "adjacent_once":
+        raise MineflayerAdapterProtocolError("invalid MOVE startup mode")
     version = payload["version"]
     if version is not None:
         version = _decoded_text("version", version)
@@ -746,10 +983,12 @@ def _decode_launch_config(value: object) -> MineflayerLaunchConfig:
         port=_decoded_port(payload["port"]),
         username=_decoded_text("username", payload["username"]),
         version=version,
+        chat=payload.get("chat", "off"),
+        move=payload.get("move", "off"),
     )
 
 
-def _decode_snapshot(value: object) -> MineflayerSnapshot:
+def _decode_snapshot(value: object, move: str) -> MineflayerSnapshot:
     payload = _require_mapping("snapshot", value)
     _require_exact_keys(
         "snapshot",
@@ -764,8 +1003,23 @@ def _decode_snapshot(value: object) -> MineflayerSnapshot:
             "inventory",
             "nearby_entities",
             "nearby_entities_coverage",
-        },
+        } | (payload.keys() & {"readiness", "actor"})
+        | ({"footing"} if move == "adjacent_once" else set()),
     )
+    footing = None
+    if payload.get("footing") is not None:
+        step = _require_mapping("footing", payload["footing"])
+        _require_exact_keys("footing", step, {"source_seq", "dx", "dz", "issued"})
+        footing = MineflayerFooting(**step)
+    actor = None
+    if "actor" in payload:
+        binding = _require_mapping("actor", payload["actor"])
+        _require_exact_keys("actor", binding, {"entity_id", "spawn_seq"})
+        actor = MineflayerActor(**binding)
+    ready = {"hand": False, "nearby": False}
+    if "readiness" in payload:
+        ready = _require_mapping("readiness", payload["readiness"])
+        _require_exact_keys("readiness", ready, {"hand", "nearby"})
     position = _decode_position("position", payload["position"])
     time_value = payload["time"]
     time = None if time_value is None else _decode_time(time_value)
@@ -803,6 +1057,10 @@ def _decode_snapshot(value: object) -> MineflayerSnapshot:
         inventory=inventory,
         nearby_entities=nearby_entities,
         nearby_entities_coverage=nearby_entities_coverage,
+        actor=actor,
+        footing=footing,
+        hand_ready=ready["hand"],
+        nearby_ready=ready["nearby"],
     )
 
 

@@ -1,0 +1,87 @@
+"""Bounded B1 boot probes for the existing profile store and shared backend."""
+
+import asyncio
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+
+from .calibration import calibration_inputs
+from .llama_backend import BUILD, CONTEXT, THINK_DEV_TOKENS
+from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
+from .think import parse_reply
+
+
+async def _sample(handle):
+    # Preserve the original future on bootstrap cancellation. Backend.close owns
+    # terminal/idle proof for the active request; do not start another probe.
+    raw = await asyncio.shield(handle.reply)
+    if not handle.confirmed or handle.usage is None or not raw:
+        raise ValueError("llama.cpp profile probe did not return a valid terminal result")
+    return raw, handle.usage
+
+
+async def measure_llama_profile(backend, configuration):
+    if configuration.context_tokens != CONTEXT:
+        raise ValueError("calibration context differs from the backend")
+    samples = []
+    observed_span = 0
+
+    def record(kind, prompt, usage):
+        nonlocal observed_span
+        samples.append(Sample(kind, len(prompt), usage.input_tokens, usage.response_ms))
+        observed_span = max(observed_span, usage.input_tokens + usage.output_tokens)
+
+    selections, replies = calibration_inputs()
+    for prompt, labels in selections:
+        raw, usage = await _sample(backend.begin_select(prompt, labels))
+        if raw not in labels:
+            raise ValueError("invalid calibration label")
+        record("SELECT", prompt, usage)
+
+    for request in replies:
+        raw, usage = await _sample(backend.begin_reply(request))
+        if parse_reply(request, raw) is None:
+            raise ValueError("invalid calibration THINK result")
+        record("THINK", request.prompt, usage)
+
+    # Store only the largest span observed to succeed, not 8192 as a claimed
+    # measured limit. Do not silently turn this small probe into runtime budgets.
+    # Only report labels actually boundary-checked by these probes. Each later
+    # SELECT independently validates its own complete label set at dispatch.
+    identifiers = tuple(dict.fromkeys(label for _, ids in selections for label in ids))
+    return Measurements(observed_span, identifiers, tuple(samples))
+
+
+def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
+    """Use an operator-verified rig manifest; do not infer it from HTTP alias."""
+    rig_fields = {
+        "cpu",
+        "gpu",
+        "vram_bytes",
+        "model_sha256",
+        "quantization",
+        "tokenizer_revision",
+        "template_revision",
+        "gpu_layers",
+        "settings_sha256",
+    }
+    if not isinstance(rig, dict) or rig.keys() != rig_fields:
+        raise ValueError("llama_cpp.profile.rig requires exact hardware/model/settings metadata")
+    inputs = dict(rig)
+    configuration = ProfileConfiguration(
+        backend="llama.cpp",
+        backend_version=BUILD,
+        context_tokens=CONTEXT,
+        select_mode="GENERATED",
+        **inputs,
+    )
+
+    # Include the protocol/probe revision in the key as well as the operator's
+    # effective settings digest. Bump this tag if the measurements change.
+    signature = f"llama-profile-b-only-v3:{THINK_DEV_TOKENS}:{configuration.settings_sha256}"
+    configuration = replace(configuration, settings_sha256=sha256(signature.encode()).hexdigest())
+
+    async def identify(_):
+        return configuration
+
+    return ProfilePreparation(ProfileStore(directory), identify, measure_llama_profile, force)

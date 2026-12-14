@@ -1,0 +1,338 @@
+"""Ordinary Runtime startup and persistent measurement reuse with fake llama.cpp HTTP."""
+
+import asyncio
+import json
+from dataclasses import replace
+
+import pytest
+
+from relay_v02.cli import config
+from relay_v02.llama_backend import BUILD, CONTEXT, LlamaBackend
+from relay_v02.llama_profile import llama_profile_preparation
+from relay_v02.plugins import MockWorldBody
+from relay_v02.runtime import start
+from relay_v02.storage import create
+
+RIG = {
+    "cpu": "CPU",
+    "gpu": "GPU",
+    "vram_bytes": 1024,
+    "gpu_layers": 49,
+    "model_sha256": "a" * 64,
+    "quantization": "Q4_K_M",
+    "tokenizer_revision": "tok-v1",
+    "template_revision": "chat-v1",
+    "settings_sha256": "b" * 64,
+}
+
+
+class FakeLlama(LlamaBackend):
+    def __init__(self):
+        super().__init__("http://127.0.0.1:18194", "fixture")
+        self.probes = []
+        self.lose_think = False
+
+    def _http(self, path, payload=None):
+        if path == "/props":
+            return dict(
+                build_info=BUILD,
+                model_alias=self.model,
+                total_slots=1,
+                default_generation_settings={"n_ctx": CONTEXT},
+            )
+        if path == "/v1/models":
+            return {"data": [{"id": self.model}]}
+        if path == "/slots":
+            return [{"n_ctx": CONTEXT, "is_processing": False}]
+        if path == "/apply-template":
+            return {"prompt": "Q:"}
+        if path == "/tokenize":
+            return {"tokens": [{"id": ord(c), "piece": c} for c in payload["content"]]}
+        assert path == "/v1/chat/completions"
+        context = json.loads(payload["messages"][1]["content"])
+        self.probes.append(context)
+        select = "grammar" in payload
+        if not select and self.lose_think:
+            raise ConnectionError("test lost completion")
+        answer = "A" if select else '{"result":{"reply":"OK"},"understanding_delta":null}'
+        return {
+            "model": self.model,
+            "choices": [
+                {
+                    "finish_reason": "length" if select else "stop",
+                    "message": {"role": "assistant", "content": answer},
+                }
+            ],
+            "usage": {"completion_tokens": 1 if select else 14, "prompt_tokens": 60},
+        }
+
+
+def test_startup_measures_then_reuses_across_individuals_and_recalibrates(tmp_path):
+    roots = [tmp_path / x for x in ("first", "second")]
+    for root in roots:
+        create(root, "not in calibration", [])
+    profile = llama_profile_preparation(tmp_path / "profiles", RIG)
+    backend = FakeLlama()
+    measured = []
+
+    async def case(root, preparation):
+        stop = asyncio.Event()
+
+        def record(session):
+            measured.append(session.profile)
+            stop.set()
+
+        await start(root, backend, MockWorldBody(), stop, record, profile_preparation=preparation)
+
+    async def all_cases():
+        await case(roots[0], profile)
+        await case(roots[1], profile)
+        assert len(backend.probes) == 7
+        await case(roots[1], replace(profile, force=True))
+        assert len(backend.probes) == 14
+        await case(
+            roots[1], llama_profile_preparation(tmp_path / "profiles", {**RIG, "gpu": "other"})
+        )
+        assert len(backend.probes) == 21
+
+    asyncio.run(all_cases())
+    assert measured[0] == measured[1]
+    assert measured[0].stable_context_tokens == 74
+    assert [s.kind for s in measured[0].samples] == ["SELECT"] * 3 + ["THINK"] * 4
+    assert all(s.response_ms > 0 for s in measured[0].samples)
+    assert "not in calibration" not in str(backend.probes)
+    assert len(list((tmp_path / "profiles").glob("*.json"))) == 2
+
+
+def test_missing_completion_stops_before_world_and_does_not_publish(tmp_path):
+    class NotConnected(MockWorldBody):
+        async def connect(self, *_):
+            pytest.fail("WorldBody must not be connected after failed calibration")
+
+    async def case():
+        root = tmp_path / "self"
+        create(root, "fixture", [])
+        backend = FakeLlama()
+        backend.lose_think = True
+        with pytest.raises(ConnectionError):
+            await start(
+                root,
+                backend,
+                NotConnected(),
+                asyncio.Event(),
+                lambda _: pytest.fail("READY"),
+                profile_preparation=llama_profile_preparation(tmp_path / "profiles", RIG),
+            )
+        assert len(backend.probes) == 4
+        assert not (tmp_path / "profiles").exists()
+
+    asyncio.run(case())
+
+
+def test_cli_profile_is_explicit_and_resolves_relative_store_directory(tmp_path):
+    c = tmp_path / "relay.toml"
+    c.write_text(
+        'directory = "self"\nbackend = "llama_cpp"\n'
+        '[llama_cpp]\nendpoint = "http://127.0.0.1:18194"\nmodel = "fixture"\n'
+        '[llama_cpp.profile]\ndirectory = "profiles"\nforce = true\n'
+        "[llama_cpp.profile.rig]\n"
+        + "".join(f"{key} = {json.dumps(value)}\n" for key, value in RIG.items())
+    )
+    prep = config(c, False)[-1]
+    assert prep.force and prep.store.directory == tmp_path / "profiles"
+
+
+def test_predispatch_stop_skips_remaining_calibration_tokenization(monkeypatch):
+    from threading import Event
+
+    backend = FakeLlama()
+    entered = Event()
+    release = Event()
+    original = backend._http
+    tokenizations = []
+
+    def delayed_http(path, payload=None):
+        if path == "/tokenize":
+            tokenizations.append(payload["content"])
+            if len(tokenizations) == 2:
+                entered.set()
+                assert release.wait(3)
+        return original(path, payload)
+
+    monkeypatch.setattr(backend, "_http", delayed_http)
+
+    async def case():
+        await backend.connect()
+        prompt = '{"profile":"DECISION","options":{"A":{},"B":{},"C":"DEFER"}}'
+        handle = backend.begin_select(prompt, ("A", "B", "C"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert await handle.stop()
+        finally:
+            release.set()
+        assert await handle.reply == ""
+        assert tokenizations == ["Q:", "Q:A"]
+        assert backend.probes == []
+        await backend.close()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize(
+    "extra", [{"role": "user"}, {"function_call": {"name": "x"}}, {"refusal": "not a selection"}]
+)
+def test_invalid_select_content_does_not_confuse_content_with_stop(monkeypatch, extra):
+    backend = FakeLlama()
+    original = backend._http
+
+    def http(path, body=None):
+        response = original(path, body)
+        if path == "/v1/chat/completions":
+            response["choices"][0]["message"].update(extra)
+        return response
+
+    async def case():
+        monkeypatch.setattr(backend, "_http", http)
+        await backend.connect()
+        prompt = '{"profile":"DECISION","options":{"A":{},"B":"DEFER"}}'
+        invalid = backend.begin_select(prompt, ("A", "B"))
+        assert await invalid.reply == "" and invalid.confirmed
+        monkeypatch.setattr(backend, "_http", original)
+        following = backend.begin_select(prompt, ("A", "B"))
+        assert await following.reply == "A" and following.confirmed
+
+    asyncio.run(case())
+
+
+def test_representative_calibration_uses_real_context_and_the_exact_presented_labels(monkeypatch):
+    from relay_v02.calibration import calibration_inputs
+    from relay_v02.decision import Context
+    from relay_v02.llama_think import reply_payload
+    from relay_v02.state import Continuity
+
+    selects, thoughts = [], []
+    real_select, real_reply = Context.compile, Context.compile_reply
+
+    def capture_select(self, *args, **kwargs):
+        if self.state.continuity.sequence:
+            Continuity.restore(self.state.continuity.export())
+        result = real_select(self, *args, **kwargs)
+        selects.append((result[0], tuple(result[1])))
+        return result
+
+    def capture_reply(self, *args, **kwargs):
+        result = real_reply(self, *args, **kwargs)
+        thoughts.append(result)
+        return result
+
+    monkeypatch.setattr(Context, "compile", capture_select)
+    monkeypatch.setattr(Context, "compile_reply", capture_reply)
+    monkeypatch.setattr("sqlite3.connect", lambda *_a, **_k: pytest.fail("live catalog"))
+    s, t = calibration_inputs()
+    assert s == tuple(selects) and t == tuple(thoughts)
+    assert (s, t) == calibration_inputs()  # no random reference in a measured prompt
+    assert [json.loads(prompt)["profile"] for prompt, _ in s] == ["DECISION", "PICK", "DECISION"]
+    assert len(s[0][0]) < len(s[1][0]) < len(s[2][0]) <= 4096
+    assert 300 < len(t[0].prompt) < len(t[1].prompt) <= 3072
+    assert 2700 <= len(t[2].prompt) < 3000
+    assert 3800 <= len(t[3].prompt) <= 4096
+    assert len({r.ref.request_id for r in t}) == len(t)
+    for request in t[2:]:
+        context = json.loads(request.prompt)
+        assert "experience" not in context
+        notes = context["understanding"]
+        assert all(row["epistemic_status"] == "REMEMBERED" for row in notes)
+        assert any("空腹が和らいだ" in row["text"] for row in notes)
+        assert any("no change in my supply" in row["text"] for row in notes)
+    for prompt, labels in s:
+        case = json.loads(prompt)
+        assert tuple(case["options"]) == labels
+        assert case["options"][labels[-1]] == "DEFER"
+        assert case["goals"] and case["current"]["bread"] > 0
+    assert {
+        choice["skill"]["target"] for choice in list(json.loads(s[1][0])["options"].values())[:-1]
+    } == {"bread", "apple"}
+    prior = json.loads(s[2][0])["recent"][0]["payload"]
+    assert prior["outcome"] == "SUCCESS" and prior["before"]["hunger"] < prior["after"]["hunger"]
+    assert [len(r.presented_ids) for r in t] == [2, 6, 14, 20]
+    for request in t:
+        body = reply_payload(request, model="fixture", max_tokens=256)
+        prompt = json.loads(body["messages"][1]["content"])
+        assert prompt["speech"] == request.binding.speech.text
+        assert prompt["current"]["health"] > 0
+        assert request.presented_ids == {e["id"] for e in prompt["understanding"]}
+        assert all(key in json.dumps(body["response_format"]) for key in request.presented_ids)
+
+
+@pytest.mark.parametrize("revision", [1, 2, 3])
+def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revision):
+    from hashlib import sha256
+
+    from relay_v02.llama_backend import THINK_DEV_TOKENS
+    from relay_v02.profile import Measurements, Sample
+
+    async def case():
+        profile = llama_profile_preparation(tmp_path, RIG)
+        backend = FakeLlama()
+        await backend.connect()
+        current = await profile.identify(backend)
+        old_key = f"llama-profile-v{revision}:{THINK_DEV_TOKENS}:{RIG['settings_sha256']}"
+        old = replace(current, settings_sha256=sha256(old_key.encode()).hexdigest())
+        stale = Measurements(
+            100,
+            ("A", "Z"),
+            (Sample("SELECT", 20, 9, 1), Sample("THINK", 12, 8, 1)),
+        )
+        profile.store.save(old, stale)
+        previous_bytes = profile.store.path(old).read_bytes()
+        result = await profile.prepare(backend)
+        assert len(backend.probes) == 7 and await profile.prepare(backend) == result
+        assert len(backend.probes) == 7 and result.select_identifiers == ("A", "B", "C")
+        assert profile.store.load(old) == stale
+        assert profile.store.path(old).read_bytes() == previous_bytes
+        assert profile.store.path(old) != profile.store.path(current)
+        assert [s.input_chars for s in result.samples] == [
+            len(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+            for row in backend.probes
+        ]
+        await backend.close()
+
+    asyncio.run(case())
+
+
+def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp_path):
+    from relay_v02.budget import BudgetTargets
+    from relay_v02.llama_backend import THINK_DEV_TOKENS
+
+    class SpanLlama(FakeLlama):
+        def _http(self, path, payload=None):
+            response = super()._http(path, payload)
+            if path == "/v1/chat/completions":
+                # Explicit synthetic counters, never estimates based on characters.
+                counts = (180, 360, 690, 240, 450, 1000, 1340)
+                response["usage"]["prompt_tokens"] = counts[len(self.probes) - 1]
+            return response
+
+    async def case():
+        backend = SpanLlama()
+        await backend.connect()
+        try:
+            return await llama_profile_preparation(tmp_path, RIG).prepare(backend)
+        finally:
+            await backend.close()
+
+    measured = asyncio.run(case())
+    assert measured.stable_context_tokens == 1340 + 14
+    short, complete, longest = measured.samples[-3:]
+    targets = BudgetTargets(60, 60, THINK_DEV_TOKENS)
+    assert complete.input_tokens + THINK_DEV_TOKENS <= measured.stable_context_tokens
+    assert longest.input_tokens + THINK_DEV_TOKENS > measured.stable_context_tokens
+    assert targets.resolve(measured).think.max_input_chars == complete.input_chars
+    # Remove the last successful observation. The first long sample's 14
+    # generated tokens cannot be promoted into a 256-token reservation.
+    reduced = replace(
+        measured, samples=measured.samples[:-1], stable_context_tokens=1000 + 14
+    )
+    assert targets.resolve(reduced).think.max_input_chars == short.input_chars
+    with pytest.raises(ValueError, match="insufficient observed THINK"):
+        BudgetTargets(60, 60, 1355).resolve(measured)

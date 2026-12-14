@@ -10,12 +10,80 @@ const labels = {RUNNING:"稼働中", STARTING:"起動中", STOPPING:"終了中",
 let active = "overview", paused = false, timer, controller, busy = false;
 let epoch = 0, fails = 0, session = null, rows = [], cursor = null, revision = null, entries = [];
 let command = null, sending = false;
+const authRequired = document.body.dataset.authRequired === "true";
+let authBlocked = false, authBusy = false, authEpoch = 0;
 
-async function request(path, signal, op) {
+async function authPost(operation, payload) {
+  return fetch("/api/auth/" + operation, {
+    method:"POST", headers:{"Content-Type":"application/json","X-Relay-Console":"manage"},
+    body:JSON.stringify(payload), cache:"no-store", signal:AbortSignal.timeout(4000),
+  });
+}
+
+function blockAuth(message) {
+  authBlocked = true; authEpoch++; invalidate();
+  closeChat(); el("chat-toggle").disabled = true;
+  session = cursor = revision = command = null; rows = []; entries = []; fails = 0;
+  for (const id of ["report","extra","receipt","notice"]) el(id).replaceChildren();
+  el("identity").textContent = "認証が必要です";
+  el("status").textContent = "未認証"; el("status").dataset.state = "STOPPED";
+  el("updated").textContent = "未取得";
+  for (const id of ["report","extra","prompt","soul","actions","logout","title"]) el(id).hidden = true;
+  el("pause").disabled = el("refresh").disabled = true;
+  [...nav, ...buttons].forEach(b => { b.disabled = true; });
+  el("login").hidden = false; el("auth-message").hidden = false;
+  el("auth-message").textContent = message;
+}
+
+el("login").onsubmit = async event => {
+  event.preventDefault();
+  if (!authRequired || !authBlocked || authBusy) return;
+  const input = el("password"), password = input.value;
+  input.value = ""; authBusy = true; el("sign-in").disabled = true;
+  try {
+    const reply = await authPost("login", {password});
+    if (!reply.ok) {
+      el("auth-message").textContent = reply.status === 429 ?
+        "試行が続きました。少し待ってからやり直してください。" : reply.status === 401 ?
+        "パスワードを確認してください。" : "ログインできませんでした。";
+      return;
+    }
+    authEpoch++; invalidate(); authBlocked = false; paused = false;
+    el("chat-toggle").disabled = false;
+    for (const id of ["login","auth-message"]) el(id).hidden = true;
+    for (const id of ["logout","report","title"]) el(id).hidden = false;
+    el("pause").disabled = el("refresh").disabled = false;
+    el("pause").textContent = "PAUSE"; el("pause").setAttribute("aria-pressed","false");
+    nav.forEach(b => { b.disabled = false; });
+    el("actions").hidden = active !== "runtime";
+    poll(true);
+  } catch { el("auth-message").textContent = "接続できませんでした。"; }
+  finally { authBusy = false; el("sign-in").disabled = false; }
+};
+
+el("logout").onclick = async () => {
+  if (!authRequired || authBusy) return;
+  authBusy = true;
+  blockAuth("ログアウト中…");
+  el("login").hidden = true;
+  try {
+    if (!(await authPost("logout", {})).ok) throw new Error("logout unavailable");
+    el("login").hidden = false;
+    el("auth-message").textContent = "ログアウトしました。";
+  } catch {
+    el("logout").hidden = false;
+    el("auth-message").textContent = "ログアウトを確認できません。再度ログアウトを押してください。";
+  } finally { authBusy = false; }
+};
+
+async function request(path, signal, op, payload = {}) {
+  const authToken = authEpoch;
   const response = await fetch(path, op ? {
     method:"POST", headers:{"Content-Type":"application/json","X-Relay-Console":"manage"},
-    body:"{}", signal,
+    body:JSON.stringify(payload), signal,
   } : {signal, cache:"no-store"});
+  if (response.status === 401 && authRequired && authToken === authEpoch)
+    blockAuth("ログインしてください。");
   if (!response.ok) throw new Error("HTTP " + response.status);
   return response.json();
 }
@@ -119,7 +187,7 @@ function render(value, operationStatus) {
 }
 async function poll(force = false) {
   clearTimeout(timer);
-  if (busy || (!force && (paused || document.hidden))) return;
+  if (authBlocked || busy || (!force && (paused || document.hidden))) return;
   busy = true;
   const token = epoch, tab = active;
   const local = new AbortController(); controller = local;
@@ -143,12 +211,12 @@ async function poll(force = false) {
     }
   } finally {
     clearTimeout(limit); controller = null; busy = false;
-    if (!paused && !document.hidden) timer = setTimeout(poll, token === epoch ? delay : 0);
+    if (!authBlocked && !paused && !document.hidden) timer = setTimeout(poll, token === epoch ? delay : 0);
   }
 }
 function invalidate() { epoch++; clearTimeout(timer); controller?.abort(); }
 for (const b of nav) b.onclick = () => {
-  if (active === b.dataset.target) return;
+  if (authBlocked || active === b.dataset.target) return;
   active = b.dataset.target; invalidate();
   nav.forEach(x => x === b ? x.setAttribute("aria-current","page") : x.removeAttribute("aria-current"));
   el("title").textContent = title[active];
@@ -158,28 +226,36 @@ for (const b of nav) b.onclick = () => {
   poll(true);
 };
 el("pause").onclick = () => {
+  if (authBlocked) return;
   paused = !paused; invalidate(); el("pause").textContent = paused ? "LIVE再開" : "PAUSE";
   el("pause").setAttribute("aria-pressed", paused);
   el("notice").textContent = paused ? "表示のみ停止中。Selfの活動は続きます。" : "";
-  if (!paused) poll(true);
+  stopChatRead();
+  if (!paused) { poll(true); readChat(); }
 };
-el("refresh").onclick = () => poll(true);
-document.addEventListener("visibilitychange", () => { invalidate(); if (!paused && !document.hidden) poll(); });
+el("refresh").onclick = () => { readChat(true); return poll(true); };
+document.addEventListener("visibilitychange", () => {
+  invalidate(); stopChatRead();
+  if (!paused && !document.hidden) { poll(); readChat(); }
+});
 
 for (const b of buttons) b.onclick = async () => {
   const operation = b.dataset.op;
-  if (sending || (["shutdown","restart"].includes(operation) && !confirm(b.textContent + "しますか？"))) return;
+  if (authBlocked || sending || (["shutdown","restart"].includes(operation) && !confirm(b.textContent + "しますか？"))) return;
+  const authToken = authEpoch;
   sending = true; buttons.forEach(x => {x.disabled = true;});
   try {
     const result = await request("/api/self/" + operation, AbortSignal.timeout(4000), operation);
+    if (authToken !== authEpoch) return;
     el("receipt").textContent = result.status === "ACCEPTED" ? "受付済み。管理画面で完了を確認中。" :
       "受付 " + result.status + (result.reason ? " · " + result.reason : "");
     if (result.status === "ACCEPTED") command = {operation, identity:result.session_id,
       requestId:result.request_id, sessionBefore:result.session_id, expiry:Date.now()+20000};
-  } catch { el("receipt").textContent = "受付不明。状態を確認してください（自動再送なし）。"; }
+  } catch { if (authToken === authEpoch) el("receipt").textContent = "受付不明。状態を確認してください（自動再送なし）。"; }
   finally { sending = false; poll(true); }
 };
 async function details(path, get) {
+  if (authBlocked) return;
   const token = epoch;
   try {
     const value = await request(path, AbortSignal.timeout(4000));
@@ -188,4 +264,103 @@ async function details(path, get) {
 }
 el("prompt").onclick = () => details("/api/self/inspect/cognition?prompt=true", v => v.data?.latest?.prompt);
 el("soul").onclick = () => details("/api/self/inspect/soul", v => v.data?.text);
+const chatPath = "/api/paper/chat";
+let chatOpen = false, chatCanSend = false, chatSending = false;
+let chatTimer, chatReadEpoch = 0, chatReader, chatFirst = null, composing = false;
+
+function enableChat() {
+  const disabled = !chatOpen || !chatCanSend || chatSending || authBlocked;
+  el("chat-text").disabled = disabled;
+  el("chat-send").disabled = disabled || composing;
+}
+function stopChatRead() {
+  ++chatReadEpoch; clearTimeout(chatTimer); chatReader?.abort();
+}
+function closeChat() {
+  stopChatRead(); chatOpen = chatCanSend = false;
+  el("paper-chat").hidden = true;
+  el("chat-toggle").setAttribute("aria-expanded","false");
+  composing = false; chatFirst = null;
+  if (authBlocked) el("chat-text").value = "";
+  for (const id of ["chat-log","chat-source","chat-result"]) el(id).textContent = "";
+  enableChat();
+}
+async function readChat(force = false) {
+  if (!chatOpen || authBlocked || (!force && (paused || document.hidden))) return;
+  stopChatRead();
+  const token = chatReadEpoch, local = new AbortController(); chatReader = local;
+  const timer = setTimeout(() => local.abort(), 3000);
+  try {
+    const query = chatFirst ? "?first=" + encodeURIComponent(chatFirst) : "";
+    const value = await request(chatPath + query, local.signal);
+    if (token !== chatReadEpoch) return;
+    chatCanSend = value.can_send === true;
+    el("chat-source").textContent = value.read === "OK" ?
+      "Paper · 公開発話" : chatCanSend ? "送信のみ利用できます" : "Paperのチャット連携は未接続です";
+    const log = el("chat-log");
+    if (value.read !== "OK") {
+      log.textContent = ""; chatFirst = null;
+    } else if (log.textContent && log.scrollHeight - log.clientHeight - log.scrollTop > 2) {
+      // Never replace the reader's scrollback. The next poll at the bottom catches up.
+      el("chat-source").textContent += " · 過去を表示中。末尾で更新します";
+    } else {
+      const content = value.messages.slice(-200).map(row => row.speaker + "　" + row.text)
+        .join("\n") || "発話はまだありません。";
+      chatFirst = value.first || null;
+      if (value.gap) el("chat-source").textContent += " · 保持範囲外の発話があります";
+      if (log.textContent !== content) { log.textContent = content; log.scrollTop = log.scrollHeight; }
+    }
+  } catch {
+    if (token === chatReadEpoch) {
+      chatCanSend = false; el("chat-log").textContent = "";
+      el("chat-source").textContent = "Paperに接続できません";
+    }
+  } finally {
+    clearTimeout(timer);
+    if (token === chatReadEpoch) {
+      enableChat();
+      if (chatOpen && !authBlocked && !paused && !document.hidden)
+        chatTimer = setTimeout(readChat, 1000);
+    }
+  }
+}
+el("chat-toggle").onclick = () => {
+  if (authBlocked) return;
+  if (chatOpen) { closeChat(); return; }
+  chatOpen = true; el("paper-chat").hidden = false;
+  el("chat-toggle").setAttribute("aria-expanded","true");
+  return readChat(true);
+};
+el("chat-close").onclick = closeChat;
+// Implicit submission (including an IME confirmation) is never a send gesture.
+el("chat-form").onsubmit = event => event.preventDefault();
+el("chat-text").oncompositionstart = () => { composing = true; enableChat(); };
+el("chat-text").oncompositionend = () => { composing = false; enableChat(); };
+el("chat-text").onkeydown = event => {
+  if (event.key !== "Enter" || composing || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  if (!event.repeat && !globalThis.matchMedia?.("(pointer: coarse)").matches) return sendChat();
+};
+el("chat-send").onclick = sendChat;
+async function sendChat() {
+  if (composing || authBlocked || !chatOpen || !chatCanSend || chatSending) return;
+  const input = el("chat-text"), text = input.value, token = authEpoch;
+  if (!text.trim() || text.trimStart().startsWith("/")) {
+    el("chat-result").textContent = "コマンドではなく、発話を入力してください。"; return;
+  }
+  chatSending = true; input.value = ""; enableChat();
+  el("chat-result").textContent = "送信中…";
+  let message = "送信結果は不明です。自動再送はしません。";
+  try {
+    const result = await request(chatPath, AbortSignal.timeout(3000), true, {text});
+    if (result.status === "ACCEPTED") message = "Paperが受け付けました。";
+    if (result.status === "REJECTED") message = "送信は拒否されました。";
+    if (result.status === "UNAVAILABLE") message = "送信は利用できません。";
+  } catch { /* No retry. */ }
+  finally {
+    chatSending = false; enableChat();
+    if (token === authEpoch && chatOpen) el("chat-result").textContent = message;
+  }
+}
+el("logout").hidden = !authRequired;
 poll();

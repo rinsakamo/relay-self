@@ -1,21 +1,84 @@
 import argparse
 import asyncio
 import json
+import logging
 import signal
 import sqlite3
 import sys
 import tomllib
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .backup import restore_bundle
+from .budget import BudgetTargets
+from .console_settings import console_endpoint, session_store
 from .control import endpoint, runtime_window
-from .plugins import MockBackend, MockWorldBody, SurvivalWorld
+from .llama_backend import LlamaBackend
+from .llama_profile import llama_profile_preparation
+from .minecraft_dev import DevStartup, ObservationStartup, configured_world
+from .plugins import (
+    BodyTransportLost,
+    MockBackend,
+    MockWorldBody,
+    PaperUnavailable,
+    PreparationOutage,
+    SurvivalWorld,
+)
 from .runtime import start
 from .state import nonempty, require
 from .storage import create, exclusive
 
 
-def config(path, creating):
+@dataclass(frozen=True)
+class RestartPolicy:
+    delay_seconds: int = 10
+    max_restarts: int = 3
+    reset_seconds: int = 600
+    paper_seconds: int = 60
+
+    def __post_init__(self):
+        require(
+            all(
+                type(n) is int and 1 <= n <= 86400
+                for n in (self.delay_seconds, self.reset_seconds, self.paper_seconds)
+            )
+            and type(self.max_restarts) is int
+            and 0 <= self.max_restarts <= 100,
+            "invalid restart limits",
+        )
+
+
+def restart_delay(exc, policy, failures, *, body, backend):
+    """Only explicit transient errors and confirmed old-session release permit a fresh start."""
+    if not all(getattr(plugin, "restart_safe", False) is True for plugin in (body, backend)):
+        return None
+    errors = exc if isinstance(exc, ExceptionGroup) else ExceptionGroup("start", [exc])
+    transient, other = errors.split((PreparationOutage, BodyTransportLost, PaperUnavailable))
+    if other is not None:
+        return None
+    if transient.split(PaperUnavailable)[1] is None:
+        return policy.paper_seconds, failures
+    if failures < policy.max_restarts:
+        return policy.delay_seconds, failures + 1
+    logging.error("Automatic restart limit reached (%s)", failures)
+    return None
+
+
+def _new_world(world):
+    if isinstance(world, DevStartup):
+        raise ValueError("Minecraft DEV requires the locked individual directory")
+    if isinstance(world, ObservationStartup):
+        from adapters.mineflayer.v02_observe import MineflayerObservationBody
+
+        return MineflayerObservationBody(world.native(), allow_respawn=True)
+    if world == "mock_survival":
+        return SurvivalWorld()
+    if world == "mock":
+        return MockWorldBody()
+    raise ValueError("unsupported WorldBody")
+
+
+def config(path, creating, *, launch_options=None):
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     require(
         data.keys()
@@ -23,6 +86,9 @@ def config(path, creating):
             "directory",
             "world",
             "backend",
+            "llama_cpp",
+            "minecraft_observe",
+            "minecraft_dev",
             "soul",
             "initial_self",
             "save_seconds",
@@ -30,15 +96,67 @@ def config(path, creating):
             "backup_retention",
             "backup_daily",
             "backup_time",
+            "restart",
+            "console",
         },
         "unknown config key",
     )
+    if "console" in data:
+        lan = console_endpoint(data["console"], path.resolve().parent)
+        if launch_options is not None:
+            launch_options["lan"] = lan
+    if "restart" in data:
+        settings = data["restart"]
+        require(
+            isinstance(settings, dict)
+            and settings.keys()
+            <= {"delay_seconds", "max_restarts", "reset_seconds", "paper_seconds"},
+            "invalid restart configuration",
+        )
+        policy = RestartPolicy(**settings)
+        if launch_options is not None:
+            launch_options["restart_policy"] = policy
     require(nonempty(data.get("directory")), "directory required")
-    require(
-        data.get("world", "mock") in ("mock", "mock_survival")
-        and data.get("backend", "mock") == "mock",
-        "only mock plugins available",
-    )
+    backend_type = data.get("backend", "mock")
+    require(backend_type in ("mock", "llama_cpp"), "unsupported Backend")
+    world = configured_world(data, backend_type)
+    profile_preparation = budget_targets = None
+    if backend_type == "llama_cpp":
+        settings = data.get("llama_cpp")
+        require(
+            isinstance(settings, dict)
+            and {"endpoint", "model"}
+            <= settings.keys()
+            <= {"endpoint", "model", "profile", "budget"},
+            "llama_cpp requires endpoint and model settings",
+        )
+        backend = LlamaBackend(settings["endpoint"], settings["model"])
+        if "budget" in settings:
+            targets = settings["budget"]
+            require("profile" in settings, "llama_cpp.budget requires llama_cpp.profile")
+            require(
+                isinstance(targets, dict)
+                and targets.keys() == {"select_seconds", "think_seconds", "think_output_tokens"},
+                "invalid llama_cpp.budget settings",
+            )
+            budget_targets = BudgetTargets(**targets)
+        if "profile" in settings:
+            profile = settings["profile"]
+            require(
+                isinstance(profile, dict)
+                and {"directory", "rig"} <= profile.keys() <= {"directory", "rig", "force"}
+                and nonempty(profile["directory"])
+                and type(profile.get("force", False)) is bool,
+                "invalid llama_cpp.profile settings",
+            )
+            profile_preparation = llama_profile_preparation(
+                (path.parent / profile["directory"]).resolve(),
+                profile["rig"],
+                force=profile.get("force", False),
+            )
+    else:
+        require("llama_cpp" not in data, "llama_cpp settings require the llama_cpp Backend")
+        backend = MockBackend()
     if creating or "soul" in data:
         require(nonempty(data.get("soul")), "soul text required")
     texts = data.get("initial_self", [])
@@ -75,8 +193,11 @@ def config(path, creating):
         data.get("soul"),
         texts,
         interval,
-        data.get("world", "mock"),
+        world,
         options,
+        backend,
+        budget_targets,
+        profile_preparation,
     )
 
 
@@ -87,6 +208,7 @@ def active(session):
 
     session.individual.continuity.subscribe(report)
     p = session.perception
+    budget = {"cognition_budgets": asdict(session.budgets)} if session.budgets else {}
     print(
         json.dumps(
             dict(
@@ -97,19 +219,42 @@ def active(session):
                 sequence=p.sequence,
                 BodyHealth=p.get("BodyHealth").state.value,
                 BodyHunger=p.get("BodyHunger").state.value,
+                **budget,
             )
         ),
         flush=True,
     )
 
 
-async def launch(root, interval, world, backup_options=None):
+async def launch(
+    root,
+    interval,
+    world,
+    backup_options=None,
+    *,
+    backend=None,
+    profile_preparation=None,
+    budget_targets=None,
+    restart_policy=RestartPolicy(),
+    arm_isolated_dev=False,
+):
+    if isinstance(world, DevStartup):
+        require(arm_isolated_dev is True, "isolated DEV session is not armed")
+        if world.sends:
+            require(
+                isinstance(backend, LlamaBackend)
+                and profile_preparation is not None and budget_targets is not None,
+                "outbound Minecraft requires the budgeted Backend",
+            )
+    backend = MockBackend() if backend is None else backend
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     operation = None
     session_id = None
     requested_from = None
     closing = False
+    active_since = None
+    failures = 0
 
     def shutdown():
         nonlocal closing
@@ -120,8 +265,9 @@ async def launch(root, interval, world, backup_options=None):
         loop.add_signal_handler(sig, shutdown)
 
     def on_active(session):
-        nonlocal session_id
+        nonlocal session_id, active_since
         session_id = session.session_id
+        active_since = loop.time()
         active(session)
 
     async def manage(request):
@@ -141,6 +287,8 @@ async def launch(root, interval, world, backup_options=None):
             return dict(status="REJECTED")
         if stop.is_set():
             return dict(status="BUSY")
+        if op == "restart" and isinstance(world, DevStartup):
+            return dict(status="REJECTED", reason="LOCAL_DEV_START_REQUIRED")
         if op == "restart" and session_id is None:
             return dict(status="REJECTED", reason="NOT_RUNNING")
         operation = op
@@ -151,29 +299,59 @@ async def launch(root, interval, world, backup_options=None):
     with exclusive(root):
         async with endpoint(root / "launcher.sock", manage):
             while True:
-                body = SurvivalWorld() if world == "mock_survival" else MockWorldBody()
-                await start(
-                    root,
-                    MockBackend(),
-                    body,
-                    stop,
-                    on_active,
-                    interval=interval,
-                    backup_options=backup_options,
-                    locked=True,
-                    control=runtime_window,
-                )
-                if operation != "restart" or closing:
-                    break
+                body = world.body(root) if isinstance(world, DevStartup) else _new_world(world)
+                try:
+                    await start(
+                        root,
+                        backend,
+                        body,
+                        stop,
+                        on_active,
+                        interval=interval,
+                        timeout=30 if profile_preparation else 10,
+                        profile_preparation=profile_preparation,
+                        budget_targets=budget_targets,
+                        backup_options=backup_options,
+                        locked=True,
+                        control=runtime_window,
+                    )
+                except (ConnectionError, ExceptionGroup) as exc:
+                    if stop.is_set() or isinstance(world, DevStartup):
+                        raise  # One explicitly armed DEV launch never reconnects or retries.
+                    if (
+                        active_since is not None
+                        and loop.time() - active_since >= restart_policy.reset_seconds
+                    ):
+                        failures = 0
+                    retry = restart_delay(exc, restart_policy, failures, body=body, backend=backend)
+                    if retry is None:
+                        raise
+                    delay, failures = retry
+                    requested_from, session_id = session_id, None
+                    operation = "restarting"
+                    logging.warning("Session ended: %s; fresh start in %ds", exc, delay)
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                    if stop.is_set():
+                        break
+                else:
+                    if operation != "restart" or closing:
+                        break
+                    failures = 0
                 stop = asyncio.Event()
-                session_id = None
+                active_since = session_id = None
                 operation = "restarting"
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="relay")
+    parser = argparse.ArgumentParser(prog="relay", allow_abbrev=False)
     parser.add_argument(
-        "command", choices=("create", "start", "restore", "console"), default="start", nargs="?"
+        "command",
+        choices=("create", "start", "restore", "console", "console-password", "console-revoke-all"),
+        default="start",
+        nargs="?",
     )
     parser.add_argument("--config", type=Path, default=Path("relay.toml"))
     restore_modes = parser.add_mutually_exclusive_group()
@@ -181,14 +359,48 @@ def main():
     restore_modes.add_argument("--resume-restore", action="store_true")
     restore_modes.add_argument("--rollback-restore", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--arm-isolated-dev", action="store_true")
     args = parser.parse_args()
     try:
         creating = args.command == "create"
-        root, soul, texts, interval, world, backup_options = config(args.config, creating)
         has_restore = bool(args.backup_from or args.resume_restore or args.rollback_restore)
         require(has_restore == (args.command == "restore"), "restore requires an explicit mode")
+        require(
+            not args.arm_isolated_dev or args.command == "start",
+            "only start can arm a Minecraft DEV session",
+        )
+        if args.command in ("console-password", "console-revoke-all"):
+            # Local revocation must not depend on unrelated World, Backend or TLS settings.
+            directory = tomllib.loads(args.config.read_text(encoding="utf-8")).get("directory")
+            require(nonempty(directory), "directory required")
+            root = (args.config.parent / directory).resolve()
+            sessions = session_store(root, args.config.resolve())
+            if args.command == "console-password":
+                import getpass
+
+                from .console_login import set_password
+
+                require(sys.stdin.isatty(), "set the Console password in a local terminal")
+                password = getpass.getpass("Console password: ")
+                require(password == getpass.getpass("Confirm: "), "passwords do not match")
+                set_password(sessions, password)
+            else:
+                sessions.revoke_all()
+            print(json.dumps(dict(status="REVOKED_ALL")))
+            return 0
+        launch_options = {}
+        root, soul, texts, interval, world, backup_options, backend, targets, profile = config(
+            args.config, creating, launch_options=launch_options
+        )
+        lan = launch_options.pop("lan", None)
+        dev = isinstance(world, DevStartup)
+        if args.command == "start":
+            require(args.arm_isolated_dev == dev, "minecraft_dev requires --arm-isolated-dev")
         if creating:
-            print(json.dumps(dict(status="CREATED", self_id=create(root, soul, texts))))
+            created_id = create(root, soul, texts)
+            if dev:
+                world.provision(root, created_id)
+            print(json.dumps(dict(status="CREATED", self_id=created_id)))
         elif args.command == "restore":
             generation = restore_bundle(root, args.backup_from, rollback=args.rollback_restore)
             print(json.dumps(dict(status="RESTORED", generation=generation)))
@@ -196,9 +408,24 @@ def main():
             from .console import serve_console
 
             require(1 <= args.port <= 65535, "invalid port")
-            serve_console(root, args.config.resolve(), args.port)
+            serve_console(
+                root, args.config.resolve(), args.port, lan=lan,
+                **({"local_start_only": True} if dev else {}),
+            )
         else:
-            asyncio.run(launch(root, interval, world, backup_options))
+            asyncio.run(
+                launch(
+                    root,
+                    interval,
+                    world,
+                    backup_options,
+                    backend=backend,
+                    profile_preparation=profile,
+                    **launch_options,
+                    **({"arm_isolated_dev": True} if dev else {}),
+                    **({"budget_targets": targets} if targets is not None else {}),
+                )
+            )
     except (OSError, ValueError, sqlite3.Error, ExceptionGroup, ImportError) as exc:
         print(f"relay: {exc or type(exc).__name__}", file=sys.stderr)
         return 1

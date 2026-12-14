@@ -17,9 +17,9 @@ const EFFECTS = new Set([
   'attack_entity'
 ])
 
-const MAX_NEARBY_ENTITY_DISTANCE = 16
-const MAX_NEARBY_ENTITIES = 16
-const NEARBY_ENTITY_SOURCE_SCOPE = 'mineflayer_entity_registry'
+export const MAX_NEARBY_ENTITY_DISTANCE = 16
+export const MAX_NEARBY_ENTITIES = 16
+export const NEARBY_ENTITY_SOURCE_SCOPE = 'mineflayer_entity_registry'
 
 function requireObject (name, value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -42,6 +42,16 @@ function requireExactKeys (name, value, keys) {
 function requireText (name, value) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(name + ' must be a non-empty string')
+  }
+  return value
+}
+
+function requireProbeRequestId (value) {
+  if (
+    typeof value !== 'string' || value.length < 1 || value.length > 128 ||
+    !/^[A-Za-z0-9]/.test(value) || /[^A-Za-z0-9._:-]/.test(value)
+  ) {
+    throw new Error('probe request_id must be 1..128 ASCII identifier characters')
   }
   return value
 }
@@ -95,6 +105,14 @@ export function parseArgs (argv) {
       config.port = parsePort(value)
     } else if (key === '--username') {
       config.username = requireText('username', value)
+    } else if (key === '--chat') {
+      if (config.chat !== undefined || !['receive', 'reply_public'].includes(value)) {
+        throw new Error('invalid chat mode')
+      }
+      config.chat = value
+    } else if (key === '--move') {
+      if (config.move !== undefined || value !== 'adjacent_once') throw new Error('invalid move mode')
+      config.move = value
     } else if (key === '--version') {
       config.version = requireText('version', value)
     } else {
@@ -102,12 +120,27 @@ export function parseArgs (argv) {
     }
   }
 
+  if (config.chat && (config.host !== '127.0.0.1' || config.port === 25565 || config.version !== '1.21.8')) {
+    throw new Error('chat requires a dedicated loopback DEV world')
+  }
+  if (config.move && (config.host !== '127.0.0.1' || config.port === 25565 || config.version !== '1.21.8')) {
+    throw new Error('adjacent_once requires a dedicated loopback DEV world')
+  }
   return Object.freeze(config)
 }
 
 export function parseCommand (raw) {
   const value = requireObject('command', raw)
   requireText('command type', value.type)
+
+  if (value.type === 'chat_reply') {
+    requireExactKeys('chat reply', value, ['type', 'request_id', 'input_seq', 'expires_at', 'text'])
+    requireProbeRequestId(value.request_id)
+    if (!Number.isSafeInteger(value.input_seq) || value.input_seq <= 0 ||
+        !Number.isSafeInteger(value.expires_at) || value.expires_at <= 0 ||
+        typeof value.text !== 'string') throw new Error('invalid chat reply')
+    return Object.freeze({ ...value })
+  }
 
   if (value.type === 'effect') {
     requireText('action_id', value.action_id)
@@ -116,25 +149,53 @@ export function parseCommand (raw) {
       throw new Error('unsupported effect: ' + value.effect)
     }
 
+    if (Object.hasOwn(value, 'witness')) {
+      const { witness, remaining, seen_since: since, step_seq: step, ...original } = value
+      const command = parseCommand(original)
+      if (!['set_control', 'clear_controls', 'equip_item', 'consume_held', 'attack_entity'].includes(command.effect)) {
+        throw new Error('unsupported witnessed effect')
+      }
+      const scoped = { ...command, witness: requireProbeRequestId(witness) }
+      if (command.effect === 'attack_entity') {
+        if (!Number.isSafeInteger(since) || since < 0) throw new Error('missing NPC generation')
+        scoped.seen_since = since
+      } else if (Object.hasOwn(value, 'seen_since')) {
+        throw new Error('unexpected NPC generation')
+      }
+      if (Object.hasOwn(value, 'remaining')) {
+        if (command.effect !== 'set_control' || command.pulse_ms !== 200 ||
+            !Number.isFinite(remaining) || remaining < 0) throw new Error('invalid approach distance')
+        scoped.remaining = remaining
+      }
+      if (Object.hasOwn(value, 'step_seq')) {
+        if (!Number.isSafeInteger(step) || step <= 0 || scoped.control !== 'forward' ||
+            scoped.remaining === undefined) throw new Error('invalid adjacent MOVE binding')
+        scoped.step_seq = step
+      }
+      return Object.freeze(scoped)
+    }
+
     if (value.effect === 'set_control') {
-      requireExactKeys(
-        'set_control command',
-        value,
-        ['type', 'action_id', 'effect', 'control', 'state']
-      )
+      const fields = ['type', 'action_id', 'effect', 'control', 'state']
+      const timed = Object.hasOwn(value, 'pulse_ms')
+      if (timed) fields.push('pulse_ms')
+      requireExactKeys('set_control command', value, fields)
       if (!CONTROLS.has(value.control)) {
         throw new Error('unsupported control: ' + String(value.control))
       }
       if (typeof value.state !== 'boolean') {
         throw new Error('set_control state must be boolean')
       }
-      return Object.freeze({
-        type: 'effect',
-        action_id: value.action_id,
-        effect: value.effect,
-        control: value.control,
-        state: value.state
-      })
+      if (timed && (value.pulse_ms !== 200 || !value.state ||
+          !['forward', 'back', 'left', 'right'].includes(value.control))) {
+        throw new Error('timed MOVE requires a 200 ms directional start')
+      }
+      const command = {
+        type: 'effect', action_id: value.action_id, effect: value.effect,
+        control: value.control, state: value.state
+      }
+      if (timed) command.pulse_ms = value.pulse_ms
+      return Object.freeze(command)
     }
 
     if (value.effect === 'equip_item') {
@@ -193,6 +254,10 @@ export function parseCommand (raw) {
   }
 
   if (value.type === 'observe') {
+    if (Object.hasOwn(value, 'request_id')) {
+      requireExactKeys('correlated observe command', value, ['type', 'request_id'])
+      return Object.freeze({ type: 'observe', request_id: requireProbeRequestId(value.request_id) })
+    }
     requireExactKeys('observe command', value, ['type'])
     return Object.freeze({ type: 'observe' })
   }
@@ -258,15 +323,20 @@ function distance (a, b) {
   return Math.sqrt(dx * dx + dy * dy + dz * dz)
 }
 
-function nearbyEntityObservation (bot) {
+function nearbyEntityObservation (bot, goneId, scope) {
   const origin = bot.entity.position
+  let known = !!bot.entities && typeof bot.entities === 'object' && !Array.isArray(bot.entities) &&
+    bot.entities[bot.entity.id] === bot.entity
   const candidates = Object.values(bot.entities || {})
-    .filter((entity) => (
-      entity &&
-      entity.id !== bot.entity.id &&
-      entity.position &&
-      Number.isInteger(entity.id)
-    ))
+    .filter(entity => {
+      if (entity === bot.entity || (goneId !== undefined && entity?.id === goneId)) return false
+      if (!Number.isInteger(entity?.id) || !entity.position ||
+          (scope && (entity.id === bot.entity.id || !scope.currentEntity(entity)))) {
+        known = false
+        return false
+      }
+      return entity.id !== bot.entity.id
+    })
     .map((entity) => {
       const entityDistance = distance(origin, entity.position)
       return {
@@ -289,6 +359,7 @@ function nearbyEntityObservation (bot) {
     .sort((a, b) => a.distance - b.distance || a.id - b.id)
 
   return {
+    known,
     entities: candidates.slice(0, MAX_NEARBY_ENTITIES),
     coverage: {
       source_scope: NEARBY_ENTITY_SOURCE_SCOPE,
@@ -300,12 +371,12 @@ function nearbyEntityObservation (bot) {
   }
 }
 
-export function snapshotFromBot (bot) {
+export function snapshotFromBot (bot, goneId = undefined, scope = undefined) {
   if (!bot || !bot.entity || !bot.entity.position) {
     throw new Error('bot position is unavailable before spawn')
   }
 
-  const nearby = nearbyEntityObservation(bot)
+  const nearby = nearbyEntityObservation(bot, goneId, scope)
   return {
     health: requireFiniteNumber('bot.health', bot.health),
     food: requireFiniteNumber('bot.food', bot.food),
@@ -322,8 +393,25 @@ export function snapshotFromBot (bot) {
     time: timeSnapshot(bot),
     inventory: inventorySnapshot(bot),
     nearby_entities: nearby.entities,
-    nearby_entities_coverage: nearby.coverage
+    nearby_entities_coverage: nearby.coverage,
+    // Counts cover only confirmed rows. Unknown coverage never proves absence.
+    ...(scope ? { readiness: { hand: scope.handKnown(), nearby: nearby.known } } : {})
   }
+}
+
+// Ported from the original MOVE witness path (Draft #1080), not an effect grant.
+export function admitProbeRequestId (seen, requestId) {
+  if (!(seen instanceof Set)) throw new Error('probe request ledger must be a Set')
+  requireProbeRequestId(requestId)
+  if (seen.has(requestId)) return false
+  seen.add(requestId)
+  return true
+}
+
+export function makeProbePayload (snapshot, requestId = undefined) {
+  requireObject('probe snapshot', snapshot)
+  if (requestId === undefined) return { kind: 'probe', snapshot }
+  return { kind: 'probe', snapshot, request_id: requireProbeRequestId(requestId) }
 }
 
 export function makeEnvelope (sessionId, seq, type, payload = {}) {
