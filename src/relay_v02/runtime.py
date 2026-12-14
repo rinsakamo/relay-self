@@ -1,9 +1,7 @@
 """One event loop. No scheduler or decision policy."""
 
 import asyncio
-import logging
-import sqlite3
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -12,6 +10,7 @@ from .decision import Capability, Cognition, Context, Schema
 from .execution import Action, Execution
 from .memory import Memory, memory
 from .perception import Perception
+from .persistence import Persistence
 from .plugins import Backend, WorldBody
 from .reflex import Reflex
 from .storage import Individual, exclusive, restore
@@ -25,38 +24,14 @@ class Session:
     perception: Perception
     supported_operations: frozenset[str]
     execution: Execution
+    persistence: Persistence
+    reflex: Reflex
 
 
 async def receive(world, perception):
     while True:
         perception.receive(await world.observe())
         await asyncio.sleep(0)
-
-
-async def autosave(state, db, stop, interval):
-    failures = 0
-    while not stop.is_set():
-        try:
-            await asyncio.wait_for(stop.wait(), interval)
-            return
-        except TimeoutError:
-            pass
-        if stop.is_set():
-            return
-        # Take a local copy on the loop. Join the writer before closing the DB,
-        # including on reader failure or cancellation.
-        writer = asyncio.create_task(asyncio.to_thread(state.save, db, state.snapshot()))
-        try:
-            await asyncio.shield(writer)
-            failures = 0
-        except asyncio.CancelledError:
-            await writer
-            raise
-        except (OSError, sqlite3.Error) as error:
-            failures += 1
-            logging.warning("Save Point failed (%d): %s", failures, error)
-            if failures >= 3:
-                raise
 
 
 async def bootstrap(state, backend, world, perception, stack, timeout):
@@ -84,8 +59,11 @@ async def start(
     *,
     timeout=10,
     interval=60,
+    backup_options=None,
+    locked=False,
+    control=None,
 ):
-    with exclusive(root):
+    with nullcontext() if locked else exclusive(root):
         state = restore(root)
         session_id = str(uuid4())
         perception = Perception(state.self_id, session_id)
@@ -126,17 +104,24 @@ async def start(
                     perception.unsubscribe, perception.subscribe(("Threat",), reflex.observe)
                 )
                 reflex.observe(perception.get("Threat"))
-                session = Session(state, session_id, db, perception, operations, execution)
+                persistence = Persistence(state, db, interval=interval, **(backup_options or {}))
+                session = Session(
+                    state, session_id, db, perception, operations, execution, persistence, reflex
+                )
+                if control:
+                    await stack.enter_async_context(control(session, stop))
                 async with asyncio.TaskGroup() as tasks:
                     tasks.create_task(db.consume())
                     reader = tasks.create_task(receive(world, perception))
-                    tasks.create_task(autosave(state, db, stop, interval))
+                    saver = tasks.create_task(persistence.serve(stop))
                     on_active(session)
                     worker = tasks.create_task(execution.serve(stop))
                     await stop.wait()
+                    persistence.wake.set()
                     execution.pending.set()
                     await worker
                     reader.cancel()
                     await reflex.close()
+                    await saver
                     await db.queue.put(None)
-            state.save(db, state.snapshot())
+            await persistence.checkpoint()

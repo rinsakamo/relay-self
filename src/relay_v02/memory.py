@@ -44,6 +44,13 @@ class Memory:
         with self._lock:
             self._db.commit()
 
+    def inspect(self, record_id):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT kind,payload FROM records WHERE id=?", (record_id,)
+            ).fetchone()
+        return {"kind": row[0], "payload": json.loads(row[1])} if row else None
+
     def classify(self, target_type):
         with self._lock:
             row = self._db.execute(

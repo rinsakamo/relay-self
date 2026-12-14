@@ -14,7 +14,7 @@ from .state import Continuity, Soul, Understanding, now, require, valid_id, vali
 
 
 @contextmanager
-def exclusive(root: Path, *, create=False):
+def exclusive(root: Path, *, create=False, restoring=False):
     if create:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
     flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW
@@ -23,12 +23,21 @@ def exclusive(root: Path, *, create=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("individual already locked") from exc
-        require(not (root / "restore.incomplete").exists(), "explicit restore incomplete")
+        if not restoring:
+            require(not (root / "restore.incomplete").exists(), "explicit restore incomplete")
         if create:
             require(
                 all(p.name == "self.lock" for p in root.iterdir()), "individual directory not empty"
             )
         yield
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def read_json(path):
@@ -73,11 +82,7 @@ class Individual:
             file.close()
             db.commit()
             os.replace(file.name, self.root / target)
-            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            sync_dir(self.root)
         self.current = target
         self.generation += 1
 

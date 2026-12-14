@@ -19,6 +19,12 @@ name = "relay-self"
 version = "0.2.0.dev1"
 requires-python = ">=3.12"
 
+[project.optional-dependencies]
+console = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
+
+[tool.setuptools.package-data]
+relay_v02 = ["console_assets/*"]
+
 [project.scripts]
 relay = "relay_v02.cli:main"
 

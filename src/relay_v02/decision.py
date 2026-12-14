@@ -181,9 +181,11 @@ class Context:
         active = tuple(self.active())
         options = {}
         seen = set()
+        extracted = []
 
         def eligible(candidates):
             for candidate in candidates:
+                extracted.append(asdict(candidate))
                 skill = candidate.skill
                 key = (skill.operation, skill.target)
                 if (
@@ -262,7 +264,7 @@ class Context:
             if len(render()) > max_chars:
                 body["understanding"].pop()
                 break
-        return render(), options
+        return render(), options, extracted
 
 
 class Cognition:
@@ -271,22 +273,60 @@ class Cognition:
         self.backend = backend
         self.slot = asyncio.Lock()
         self.max_chars = 4096
+        self.latest = None
+        self.phase = "IDLE"
 
     async def decide(self, pending=None, *, pick=None):
-        async with self.slot:
-            if pending is not None:
-                pending.clear()
-            compiled = self.context.compile(self.max_chars, pick)
-            if compiled is None:
-                return None
-            prompt, options = compiled
-            try:
-                async with asyncio.timeout(5):
-                    answer = await self.backend.select(prompt, tuple(options))
-            except TimeoutError:
-                logging.warning("SELECT timed out")
-                return None
-            if type(answer) is not str or answer not in options:
-                logging.warning("Invalid SELECT identifier")
-                return None
-            return answer, options[answer]
+        loop = asyncio.get_running_loop()
+        requested = loop.time()
+        self.phase = "WAIT"
+        try:
+            async with self.slot:
+                waited = loop.time() - requested
+                if pending is not None:
+                    pending.clear()
+                self.phase = "COMPILE"
+                compiled = self.context.compile(self.max_chars, pick)
+                if compiled is None:
+                    return None
+                prompt, options, extracted = compiled
+                presented = json.loads(prompt)
+                view = {
+                    "profile": presented["profile"],
+                    "candidates": extracted,
+                    "presented": presented["options"],
+                    "basis": presented["current"],
+                    "selected": None,
+                    "status": "INFERENCE",
+                    "characters": len(prompt),
+                    "wait_ms": round(waited * 1000, 2),
+                    "input_sequence": self.context.capability.perception.sequence,
+                    "prompt": prompt,
+                }
+                self.latest = view
+                self.phase = "INFERENCE"
+                started = loop.time()
+                try:
+                    async with asyncio.timeout(5):
+                        answer = await self.backend.select(prompt, tuple(options))
+                except TimeoutError:
+                    view["status"] = "TIMEOUT"
+                    logging.warning("SELECT timed out")
+                    return None
+                except asyncio.CancelledError:
+                    view["status"] = "CANCELLED"
+                    raise
+                except Exception:
+                    view["status"] = "ERROR"
+                    raise
+                finally:
+                    view["inference_ms"] = round((loop.time() - started) * 1000, 2)
+                if type(answer) is not str or answer not in options:
+                    view["status"] = "INVALID_IDENTIFIER"
+                    logging.warning("Invalid SELECT identifier")
+                    return None
+                view["selected"] = answer
+                view["status"] = "SELECTED" if options[answer] else "DEFER"
+                return answer, options[answer]
+        finally:
+            self.phase = "IDLE"
