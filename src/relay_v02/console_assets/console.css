@@ -1,0 +1,24 @@
+:root{color-scheme:dark;--bg:#131720;--panel:#1e2635;--fg:#eef2fa;--muted:#afbdd1;--accent:#88a9ff;--line:#354156}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,sans-serif;display:grid;grid-template-columns:12rem minmax(0,1fr);min-height:100vh;grid-template-rows:auto 1fr}
+header{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;padding:1.25rem clamp(1rem,4vw,3rem);border-bottom:1px solid var(--line);gap:1rem}
+h1,h2,h3,p{margin:.25em 0 .55em}
+h1{font-size:1.6rem;display:inline} .brand{color:var(--accent);font-weight:750;letter-spacing:.15em;margin-right:.7rem}
+small,#identity,#notice{color:var(--muted)}
+.live{display:flex;justify-content:flex-end;gap:.5rem;align-items:center;flex-wrap:wrap}
+#status{border:1px solid currentColor;border-radius:1rem;padding:.12rem .65rem;font-size:.85rem;color:var(--muted)}
+#status[data-state=RUNNING]{color:#8ee2b2} #status[data-state=STARTING],#status[data-state=STOPPING]{color:var(--accent)}
+#status[data-state=UNAVAILABLE],#status[data-state=RESTORE_INCOMPLETE]{color:#ffb2a7}
+nav{padding:1rem;display:flex;flex-direction:column;gap:.4rem;border-right:1px solid var(--line)}
+button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:.5rem;padding:.55rem .8rem;cursor:pointer;font:inherit;min-height:2.5rem}
+button[aria-current],button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:disabled{opacity:.45;cursor:not-allowed}
+main{padding:1.5rem clamp(1rem,4vw,3rem);max-width:78rem;width:100%;overflow-wrap:anywhere}
+#report{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,23rem),1fr));gap:1rem}
+article{padding:1rem;border:1px solid var(--line);border-radius:.65rem;background:var(--panel);min-width:0}
+pre{font:14px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:29rem;overflow:auto;color:var(--fg);margin:.25rem 0}
+.commands{display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.6rem}
+#prompt,#soul{margin-top:1rem}
+[hidden]{display:none!important}
+@media(max-width:700px){body{display:block;padding-bottom:4.5rem}header{align-items:flex-start}.live small{flex-basis:100%;text-align:right}nav{position:fixed;bottom:0;left:0;right:0;background:var(--bg);padding:.45rem;display:grid;grid-template-columns:repeat(5,1fr);border-top:1px solid var(--line);z-index:1}nav button{padding:.4rem}}
