@@ -9,3 +9,18 @@ src = ["src", "tests", "."]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relay-self"
+version = "0.2.0.dev1"
+requires-python = ">=3.12"
+
+[project.scripts]
+relay = "relay_v02.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
