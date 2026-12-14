@@ -96,13 +96,56 @@ class MockWorldBody:
 class SurvivalWorld(MockWorldBody):
     """One stationary CPU body. Only the adapter mutates the simulated world."""
 
-    def __init__(self, *, hunger=12, health=16, bread=1, stationary=1):
+    def __init__(
+        self,
+        *,
+        hunger=12,
+        health=16,
+        bread=1,
+        stationary=1,
+        apple=None,
+        return_margin=None,
+        threat=None,
+    ):
         super().__init__()
         self.hunger = hunger
         self.health = health
         self.bread = bread
         self.stationary = stationary
+        self.apple = apple
+        self.return_margin = return_margin
+        self.at_shelter = 0
+        self.threat = threat
         self.handlers = {"EAT": self.eat, "REST": self.rest}
+        if return_margin is not None:
+            self.handlers["MOVE"] = self.go_home
+        if threat is not None:
+            self.handlers["BRACE"] = self.brace
+        self.resources = {"EAT": "hands", "REST": "posture", "MOVE": "posture", "BRACE": "hands"}
+        self.held = set()
+        self.rejected = set()
+
+    async def before_apply(self, operation):
+        """CPU fixture hook; ordinary mock operations complete without waiting."""
+
+    async def operate(self, operation, target, ref):
+        if not self.connected or (ref.self_id, ref.session_id) != self.identity:
+            return Receipt(ref, None, "STALE")
+        resource = self.resources.get(operation)
+        if operation not in self.handlers:
+            return Receipt(ref, None, "REJECTED")
+        if resource in self.held:
+            self.rejected.add(operation)
+            self.publish()
+            return Receipt(ref, None, "BUSY")
+        self.held.add(resource)
+        try:
+            await self.before_apply(operation)
+            return await super().operate(operation, target, ref)
+        finally:
+            self.held.remove(resource)
+            if self.connected and any(self.resources[o] == resource for o in self.rejected):
+                self.publish()
 
     def states(self):
         return (
@@ -110,12 +153,26 @@ class SurvivalWorld(MockWorldBody):
             State("BodyHunger", self.hunger),
             State("Inventory", self.bread, "bread"),
             State("Stationary", self.stationary),
+            *((State("Inventory", self.apple, "apple"),) if self.apple is not None else ()),
+            *(
+                (State("ReturnMargin", self.return_margin), State("AtShelter", self.at_shelter))
+                if self.return_margin is not None
+                else ()
+            ),
+            *((State("Threat", self.threat),) if self.threat is not None else ()),
+            *(
+                State("BodyBusy", int(self.resources[o] in self.held), o)
+                for o in sorted(self.rejected)
+            ),
         )
 
     def eat(self, target):
-        if target != "bread" or not self.bread or self.hunger is None or self.hunger >= 20:
+        if target not in ("bread", "apple") or self.hunger is None or self.hunger >= 20:
             return False
-        self.bread -= 1
+        quantity = getattr(self, target)
+        if not quantity:
+            return False
+        setattr(self, target, quantity - 1)
         self.hunger = min(20, self.hunger + 8)
         return True
 
@@ -123,4 +180,17 @@ class SurvivalWorld(MockWorldBody):
         if target != "self" or not self.stationary or self.health is None or self.health >= 20:
             return False
         self.health = min(20, self.health + 4)
+        return True
+
+    def go_home(self, target):
+        if target != "shelter" or self.return_margin is None or self.return_margin >= 5:
+            return False
+        self.at_shelter = 1
+        self.return_margin = 10
+        return True
+
+    def brace(self, target):
+        if target != "self" or self.threat != 1:
+            return False
+        self.threat = 0
         return True

@@ -13,6 +13,7 @@ from .execution import Action, Execution
 from .memory import Memory, memory
 from .perception import Perception
 from .plugins import Backend, WorldBody
+from .reflex import Reflex
 from .storage import Individual, exclusive, restore
 
 
@@ -95,7 +96,9 @@ async def start(
                 schema = Schema(cap.replace)
                 context = Context(state, cap)
                 cognition = Cognition(context, backend)
-                execution = Execution(cap, cognition, Action(world, cap), state.continuity)
+                action = Action(world, cap)
+                execution = Execution(cap, cognition, action, state.continuity)
+                reflex = Reflex(action, state.continuity)
                 stack.callback(
                     perception.unsubscribe, perception.subscribe(schema.rules, schema.observe)
                 )
@@ -118,6 +121,11 @@ async def start(
                     return
                 state.continuity.session_started(session_id)
                 cap.operations = operations
+                stack.push_async_callback(reflex.close)
+                stack.callback(
+                    perception.unsubscribe, perception.subscribe(("Threat",), reflex.observe)
+                )
+                reflex.observe(perception.get("Threat"))
                 session = Session(state, session_id, db, perception, operations, execution)
                 async with asyncio.TaskGroup() as tasks:
                     tasks.create_task(db.consume())
@@ -129,5 +137,6 @@ async def start(
                     execution.pending.set()
                     await worker
                     reader.cancel()
+                    await reflex.close()
                     await db.queue.put(None)
             state.save(db, state.snapshot())

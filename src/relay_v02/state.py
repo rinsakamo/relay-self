@@ -196,7 +196,11 @@ class Continuity:
             if discarded and current is None:
                 current = session
                 sessions.add(session)
-            require(session in sessions and session == current and event["source"] == "Execution")
+            require(
+                session in sessions
+                and session == current
+                and event["source"] in ("Execution", "Reflex")
+            )
             require(kind in ("SELECTED", "RUN_STARTED", "RUN_ENDED"))
             payload = event["payload"]
             require(

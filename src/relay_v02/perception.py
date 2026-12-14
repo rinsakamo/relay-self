@@ -34,6 +34,10 @@ class Observation:
     frame: Frame | None
 
 
+LIMITS = {"Inventory": 64, "Stationary": 1, "BodyBusy": 1, "Threat": 1, "AtShelter": 1}
+KINDS = {"BodyHealth", "BodyHunger", "ReturnMargin", *LIMITS}
+
+
 class Perception:
     def __init__(self, self_id, session_id):
         self.self_id = self_id
@@ -43,6 +47,7 @@ class Perception:
         self._updated = asyncio.Event()
         self._subscriptions = {}
         self._ids = count()
+        self._frame_receivers = {}
 
     def subscribe(self, types, receiver: Callable[[Observation], None]):
         token = next(self._ids)
@@ -51,6 +56,11 @@ class Perception:
 
     def unsubscribe(self, token):
         self._subscriptions.pop(token, None)
+
+    def subscribe_frames(self, receiver):
+        token = next(self._ids)
+        self._frame_receivers[token] = receiver
+        return lambda: self._frame_receivers.pop(token, None)
 
     def get(self, kind, subject="self"):
         return self._cache.get((kind, subject), Observation(State(kind, None, subject), None))
@@ -74,17 +84,12 @@ class Perception:
         changes = []
         for item in frame.percepts:
             require(
-                isinstance(item, State)
-                and item.type in ("BodyHealth", "BodyHunger", "Inventory", "Stationary")
-                and nonempty(item.subject),
+                isinstance(item, State) and item.type in KINDS and nonempty(item.subject),
                 "invalid State",
             )
             require(
                 item.value is None
-                or (
-                    type(item.value) is int
-                    and 0 <= item.value <= {"Inventory": 64, "Stationary": 1}.get(item.type, 20)
-                ),
+                or (type(item.value) is int and 0 <= item.value <= LIMITS.get(item.type, 20)),
                 "invalid value",
             )
             key = (item.type, item.subject)
@@ -94,6 +99,8 @@ class Perception:
                 changes.append(updates[key])
         self.sequence = frame.sequence
         self._cache.update(updates)
+        for receiver in tuple(self._frame_receivers.values()):
+            receiver(frame)
         self._updated.set()
         self._updated.clear()
         for observation in changes:
