@@ -24,8 +24,22 @@ class Receipt:
     reason: str
 
 
+class Inference(Protocol):
+    # A successful reply includes positive evidence that this inference has stopped.
+    # Losing the reply (including an exception) is not evidence of a free slot.
+    @property
+    def reply(self) -> asyncio.Future[str]: ...
+
+    async def stop(self) -> bool:
+        """Request cancellation if supported and confirm this request actually stopped."""
+        ...
+
+
 class Backend(Protocol):
-    async def select(self, prompt: str, identifiers: tuple[str, ...]) -> str: ...
+    def begin_select(self, prompt: str, identifiers: tuple[str, ...]) -> Inference:
+        """Return a handle before dispatching; a synchronous failure must not dispatch."""
+        ...
+
     async def connect(self) -> None: ...
     async def close(self) -> None: ...
 
@@ -37,8 +51,22 @@ class WorldBody(Protocol):
     async def close(self) -> None: ...
 
 
+@dataclass
+class MockInference:
+    reply: asyncio.Task[str]
+
+    async def stop(self) -> bool:
+        # For the in-process adapter only, joining the task proves execution stopped.
+        self.reply.cancel()
+        await asyncio.gather(self.reply, return_exceptions=True)
+        return True
+
+
 class MockBackend:
     connected = False
+
+    def begin_select(self, prompt, identifiers):
+        return MockInference(asyncio.create_task(self.select(prompt, identifiers)))
 
     async def select(self, prompt, identifiers):
         if not self.connected:

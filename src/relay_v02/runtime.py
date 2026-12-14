@@ -73,7 +73,7 @@ async def start(
                 cap = Capability(perception, db)
                 schema = Schema(cap.replace)
                 context = Context(state, cap)
-                cognition = Cognition(context, backend)
+                cognition = Cognition(context, backend, stop)
                 action = Action(world, cap)
                 execution = Execution(cap, cognition, action, state.continuity)
                 reflex = Reflex(action, state.continuity)
@@ -117,6 +117,7 @@ async def start(
                     on_active(session)
                     worker = tasks.create_task(execution.serve(stop))
                     await stop.wait()
+                    cognition.shutdown()
                     persistence.wake.set()
                     execution.pending.set()
                     await worker

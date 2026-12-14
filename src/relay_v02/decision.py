@@ -267,21 +267,60 @@ class Context:
         return render(), options, extracted
 
 
+class BackendStopUnknown(RuntimeError):
+    """Normal Runtime fault: this Cognition cannot reuse the slot."""
+
+
+def _discard_reply(reply):
+    if not reply.cancelled():
+        reply.exception()
+
+
 class Cognition:
-    def __init__(self, context, backend):
+    def __init__(self, context, backend, stop):
         self.context = context
         self.backend = backend
         self.slot = asyncio.Lock()
         self.max_chars = 4096
         self.latest = None
         self.phase = "IDLE"
+        self.inference_timeout = 5
+        self.stop_timeout = 5
+        self.stop = stop
+        self._reusable = True
+        self._waiting = None
+
+    def shutdown(self):
+        if self._waiting is not None:
+            # Invalidate the caller's wait, not the backend work or its stop evidence.
+            self._waiting.cancel()
+
+    async def _confirm_stop(self, request, view, reason):
+        self.phase = view["status"] = "STOPPING"
+        # Latch before awaiting: an error or another cancellation cannot make the slot usable.
+        self._reusable = False
+        request.reply.add_done_callback(_discard_reply)
+        try:
+            async with asyncio.timeout(self.stop_timeout) as budget:
+                stopped = await request.stop()
+        except (Exception, asyncio.CancelledError) as exc:
+            view["status"] = "STOP_UNKNOWN"
+            raise BackendStopUnknown("SELECT did not confirm inference stop") from exc
+        if budget.expired() or stopped is not True:
+            view["status"] = "STOP_UNKNOWN"
+            raise BackendStopUnknown("SELECT did not confirm inference stop")
+        view["status"] = reason
+        self._reusable = True
 
     async def decide(self, pending=None, *, pick=None):
         loop = asyncio.get_running_loop()
         requested = loop.time()
-        self.phase = "WAIT"
-        try:
-            async with self.slot:
+        async with self.slot:
+            try:
+                if not self._reusable:
+                    raise BackendStopUnknown("SELECT slot is not reusable")
+                if self.stop.is_set():
+                    return None
                 waited = loop.time() - requested
                 if pending is not None:
                     pending.clear()
@@ -307,20 +346,38 @@ class Cognition:
                 self.phase = "INFERENCE"
                 started = loop.time()
                 try:
-                    async with asyncio.timeout(5):
-                        answer = await self.backend.select(prompt, tuple(options))
-                except TimeoutError:
-                    view["status"] = "TIMEOUT"
-                    logging.warning("SELECT timed out")
-                    return None
-                except asyncio.CancelledError:
-                    view["status"] = "CANCELLED"
-                    raise
+                    request = self.backend.begin_select(prompt, tuple(options))
                 except Exception:
                     view["status"] = "ERROR"
                     raise
-                finally:
-                    view["inference_ms"] = round((loop.time() - started) * 1000, 2)
+                waiting = self._waiting = asyncio.shield(request.reply)
+                try:
+                    try:
+                        async with asyncio.timeout(self.inference_timeout):
+                            answer = await waiting
+                    finally:
+                        self._waiting = None
+                        view["inference_ms"] = round((loop.time() - started) * 1000, 2)
+                except TimeoutError:
+                    await self._confirm_stop(request, view, "TIMEOUT")
+                    logging.warning("SELECT timed out")
+                    return None
+                except asyncio.CancelledError:
+                    caller_cancelled = asyncio.current_task().cancelling()
+                    closing = self.stop.is_set()
+                    if caller_cancelled or closing:
+                        await self._confirm_stop(request, view, "CANCELLED")
+                        if caller_cancelled:
+                            raise
+                        return None
+                    await self._confirm_stop(request, view, "ERROR")
+                    raise ConnectionError("SELECT reply cancelled by backend") from None
+                except Exception:
+                    await self._confirm_stop(request, view, "ERROR")
+                    raise
+                if self.stop.is_set():
+                    view["status"] = "CANCELLED"
+                    return None
                 if type(answer) is not str or answer not in options:
                     view["status"] = "INVALID_IDENTIFIER"
                     logging.warning("Invalid SELECT identifier")
@@ -328,5 +385,5 @@ class Cognition:
                 view["selected"] = answer
                 view["status"] = "SELECTED" if options[answer] else "DEFER"
                 return answer, options[answer]
-        finally:
-            self.phase = "IDLE"
+            finally:
+                self.phase = "IDLE" if self._reusable else "STOP_UNKNOWN"
