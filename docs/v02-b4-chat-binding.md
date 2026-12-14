@@ -1,0 +1,39 @@
+# RelaySelf v0.2 B4: CPU chat correlation slice
+
+This implements the speech/run binding behavior already adopted in #1151
+(IMP02/03/49, SIM38), #1154 and #1156 (CT08), under the B4 plan in #1168.
+It does not add a conversation queue, agent, special command channel, or
+persistent dialogue store. Both Chat endpoints in these tests are simulated.
+
+- A Chat-capable adapter supplies a session-local monotonically increasing
+  source event ID, exact text, and optional independently observed speaker
+  identity and reply route. Perception drops old sessions, frame replays
+  and repeated/stale speech IDs. Schema ignores only a reliably identified
+  Self echo (and does not propose output without a route); the display text
+  cannot prove the speaker's identity. The minimal L0 cue is only ordinary
+  speech versus likely question; semantic parsing stays out of L0.
+- Schema proposes one ordinary response goal, not a list of messages to answer.
+  Only a selected L1 candidate can start THINK. L1 sees the cue and the
+  opaque event ID, not the exact utterance or route. If a choice is obsolete
+  before admission, reject it rather than substitute the new speaker. Once a
+  Run is admitted it holds the original full speech, session and route across
+  all awaits. New speech can still update the ordinary goal while that Run
+  holds its independent binding.
+- Reply THINK uses the existing locked inference and stop-confirmation path.
+  The provisional Chat adapter returns a bounded reply string; real structured
+  THINK, Memory retrieval and Understanding proposals are separate integration
+  work. No model-provided output can change the route. Finalizing the old
+  Run cannot clear a newer goal.
+- The existing RunTable and matching terminal Continuity experience reject
+  duplicate automatic response Runs for that session/event, independent of
+  the text. SEND is reported successful only for matching confirmed receipts.
+  Rejections, unknown receipts, disconnections and shutdown are not retried;
+  a new event with the same text is eligible. This slice records only event
+  correlation and the outcome, not transcripts in ordinary Recent or logs.
+- Shutdown invalidates any active inference wait once; it does not send a
+  second task cancellation during that request's stop check. Active dispatched
+  actions still get the ordinary cancellation and uncertainty handling.
+
+Run `python -m pytest tests/test_v02_b4_chat.py` for CPU Runtime checks. No
+real Gemma, Minecraft/Paper/Console transport, public-audience policy, or
+natural dialogue quality is verified. B4 is not complete.

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay Console</title>
+<link rel="stylesheet" href="/assets/console.css">
+<script defer src="/assets/console.js"></script>
+</head>
+<body>
+<header>
+  <div><span class="brand">RELAY</span><h1>Console</h1><p id="identity">ローカル · CPU DEV</p></div>
+  <div class="live"><span id="status" role="status" data-state="STOPPED">取得中</span>
+    <button id="pause" aria-pressed="false">PAUSE</button><button id="refresh">更新</button>
+    <small id="updated">未取得</small></div>
+</header>
+<nav aria-label="画面">
+  <button data-target="overview" aria-current="page">概要</button><button data-target="cognition">認知</button>
+  <button data-target="understanding">理解</button><button data-target="timeline">履歴</button>
+  <button data-target="runtime">管理</button>
+</nav>
+<main>
+  <h2 id="title">概要</h2>
+  <p id="notice" aria-live="polite"></p>
+  <section id="actions" hidden>
+    <div class="commands">
+      <button data-op="start">起動</button><button data-op="shutdown">正常終了</button>
+      <button data-op="restart">再起動</button><button data-op="save">保存</button>
+      <button data-op="backup">バックアップ</button>
+    </div>
+    <p id="receipt" role="status"></p>
+  </section>
+  <section id="report" aria-label="取得内容"></section>
+  <button id="prompt" hidden>実際の入力を表示</button>
+  <button id="soul" hidden>Soulを表示</button>
+  <pre id="extra" hidden></pre>
+</main>
+</body>
+</html>
