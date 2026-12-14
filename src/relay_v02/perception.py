@@ -1,5 +1,6 @@
-"""State-only A1 subset. An omitted key keeps its previous observation."""
+"""State-only CPU subset. An omitted key keeps its previous observation."""
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
@@ -39,6 +40,7 @@ class Perception:
         self.session_id = session_id
         self.sequence = -1
         self._cache = {}
+        self._updated = asyncio.Event()
         self._subscriptions = {}
         self._ids = count()
 
@@ -52,6 +54,10 @@ class Perception:
 
     def get(self, kind, subject="self"):
         return self._cache.get((kind, subject), Observation(State(kind, None, subject), None))
+
+    async def wait_through(self, sequence):
+        while self.sequence < sequence:
+            await self._updated.wait()
 
     def receive(self, frame: Frame):
         if (frame.self_id, frame.session_id) != (self.self_id, self.session_id):
@@ -69,12 +75,16 @@ class Perception:
         for item in frame.percepts:
             require(
                 isinstance(item, State)
-                and item.type in ("BodyHealth", "BodyHunger")
+                and item.type in ("BodyHealth", "BodyHunger", "Inventory", "Stationary")
                 and nonempty(item.subject),
                 "invalid State",
             )
             require(
-                item.value is None or (type(item.value) is int and 0 <= item.value <= 20),
+                item.value is None
+                or (
+                    type(item.value) is int
+                    and 0 <= item.value <= {"Inventory": 64, "Stationary": 1}.get(item.type, 20)
+                ),
                 "invalid value",
             )
             key = (item.type, item.subject)
@@ -84,6 +94,8 @@ class Perception:
                 changes.append(updates[key])
         self.sequence = frame.sequence
         self._cache.update(updates)
+        self._updated.set()
+        self._updated.clear()
         for observation in changes:
             for types, receiver in tuple(self._subscriptions.values()):
                 if observation.state.type in types:

@@ -7,7 +7,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from .plugins import MockBackend, MockWorldBody
+from .plugins import MockBackend, MockWorldBody, SurvivalWorld
 from .runtime import start
 from .state import nonempty, require
 from .storage import create
@@ -21,7 +21,8 @@ def config(path, creating):
     )
     require(nonempty(data.get("directory")), "directory required")
     require(
-        data.get("world", "mock") == "mock" and data.get("backend", "mock") == "mock",
+        data.get("world", "mock") in ("mock", "mock_survival")
+        and data.get("backend", "mock") == "mock",
         "only mock plugins available",
     )
     if creating or "soul" in data:
@@ -30,10 +31,21 @@ def config(path, creating):
     require(isinstance(texts, list) and all(nonempty(t) for t in texts), "invalid initial_self")
     interval = data.get("save_seconds", 60)
     require(type(interval) is int and 0 < interval <= 86400, "invalid save_seconds")
-    return path.parent / data["directory"], data.get("soul"), texts, interval
+    return (
+        path.parent / data["directory"],
+        data.get("soul"),
+        texts,
+        interval,
+        data.get("world", "mock"),
+    )
 
 
 def active(session):
+    def report(event):
+        if event["event_type"] == "RUN_ENDED":
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    session.individual.continuity.subscribe(report)
     p = session.perception
     print(
         json.dumps(
@@ -51,12 +63,13 @@ def active(session):
     )
 
 
-async def launch(root, interval):
+async def launch(root, interval, world):
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    await start(root, MockBackend(), MockWorldBody(), stop, active, interval=interval)
+    body = SurvivalWorld() if world == "mock_survival" else MockWorldBody()
+    await start(root, MockBackend(), body, stop, active, interval=interval)
 
 
 def main():
@@ -66,11 +79,11 @@ def main():
     args = parser.parse_args()
     try:
         creating = args.command == "create"
-        root, soul, texts, interval = config(args.config, creating)
+        root, soul, texts, interval, world = config(args.config, creating)
         if creating:
             print(json.dumps(dict(status="CREATED", self_id=create(root, soul, texts))))
         else:
-            asyncio.run(launch(root, interval))
+            asyncio.run(launch(root, interval, world))
     except (OSError, ValueError, sqlite3.Error, ExceptionGroup) as exc:
         print(f"relay: {exc or type(exc).__name__}", file=sys.stderr)
         return 1

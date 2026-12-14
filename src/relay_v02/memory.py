@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from contextlib import closing, contextmanager
@@ -11,6 +12,33 @@ class Memory:
     def __init__(self, db):
         self._db = db
         self._lock = Lock()
+        self.queue = asyncio.Queue(maxsize=64)
+        self.dropped = 0
+
+    def accept(self, event):
+        if event["event_type"] == "RUN_ENDED":
+            try:
+                self.queue.put_nowait(event)
+            except asyncio.QueueFull:
+                self.dropped += 1
+
+    def _store(self, event):
+        key = event["session_id"] + ":" + event["event_id"]
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO records VALUES (?, 'EXPERIENCE', ?, 'Continuity', ?)
+                   ON CONFLICT(id) DO NOTHING""",
+                (key, event["payload"]["target"], json.dumps(event, ensure_ascii=False)),
+            )
+
+    async def consume(self):
+        while (event := await self.queue.get()) is not None:
+            write = asyncio.create_task(asyncio.to_thread(self._store, event))
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await write
+                raise
 
     def commit(self):
         with self._lock:

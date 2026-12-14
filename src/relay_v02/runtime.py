@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from .decision import Capability, Cognition, Context, Schema
+from .execution import Action, Execution
 from .memory import Memory, memory
 from .perception import Perception
 from .plugins import Backend, WorldBody
@@ -21,6 +23,7 @@ class Session:
     memory: Memory
     perception: Perception
     supported_operations: frozenset[str]
+    execution: Execution
 
 
 async def receive(world, perception):
@@ -87,6 +90,16 @@ async def start(
         perception = Perception(state.self_id, session_id)
         with memory(root, state.self_id) as db:
             async with AsyncExitStack() as stack:
+                stack.callback(state.continuity.subscribe(db.accept))
+                cap = Capability(perception, db)
+                schema = Schema(cap.replace)
+                context = Context(state, cap)
+                cognition = Cognition(context, backend)
+                execution = Execution(cap, cognition, Action(world, cap), state.continuity)
+                stack.callback(
+                    perception.unsubscribe, perception.subscribe(schema.rules, schema.observe)
+                )
+                stack.callback(context.subscribe(execution.pending.set))
                 stack.push_async_callback(backend.close)
                 ready = asyncio.create_task(
                     bootstrap(state, backend, world, perception, stack, timeout)
@@ -104,11 +117,17 @@ async def start(
                 if stop.is_set():
                     return
                 state.continuity.session_started(session_id)
-                session = Session(state, session_id, db, perception, operations)
+                cap.operations = operations
+                session = Session(state, session_id, db, perception, operations, execution)
                 async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(db.consume())
                     reader = tasks.create_task(receive(world, perception))
                     tasks.create_task(autosave(state, db, stop, interval))
                     on_active(session)
+                    worker = tasks.create_task(execution.serve(stop))
                     await stop.wait()
+                    execution.pending.set()
+                    await worker
                     reader.cancel()
+                    await db.queue.put(None)
             state.save(db, state.snapshot())
