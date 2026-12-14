@@ -12,6 +12,7 @@ from .memory import Memory, memory
 from .perception import Perception
 from .persistence import Persistence
 from .plugins import Backend, WorldBody
+from .profile import Measurements, ProfilePreparation
 from .reflex import Reflex
 from .storage import Individual, exclusive, restore
 
@@ -26,6 +27,7 @@ class Session:
     execution: Execution
     persistence: Persistence
     reflex: Reflex
+    profile: Measurements | None = None
 
 
 async def receive(world, perception):
@@ -34,9 +36,10 @@ async def receive(world, perception):
         await asyncio.sleep(0)
 
 
-async def bootstrap(state, backend, world, perception, stack, timeout):
+async def bootstrap(state, backend, world, perception, stack, timeout, profile_preparation):
     async with asyncio.timeout(timeout):
         await backend.connect()
+        profile = await profile_preparation.prepare(backend) if profile_preparation else None
         first = asyncio.Event()
         token = perception.subscribe({"BodyHealth", "BodyHunger"}, lambda _: first.set())
         try:
@@ -45,7 +48,7 @@ async def bootstrap(state, backend, world, perception, stack, timeout):
             while not first.is_set():
                 perception.receive(await world.observe())
                 await asyncio.sleep(0)
-            return operations
+            return operations, profile
         finally:
             perception.unsubscribe(token)
 
@@ -62,6 +65,7 @@ async def start(
     backup_options=None,
     locked=False,
     control=None,
+    profile_preparation: ProfilePreparation | None = None,
 ):
     with nullcontext() if locked else exclusive(root):
         state = restore(root)
@@ -83,14 +87,16 @@ async def start(
                 stack.callback(context.subscribe(execution.pending.set))
                 stack.push_async_callback(backend.close)
                 ready = asyncio.create_task(
-                    bootstrap(state, backend, world, perception, stack, timeout)
+                    bootstrap(
+                        state, backend, world, perception, stack, timeout, profile_preparation
+                    )
                 )
                 stopping = asyncio.create_task(stop.wait())
                 try:
                     await asyncio.wait((ready, stopping), return_when=asyncio.FIRST_COMPLETED)
                     if stop.is_set():
                         return
-                    operations = ready.result()
+                    operations, profile = ready.result()
                 finally:
                     ready.cancel()
                     stopping.cancel()
@@ -106,7 +112,15 @@ async def start(
                 reflex.observe(perception.get("Threat"))
                 persistence = Persistence(state, db, interval=interval, **(backup_options or {}))
                 session = Session(
-                    state, session_id, db, perception, operations, execution, persistence, reflex
+                    state,
+                    session_id,
+                    db,
+                    perception,
+                    operations,
+                    execution,
+                    persistence,
+                    reflex,
+                    profile,
                 )
                 if control:
                     await stack.enter_async_context(control(session, stop))
