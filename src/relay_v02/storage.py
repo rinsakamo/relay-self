@@ -1,0 +1,144 @@
+"""RT04, RT11. Keep the directory lock through the entire launcher lifetime."""
+
+import fcntl
+import json
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
+
+from .memory import INNATE, memory
+from .state import Continuity, Soul, Understanding, now, require, valid_id, valid_time
+
+
+@contextmanager
+def exclusive(root: Path, *, create=False, restoring=False):
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW
+    with os.fdopen(os.open(root / "self.lock", flags, 0o600), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("individual already locked") from exc
+        if not restoring:
+            require(not (root / "restore.incomplete").exists(), "explicit restore incomplete")
+        if create:
+            require(
+                all(p.name == "self.lock" for p in root.iterdir()), "individual directory not empty"
+            )
+        yield
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_json(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(data, dict), "expected JSON object")
+    return data
+
+
+def versioned(data):
+    return type(data.get("format_version")) is int and data["format_version"] == 1
+
+
+@dataclass
+class Individual:
+    root: Path
+    self_id: str
+    soul: Soul
+    understanding: Understanding
+    continuity: Continuity
+    generation: int = 0
+    current: str = "save_b.json"
+
+    def snapshot(self):
+        return dict(
+            format_version=1,
+            self_id=self.self_id,
+            generation=self.generation + 1,
+            saved_at=now(),
+            understanding=self.understanding.export(),
+            continuity=self.continuity.export(),
+        )
+
+    def save(self, db, data):
+        target = "save_a.json" if self.current == "save_b.json" else "save_b.json"
+        # IMP48: fsync JSON, then commit Memory, then publish the other slot.
+        with NamedTemporaryFile(
+            dir=self.root, mode="w", encoding="utf-8", delete_on_close=False
+        ) as file:
+            json.dump(data, file, ensure_ascii=False, allow_nan=False)
+            file.flush()
+            os.fsync(file.fileno())
+            file.close()
+            db.commit()
+            os.replace(file.name, self.root / target)
+            sync_dir(self.root)
+        self.current = target
+        self.generation += 1
+
+
+def create(root, soul_text, texts, world="mock"):
+    soul = Soul(soul_text)
+    seed = INNATE[world]
+    with exclusive(root, create=True):
+        identity = str(uuid4())
+        state = Individual(root, identity, soul, Understanding.initial(texts), Continuity())
+        meta = dict(format_version=1, self_id=identity, created_at=now())
+        for filename, value in [("self.json", json.dumps(meta)), ("soul.txt", soul.text)]:
+            with (root / filename).open("x", encoding="utf-8") as file:
+                file.write(value)
+                file.flush()
+                os.fsync(file.fileno())
+        with memory(root, identity, seed=seed) as db:
+            state.save(db, state.snapshot())
+        return identity
+
+
+def restore(root):
+    meta = read_json(root / "self.json")
+    require(
+        versioned(meta) and valid_id(meta.get("self_id")) and valid_time(meta.get("created_at")),
+        "invalid self.json",
+    )
+    identity = meta["self_id"]
+    soul = Soul((root / "soul.txt").read_bytes().decode())
+    best = None
+    for filename in ("save_a.json", "save_b.json"):
+        try:
+            data = read_json(root / filename)
+        except (FileNotFoundError, ValueError, RecursionError):
+            continue
+        # Foreign data is a mix-up, never silently overwrite it on the next save.
+        if "self_id" in data:
+            require(data["self_id"] == identity, "foreign Save Point")
+        try:
+            require(
+                versioned(data) and data["self_id"] == identity and valid_time(data["saved_at"])
+            )
+            gen = data["generation"]
+            require(type(gen) is int and gen > 0)
+            candidate = Individual(
+                root,
+                identity,
+                soul,
+                Understanding.restore(data["understanding"]),
+                Continuity.restore(data["continuity"]),
+                gen,
+                filename,
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if best is None or gen > best.generation:
+            best = candidate
+    require(best is not None, "no valid Save Point")
+    return best
