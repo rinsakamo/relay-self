@@ -15,14 +15,33 @@ from .console_auth import SessionStateError
 from .console_chat import FEED_KEY, OracleLine, PaperChat
 from .console_login import COOKIE, LOGIN, LOGOUT, ConsoleLogin
 from .console_settings import LanEndpoint, session_store
-from .control import INSPECTIONS, ask, inspection_options
+from .control import INSPECTIONS, ask, decode_request, inspection_options
+from .paper_world import PaperWorld
 
 ASSETS = Path(__file__).with_name("console_assets")
+WORLD_STATUS = "/api/paper/status"
+WORLD_START = "/api/paper/start"
+WORLD_STOP = "/api/paper/shutdown"
+
+
+def _shutdown_confirmation(body):
+    # Reuse the strict single-object decoder, including duplicate-field checks.
+    fields = decode_request(body + b"\n")
+    if (
+        fields.keys() != {"confirmation", "confirmed", "players_confirmed"}
+        or type(fields["confirmed"]) is not bool
+        or type(fields["players_confirmed"]) is not bool
+        or type(fields["confirmation"]) is not str or len(fields["confirmation"]) != 32
+        or any(c not in "0123456789abcdef" for c in fields["confirmation"])
+    ):
+        raise ValueError("invalid Paper shutdown confirmation")
+    return fields
 
 
 def app_for(
     root, config, port, *, auth: ConsoleLogin | None = None, lan: LanEndpoint | None = None,
     local_start_only=False, paper_chat: PaperChat | None = None,
+    paper_world: PaperWorld | None = None,
 ):
     paper = PaperChat() if paper_chat is None else paper_chat
     if type(paper) is not PaperChat or (lan is not None and paper_chat is not None and not paper.lan):
@@ -33,6 +52,10 @@ def app_for(
         raise ValueError("LAN access requires Console authentication")
     if auth is not None and not isinstance(auth, ConsoleLogin):
         raise ValueError("invalid Console authentication configuration")
+    if paper_world is not None and (
+        type(paper_world) is not PaperWorld or type(auth) is not ConsoleLogin or lan is not None
+    ):
+        raise ValueError("Paper management requires a local authenticated Console")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     names = {str(lan.address.ip)} if lan is not None else {"127.0.0.1", "localhost"}
     hosts = {f"{name}:{port}" for name in names}
@@ -107,12 +130,32 @@ def app_for(
             if request.scope.get("root_path"):
                 return JSONResponse({"status": "REJECTED", "reason": "PATH"}, status_code=403)
         path = request.url.path
+        world_request = paper_world is not None and request.scope["path"].rstrip("/") in (
+            WORLD_STATUS, WORLD_START, WORLD_STOP,
+        )
+        if world_request:
+            if (
+                request.client is None or request.client.host != "127.0.0.1"
+                or request.headers.getlist("origin") not in ([], [f"https://{host}"])
+            ):
+                return JSONResponse({"status": "REJECTED"}, status_code=403)
+            cookies = request.headers.getlist("cookie")
+            if (
+                path != request.scope["path"] or path.endswith("/")
+                or request.scope.get("raw_path") != path.encode()
+                or request.scope.get("query_string") or len(cookies) > 1
+                or (cookies and sum(
+                    part.partition("=")[0].strip() == COOKIE for part in cookies[0].split(";")
+                ) > 1)
+            ):
+                return JSONResponse({"status": "REJECTED"}, status_code=400)
         action = None
         if auth is not None and path.startswith("/api/"):
             action = path if request.method == "POST" and path in (LOGIN, LOGOUT) else "verify"
         body = bytearray()
-        if request.method == "POST":
-            if (
+        world_read = world_request and request.method == "GET"
+        if request.method == "POST" or world_read:
+            if not world_read and (
                 request.headers.getlist("origin") != [f"{scheme}://{host}"]
                 or request.headers.getlist("x-relay-console") != ["manage"]
                 or request.headers.getlist("content-type") != ["application/json"]
@@ -121,6 +164,10 @@ def app_for(
             login_request = action == LOGIN
             chat_request = path == "/api/paper/chat"
             body_limit = 2048 if login_request or chat_request else 32
+            if world_read:
+                body_limit = 0
+            elif world_request and path == WORLD_STOP:
+                body_limit = 128
             try:
                 async with asyncio.timeout(2):
                     async for chunk in request.stream():
@@ -134,7 +181,12 @@ def app_for(
                     request.state.paper_line = OracleLine.parse(body)
                 except (ValueError, TypeError, RecursionError):
                     return JSONResponse({"status": "REJECTED"}, status_code=400)
-            elif not login_request and body.strip() != b"{}":
+            elif world_request and path == WORLD_STOP and not world_read:
+                try:
+                    request.state.paper_stop = _shutdown_confirmation(body)
+                except (ValueError, RecursionError):
+                    return JSONResponse({"status": "REJECTED"}, status_code=400)
+            elif not world_read and not login_request and body.strip() != b"{}":
                 return JSONResponse({"status": "REJECTED"}, status_code=400)
         reply = None
         token = None
@@ -145,7 +197,7 @@ def app_for(
                     reply = await auth.login(body)
                 elif action == LOGOUT:
                     reply = await auth.logout(token)
-                elif not await auth.verify(token):
+                elif await auth.verify(token) is not True:
                     reply = JSONResponse({"status": "LOGIN_REQUIRED"}, status_code=401)
                 else:
                     request.state.console_authenticated = True
@@ -174,18 +226,57 @@ def app_for(
             return JSONResponse({}, status_code=404)
         return FileResponse(ASSETS / name)
 
+    async def paper_denial(token):
+        try:
+            return None if await auth.verify(token) is True else 401
+        except (OSError, SessionStateError):
+            return 503
+
     async def checked_paper(request, operation):
         result = await operation
-        # The session can be revoked while an existing Paper grant is waiting.
-        # Do not disclose its later response or reissue the revoked cookie.
-        try:
-            if await auth.verify(request.cookies.get(COOKIE)):
-                return result
-        except (OSError, SessionStateError):
-            request.state.paper_auth_lost = True
-            return JSONResponse({"status": "UNAVAILABLE"}, status_code=503)
-        request.state.paper_auth_lost = True
-        return JSONResponse({"status": "LOGIN_REQUIRED"}, status_code=401)
+        # No data or renewed Cookie after a lost grant, including mid-operation.
+        denial = getattr(request.state, "paper_auth_lost", None)
+        if denial is None:
+            denial = await paper_denial(request.cookies.get(COOKIE))
+        if denial is None:
+            return result
+        request.state.paper_auth_lost = denial
+        status = "LOGIN_REQUIRED" if denial == 401 else "UNAVAILABLE"
+        return JSONResponse({"status": status}, status_code=denial)
+
+    if paper_world is not None:
+        async def guarded(request, operation, **values):
+            # The controller rechecks after its probe. A deferred adapter must
+            # recheck this same authority at its own final, fixed issue point.
+            state, token = request.state, request.cookies.get(COOKIE)
+
+            async def authorize():
+                if not token or getattr(state, "paper_auth_lost", None) is not None:
+                    return False
+                denial = await paper_denial(token)
+                if denial is not None:
+                    state.paper_auth_lost = denial
+                    return False
+                return token is not None
+
+            try:
+                return await operation(**values, authorize=authorize)
+            finally:
+                token = None  # A retained deadline cannot keep this request alive.
+
+        @app.get(WORLD_STATUS)
+        async def paper_status(request: Request):
+            return await checked_paper(request, paper_world.snapshot())
+
+        @app.post(WORLD_START)
+        async def paper_start(request: Request):
+            return await checked_paper(request, guarded(request, paper_world.start))
+
+        @app.post(WORLD_STOP)
+        async def paper_stop(request: Request):
+            return await checked_paper(
+                request, guarded(request, paper_world.shutdown, **request.state.paper_stop)
+            )
 
     @app.get("/api/paper/chat")
     async def public_feed(request: Request):
@@ -217,6 +308,12 @@ def app_for(
             params = inspection_options(target, request.query_params.multi_items(), query=True)
         except ValueError:
             return JSONResponse({"status": "REJECTED"}, status_code=400)
+        if params.get("prompt") and (
+            auth is not None or lan is not None
+            or request.client is None or request.client.host != "127.0.0.1"
+        ):
+            # Another Console config may point at the same Runtime directory.
+            return JSONResponse({"status": "REJECTED"}, status_code=403)
         data = await call("runtime.sock", "inspect", target=target, **params)
         return (
             data if data is not None else JSONResponse({"status": "UNAVAILABLE"}, status_code=503)

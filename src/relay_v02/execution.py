@@ -385,6 +385,8 @@ class Execution:
                                 "SELECTED_TARGET" if selected else pick_reason,
                             ),
                         )
+                    if picked is not None:
+                        self.cognition.latest["run_id"] = pick_ref.run_id
                     if picked is None or picked[1] is None:
                         result = Result(ref, None, "NO_TARGET_SELECTED")
                         return
@@ -400,6 +402,7 @@ class Execution:
                     child["parent_run_id"] = ref.run_id
                     run.detail["bound_target"] = skill.target
                     self._record(child_ref, "RUN_STARTED", child)
+                    self.cognition.latest["applied_run_id"] = child_ref.run_id
             else:
                 child_ref = ref
             if self.cognition.stop.is_set() or run.cancel_requested:
@@ -494,6 +497,8 @@ class Execution:
                             detail["speech_event"] = candidate.speech.speech.sequence
                         for kind in ("SELECTED", "RUN_STARTED"):
                             self._record(ref, kind, detail)
+                        # Still in recognition: exact applied SELECT, not a later history match.
+                        self.cognition.latest["run_id"] = ref.run_id
                         run = Run(ref, detail, speech=candidate.speech)
                         self.runs[ref.run_id] = run
                         run.task = tasks.create_task(self._execute(run, candidate))

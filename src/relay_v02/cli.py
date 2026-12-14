@@ -12,7 +12,7 @@ from pathlib import Path
 from .backup import restore_bundle
 from .budget import BudgetTargets
 from .console_settings import console_endpoint, session_store
-from .control import endpoint, runtime_window
+from .control import endpoint, runtime_window, summary_event
 from .llama_backend import LlamaBackend
 from .llama_profile import llama_profile_preparation
 from .minecraft_dev import DevStartup, ObservationStartup, configured_world
@@ -204,7 +204,7 @@ def config(path, creating, *, launch_options=None):
 def active(session):
     def report(event):
         if event["event_type"] == "RUN_ENDED":
-            print(json.dumps(event, ensure_ascii=False), flush=True)
+            print(json.dumps(summary_event(event), ensure_ascii=False), flush=True)
 
     session.individual.continuity.subscribe(report)
     p = session.perception
@@ -237,7 +237,13 @@ async def launch(
     budget_targets=None,
     restart_policy=RestartPolicy(),
     arm_isolated_dev=False,
+    dev_prompts=False,
+    mock_fixture=False,
 ):
+    require(
+        type(dev_prompts) is bool and (not dev_prompts or type(backend) is LlamaBackend),
+        "DEV prompt inspection requires llama_cpp",
+    )
     if isinstance(world, DevStartup):
         require(arm_isolated_dev is True, "isolated DEV session is not armed")
         if world.sends:
@@ -265,7 +271,15 @@ async def launch(
         loop.add_signal_handler(sig, shutdown)
 
     def on_active(session):
-        nonlocal session_id, active_since
+        nonlocal session_id, active_since, dev_prompts
+        if dev_prompts:
+            session.execution.cognition.dev_prompts = True
+            dev_prompts = False  # Only this Session, not a subsequent Launcher restart.
+        elif (
+            mock_fixture is True and world == "mock_survival"
+            and type(backend) is MockBackend and type(body) is SurvivalWorld
+        ):
+            session.execution.cognition.mock_fixture = True
         session_id = session.session_id
         active_since = loop.time()
         active(session)
@@ -360,6 +374,7 @@ def main():
     restore_modes.add_argument("--rollback-restore", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--arm-isolated-dev", action="store_true")
+    parser.add_argument("--dev-prompts", action="store_true")
     args = parser.parse_args()
     try:
         creating = args.command == "create"
@@ -369,6 +384,7 @@ def main():
             not args.arm_isolated_dev or args.command == "start",
             "only start can arm a Minecraft DEV session",
         )
+        require(not args.dev_prompts or args.command == "start", "only start can enable DEV prompts")
         if args.command in ("console-password", "console-revoke-all"):
             # Local revocation must not depend on unrelated World, Backend or TLS settings.
             directory = tomllib.loads(args.config.read_text(encoding="utf-8")).get("directory")
@@ -394,6 +410,11 @@ def main():
         )
         lan = launch_options.pop("lan", None)
         dev = isinstance(world, DevStartup)
+        if args.dev_prompts:
+            require(lan is None and type(backend) is LlamaBackend, "local llama_cpp DEV only")
+            launch_options["dev_prompts"] = True
+        elif lan is None and world == "mock_survival" and type(backend) is MockBackend:
+            launch_options["mock_fixture"] = True
         if args.command == "start":
             require(args.arm_isolated_dev == dev, "minecraft_dev requires --arm-isolated-dev")
         if creating:

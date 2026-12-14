@@ -21,7 +21,7 @@ async function authPost(operation, payload) {
 }
 
 function blockAuth(message) {
-  authBlocked = true; authEpoch++; invalidate();
+  authBlocked = true; authEpoch++; invalidate(); clearDecisions();
   closeChat(); el("chat-toggle").disabled = true;
   session = cursor = revision = command = null; rows = []; entries = []; fails = 0;
   for (const id of ["report","extra","receipt","notice"]) el(id).replaceChildren();
@@ -132,17 +132,62 @@ function complete(value) {
     command = null;
   }
 }
+let detailRequest = 0;
+const inputs = {L1:el("prompt"), L2:el("think-prompt")};
+function clearInput() {
+  detailRequest++;
+  for (const button of Object.values(inputs)) button.setAttribute("aria-expanded", "false");
+  el("extra").hidden = true; el("extra").replaceChildren();
+  delete el("extra").dataset.decision;
+}
+function clearDecisions() {
+  clearInput();
+  for (const button of Object.values(inputs)) {
+    button.hidden = true; delete button.dataset.decision;
+  }
+  el("metrics").hidden = true; el("metrics").open = false;
+  el("metrics-body").replaceChildren();
+}
+function showDecision(level, view) {
+  const button = inputs[level];
+  const id = !authRequired && view?.has_input && /^[0-9a-f]{32}$/.test(view.decision_id)
+    ? view.decision_id : "";
+  if (button.dataset.decision && button.dataset.decision !== id &&
+      el("extra").dataset.decision === button.dataset.decision) clearInput();
+  button.hidden = !id;
+  button.dataset.decision = id;
+}
+function measurements(level, view) {
+  if (!view) return level + "　未取得";
+  const known = n => n ?? "未計測";
+  const ms = n => n == null ? "未計測" : n + " ms";
+  const budget = view.budget;
+  return [
+    level + "　" + view.profile,
+    ...(level === "L1" ? ["抽出候補 " + known(view.candidates?.length) + " 件 · 提示 " +
+      known(view.presented && Object.keys(view.presented).length) + " 件"] : []),
+    "入力 " + known(view.characters) + " 文字 · 実トークン 入力 " +
+      known(view.usage?.input_tokens) + " / 出力 " + known(view.usage?.output_tokens),
+    "Slot 待ち " + ms(view.wait_ms) + " · 推論処理 " + ms(view.inference_ms) +
+      " · Backend 応答 " + ms(view.usage?.response_ms),
+    "Context 生成 未計測 · 適用 未計測",
+    "予算 " + (budget ? budget.max_input_chars + " 文字 / 出力 " +
+      budget.max_output_tokens + " token / " + budget.max_inference_time + " 秒" : "未取得")
+  ].join("\n");
+}
 function render(value, operationStatus) {
   syncStatus(operationStatus || value, true);
   complete(operationStatus);
   el("notice").textContent = value.status === "OK" ? "" : "稼働中の観測データはありません。";
   if (value.status !== "OK") {
+    clearDecisions();
     el("report").replaceChildren();
     el("soul").hidden = el("prompt").hidden = el("extra").hidden = true;
     if (active === "runtime" && operationStatus) card("Launcher", operationStatus);
     return;
   }
   if (session !== value.session_id) {
+    clearDecisions();
     rows = []; cursor = revision = null; entries = []; session = value.session_id;
     el("report").replaceChildren(); el("extra").hidden = true;
   }
@@ -162,9 +207,21 @@ function render(value, operationStatus) {
     card("保存", "保存世代　" + data.save.generation + "\n" +
       (data.save.busy ? "保存処理中" : data.save.error ? "要確認：" + data.save.error : "保存エラーなし"));
   } else if (active === "cognition") {
-    card("現在の状態", {phase:data.phase, goals:data.goals, active:data.active, reflex:data.reflex_active});
-    card("実際の提示と選択", data.latest);
-    el("prompt").hidden = !data.latest;
+    const l1 = data.latest, l2 = data.latest_think;
+    card("現在の状態", {phase:data.phase, slot_busy:data.slot_busy, wait_timeouts:data.wait_timeouts});
+    card("現在のGoal", data.goals);
+    card("直近の候補", l1?.candidates);
+    card("L1 · 提示と選択", l1 && {profile:l1.profile, input_sequence:l1.input_sequence,
+      basis:l1.basis, options:l1.presented, selected:l1.selected, status:l1.status,
+      run_id:l1.run_id, applied_run_id:l1.applied_run_id});
+    card("L2 · 検証状態", l2 && {profile:l2.profile, input_sequence:l2.input_sequence,
+      run_id:l2.run_id, status:l2.status});
+    card("実行中のRun", data.active);
+    card("反射", data.reflex_active == null ? null : data.reflex_active ? "実行中" : "待機中");
+    card("直近の実行結果", data.results);
+    el("metrics").hidden = false;
+    el("metrics-body").textContent = measurements("L1", l1) + "\n\n" + measurements("L2", l2);
+    showDecision("L1", l1); showDecision("L2", l2);
   } else if (active === "understanding") {
     revision = data.revision;
     if (data.entries != null) entries = data.entries;
@@ -205,6 +262,7 @@ async function poll(force = false) {
     render(value, state); fails = 0;
   } catch {
     if (token === epoch) {
+      clearDecisions();
       el("notice").textContent = "接続できません。表示は最終取得時点のままです。";
       delay = [1000,2000,5000,10000][Math.min(fails++,3)];
       syncStatus({status:"UNAVAILABLE"}, false);
@@ -217,7 +275,7 @@ async function poll(force = false) {
 function invalidate() { epoch++; clearTimeout(timer); controller?.abort(); }
 for (const b of nav) b.onclick = () => {
   if (authBlocked || active === b.dataset.target) return;
-  active = b.dataset.target; invalidate();
+  active = b.dataset.target; invalidate(); clearDecisions();
   nav.forEach(x => x === b ? x.setAttribute("aria-current","page") : x.removeAttribute("aria-current"));
   el("title").textContent = title[active];
   el("report").replaceChildren(); rows = []; cursor = revision = null; entries = [];
@@ -235,7 +293,7 @@ el("pause").onclick = () => {
 };
 el("refresh").onclick = () => { readChat(true); return poll(true); };
 document.addEventListener("visibilitychange", () => {
-  invalidate(); stopChatRead();
+  invalidate(); stopChatRead(); clearInput();
   if (!paused && !document.hidden) { poll(); readChat(); }
 });
 
@@ -262,7 +320,30 @@ async function details(path, get) {
     if (token === epoch) { el("extra").hidden = false; el("extra").textContent = get(value) || "未取得"; }
   } catch { if (token === epoch) el("notice").textContent = "詳細を取得できませんでした。"; }
 }
-el("prompt").onclick = () => details("/api/self/inspect/cognition?prompt=true", v => v.data?.latest?.prompt);
+for (const [level, button] of Object.entries(inputs)) button.onclick = async () => {
+  const id = button.dataset.decision;
+  if (!id || authRequired || authBlocked || active !== "cognition" || document.hidden) return;
+  const extra = el("extra"), open = extra.dataset.decision === id;
+  clearInput();
+  if (open) return;
+  const token = detailRequest, owner = session;
+  extra.dataset.decision = id;
+  extra.hidden = false; extra.textContent = "取得中…";
+  button.setAttribute("aria-expanded", "true");
+  try {
+    const reply = await request("/api/self/inspect/cognition?prompt=" + id, AbortSignal.timeout(4000));
+    if (token !== detailRequest || owner !== session || id !== button.dataset.decision) return;
+    const data = reply.data;
+    if (reply.status !== "OK" || reply.session_id !== owner || data?.level !== level ||
+        data.decision_id !== id || data.messages?.length !== 2) {
+      extra.textContent = "その判断の送信内容は取得できません。";
+      return;
+    }
+    extra.textContent = data.messages.map(m => m.role + "\n" + m.content).join("\n\n");
+  } catch {
+    if (token === detailRequest) extra.textContent = "送信内容を取得できませんでした。";
+  }
+};
 el("soul").onclick = () => details("/api/self/inspect/soul", v => v.data?.text);
 const chatPath = "/api/paper/chat";
 let chatOpen = false, chatCanSend = false, chatSending = false;

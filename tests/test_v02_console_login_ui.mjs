@@ -12,6 +12,7 @@ function fixture(authRequired, coarse = false) {
       value: "", textContent:"", dataset:{}, children:[], disabled:false,
       hidden:["logout","login","auth-message"].includes(id),
       replaceChildren() { this.children = []; this.textContent = ""; },
+      append(...items) { this.children.push(...items); this.lastChild = items.at(-1); },
       setAttribute() {},
     });
     return elements.get(id);
@@ -19,6 +20,7 @@ function fixture(authRequired, coarse = false) {
   get("save").dataset.op = "save";
   const document = {
     hidden:false, body:{dataset:{authRequired:String(authRequired)}},
+    createElement:name => get(Symbol(name)),
     querySelectorAll:(selector) => selector === "[data-op]" ? [get("save")] : [], addEventListener() {}, getElementById:get,
   };
   const context = {
@@ -37,7 +39,8 @@ function fixture(authRequired, coarse = false) {
   };
   return {
     get, timers, responses, calls,
-    start() { runInNewContext(source, context); },
+    start() { runInNewContext(source + '\n;globalThis.renderCognition = v => { active = "cognition"; render(v); };', context); },
+    render(value) { context.renderCognition(value); },
     async advancePoll(name = "poll") {
       const item = [...timers.entries()].find(([, timer]) => timer.fn.name === name);
       assert.ok(item, "expected a scheduled poll");
@@ -227,3 +230,66 @@ phone.responses.push({...newer, messages:Array(205).fill({speaker:"B", text:"sam
 await phone.advancePoll("readChat");
 assert.equal(phone.calls.at(-1).path, "/api/paper/chat?first=b");
 assert.equal(log.textContent.split("\n").length, 200);
+
+// RC10: no prompt polling, wrong/superseded IDs and responses never shown.
+const decisions = fixture(false);
+decisions.responses.push(200);
+decisions.start();
+await settle();
+const one = "1".repeat(32), two = "2".repeat(32), three = "3".repeat(32);
+const record = (a = one, b = two, enabled = true) => ({
+  status:"OK", session_id:"session",
+  data:{
+    latest:{decision_id:a, has_input:enabled, profile:"PICK", usage:{input_tokens:12, output_tokens:1},
+      candidates:[{},{}], presented:{A:{}, B:{}, C:"DEFER"}, run_id:"picker", applied_run_id:"eater"},
+    latest_think:{decision_id:b, has_input:enabled, profile:"THINK_REPLY"}
+  }
+});
+const delivered = (decision_id, level) => ({
+  status:"OK", session_id:"session",
+  data:{decision_id, level, messages:[{role:"system", content:"instrument"}, {role:"user",content:"<i>text</i>"}]}
+});
+const l1 = decisions.get("prompt"), l2 = decisions.get("think-prompt"), extra = decisions.get("extra");
+decisions.render(record(one,two,false));
+assert.ok(l1.hidden && l2.hidden);
+decisions.render(record());
+assert.equal(decisions.calls.length, 1);
+assert.match(decisions.get("metrics-body").textContent, /入力 12/);
+assert.match(decisions.get("metrics-body").textContent, /抽出候補 2 件 · 提示 3 件/);
+const selection = decisions.get("report").children.find(n => n.dataset.name.startsWith("L1"));
+assert.match(selection.lastChild.textContent, /picker/);
+assert.match(selection.lastChild.textContent, /eater/);
+assert.match(decisions.get("metrics-body").textContent, /未計測/);
+decisions.responses.push(delivered(two, "L2"));
+await l2.onclick();
+assert.equal(decisions.calls.at(-1).path, "/api/self/inspect/cognition?prompt=" + two);
+assert.match(extra.textContent, /<i>text<\/i>/);
+decisions.render(record(three,two));
+assert.match(extra.textContent, /instrument/); // L1 advancement does not invalidate L2.
+decisions.render(record(three,one));
+assert.equal(extra.textContent, "");
+decisions.responses.push(delivered(two, "L1"));
+await l1.onclick();
+assert.doesNotMatch(extra.textContent, /instrument/);
+await l1.onclick();
+assert.equal(extra.hidden, true);
+decisions.responses.push(delivered(three, "L1"));
+const oldRequest = l1.onclick();
+decisions.render(record(two,one));
+await oldRequest;
+assert.equal(extra.textContent, "");
+decisions.responses.push({...delivered(two,"L1"), session_id:"previous"});
+await l1.onclick();
+assert.doesNotMatch(extra.textContent, /instrument/);
+decisions.render({status:"STOPPED"});
+assert.equal(extra.textContent, "");
+assert.equal(decisions.get("metrics-body").textContent, "");
+assert.ok(l1.hidden && l2.hidden);
+const secure = fixture(true);
+secure.responses.push(200);
+secure.start();
+await settle();
+secure.render(record());
+assert.ok(secure.get("prompt").hidden && secure.get("think-prompt").hidden);
+await secure.get("prompt").onclick();
+assert.equal(secure.calls.length, 1);

@@ -39,7 +39,12 @@
     <p id="receipt" role="status"></p>
   </section>
   <section id="report" aria-label="取得内容"></section>
-  <button id="prompt" hidden>実際の入力を表示</button>
+  <details id="metrics" hidden>
+    <summary>直近の計測と予算</summary>
+    <pre id="metrics-body"></pre>
+  </details>
+  <button id="prompt" aria-controls="extra" aria-expanded="false" hidden>L1 の送信内容</button>
+  <button id="think-prompt" aria-controls="extra" aria-expanded="false" hidden>L2 の送信内容</button>
   <button id="soul" hidden>Soulを表示</button>
   <pre id="extra" hidden></pre>
 </main>

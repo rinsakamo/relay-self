@@ -155,6 +155,7 @@ async def start(
                     )
                 )
                 stack.push_async_callback(backend.close)
+                stack.callback(cognition.release_inputs)
                 ready = asyncio.create_task(
                     bootstrap(
                         state,

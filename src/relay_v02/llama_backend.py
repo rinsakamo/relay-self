@@ -270,6 +270,7 @@ class CompletionInference:
         self._cancel_prepare = Event()
         self._dispatched = False
         self.usage = None
+        self.on_submission = None  # Optional one-request diagnostic, never a header/body dump.
         self.reply = asyncio.create_task(self._run(backend, body, prepare, decode))
 
     async def _run(self, backend, body, prepare, decode):
@@ -283,6 +284,18 @@ class CompletionInference:
             if self.stop_requested:
                 return ""
             self._dispatched = True
+            if self.on_submission is not None:
+                messages = body.get("messages")
+                if (
+                    type(messages) is list and len(messages) == 2
+                    and all(
+                        type(m) is dict and m.keys() == {"role", "content"}
+                        and m["role"] == role and type(m["content"]) is str
+                        for m, role in zip(messages, ("system", "user"), strict=True)
+                    )
+                ):
+                    self.on_submission(tuple((m["role"], m["content"]) for m in messages))
+                self.on_submission = None
             loop = asyncio.get_running_loop()
             started = loop.time()
             data = await asyncio.to_thread(backend._http, "/v1/chat/completions", body)
@@ -306,6 +319,7 @@ class CompletionInference:
                 return ""
             return decode(_assistant_content(choice), finish)
         finally:
+            self.on_submission = None
             if not self._dispatched:
                 self.confirmed = True
 

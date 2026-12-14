@@ -6,6 +6,7 @@ import logging
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from string import ascii_uppercase
+from uuid import uuid4
 
 from .budget import CognitionBudgets
 from .chat import SpeechBinding
@@ -571,6 +572,9 @@ class Cognition:
         self.max_chars = 4096
         self.latest = None
         self.latest_think = None
+        self.dev_prompts = False
+        self.mock_fixture = False
+        self._inputs = {}
         self.max_wait_time = 5
         self.wait_timeouts = 0
         self.on_backend_outage = None
@@ -636,7 +640,30 @@ class Cognition:
             self.context.request_decision()
             return True
 
+    def release_inputs(self):
+        self.dev_prompts = self.mock_fixture = False
+        self._inputs.clear()
+        for view in (self.latest, self.latest_think):
+            if view:
+                view["has_input"] = False
+
+    def inspected_input(self, decision):
+        """At most one exact request per level, never substituted with a newer one."""
+        if self.stop.is_set():
+            return None
+        if decision is True and self.mock_fixture:
+            # Legacy synthetic A4 inspection; never a real Backend or body.
+            if self.latest and "mock" in self._inputs:
+                return {"latest": dict(self.latest, prompt=self._inputs["mock"])}
+        for level, view in (("L1", self.latest), ("L2", self.latest_think)):
+            stored = self._inputs.get(level)
+            if stored and view and stored[0] == decision == view.get("decision_id"):
+                messages = [dict(role=r, content=c) for r, c in stored[1]]
+                return dict(decision_id=decision, level=level, messages=messages)
+        return None
+
     def shutdown(self):
+        self.release_inputs()
         if self._waiting is not None:
             # Invalidate the caller's wait, not the backend work or its stop evidence.
             self._waiting.cancel()
@@ -663,12 +690,21 @@ class Cognition:
         body = self.context.capability.perception
         epoch = body.body_epoch
         self.phase = "INFERENCE"
+        level = "L1" if view is self.latest else "L2"
+        self._inputs.pop(level, None)
+        view["decision_id"] = uuid4().hex
+        view["has_input"] = False
+        if self._budget:
+            view["budget"] = asdict(self._budget.select if level == "L1" else self._budget.think)
+        submitted = []
         started = loop.time()
         try:
             request = begin()
         except Exception:
             view["status"] = "ERROR"
             raise
+        if self.dev_prompts and hasattr(request, "on_submission"):
+            request.on_submission = submitted.append
         waiting = self._waiting = asyncio.shield(request.reply)
         try:
             try:
@@ -714,6 +750,12 @@ class Cognition:
         usage = getattr(request, "usage", None)
         if usage is not None:
             view["usage"] = asdict(usage)
+            if (
+                self.dev_prompts and len(submitted) == 1 and getattr(request, "confirmed", None) is True
+                and view is (self.latest if level == "L1" else self.latest_think)
+            ):
+                self._inputs[level] = (view["decision_id"], submitted[0])
+                view["has_input"] = True
         return answer
 
     async def reply(self, binding, ref):
@@ -740,6 +782,8 @@ class Cognition:
                     "profile": "THINK_REPLY",
                     "status": "INFERENCE",
                     "characters": len(request.prompt),
+                    "run_id": ref.run_id,
+                    "input_sequence": binding.speech.sequence,
                 }
                 if budget:
                     raw = await self._infer(
@@ -796,8 +840,9 @@ class Cognition:
                     "characters": len(prompt),
                     "wait_ms": round(waited * 1000, 2),
                     "input_sequence": self.context.capability.perception.sequence,
-                    "prompt": prompt,
                 }
+                if self.mock_fixture:
+                    self._inputs["mock"] = prompt
                 self.latest = view
                 answer = await self._infer(
                     lambda: self.backend.begin_select(prompt, tuple(options)),

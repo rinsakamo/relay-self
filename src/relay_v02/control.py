@@ -110,6 +110,34 @@ async def ask(path, op, **params):
             await writer.wait_closed()
 
 
+def _summary(detail):
+    """Keep accepted references, not Understanding prose, in ordinary status."""
+    if "understanding_changes" not in detail:
+        return detail
+
+    def metadata(entry):
+        if isinstance(entry, dict):
+            return {k: v for k, v in entry.items() if k != "text"}
+        return None
+
+    changes = detail["understanding_changes"]
+    if not isinstance(changes, list):
+        return dict(detail, understanding_changes=None)
+    return dict(
+        detail,
+        understanding_changes=[
+            dict(op=c.get("op"), before=metadata(c.get("before")), after=metadata(c.get("after")))
+            for c in changes if isinstance(c, dict)
+        ],
+    )
+
+
+def summary_event(event):
+    if event["event_type"] != "RUN_ENDED" or "understanding_changes" not in event["payload"]:
+        return event
+    return dict(event, payload=_summary(event["payload"]))
+
+
 def inspect(session, target, options):
     state = session.individual
     p = session.perception
@@ -120,7 +148,7 @@ def inspect(session, target, options):
     if target in ("overview", "runtime"):
         summary = dict(
             body=execution.capability.current(),
-            active=list(execution.active()),
+            active=[_summary(detail) for detail in execution.active()],
             goals=[goal.view() for goal in execution.capability.goals.values()],
             operations=sorted(execution.capability.operations),
             body_available=p.body_available,
@@ -130,24 +158,32 @@ def inspect(session, target, options):
             save=save,
         )
         if target == "overview":
-            summary["recent"] = history[-5:][::-1]
+            summary["recent"] = [summary_event(e) for e in reversed(history[-5:])]
         return summary
     if target == "perception":
         pvals = execution.capability.current()
         return dict(sequence=p.sequence, current=pvals)
     if target == "cognition":
-        latest = cognition.latest
-        decision = (
-            None
-            if latest is None
-            else {k: v for k, v in latest.items() if k != "prompt" or options.get("prompt") is True}
-        )
+        if options.get("prompt"):
+            return cognition.inspected_input(options["prompt"])
         return dict(
             phase=cognition.phase,
-            latest=decision,
+            slot_busy=cognition.slot.locked(),
+            results=[
+                dict(
+                    session_id=e["session_id"], sequence=e["sequence"], source=e["source"],
+                    **{key: e["payload"][key] for key in (
+                        "skill_id", "run_id", "parent_run_id", "identifier", "target",
+                        "bound_target", "selected_target", "speech_event", "understanding_update",
+                        "outcome", "reason",
+                    ) if key in e["payload"]},
+                )
+                for e in reversed(history[-20:]) if e["event_type"] == "RUN_ENDED"
+            ][:5],
+            latest=cognition.latest,
             latest_think=cognition.latest_think,
             wait_timeouts=cognition.wait_timeouts,
-            active=list(execution.active()),
+            active=[_summary(detail) for detail in execution.active()],
             reflex_active=bool(session.reflex.running and not session.reflex.running.done()),
             goals=[goal.view() for goal in execution.capability.goals.values()],
         )
@@ -195,12 +231,13 @@ def inspection_options(target, pairs, *, query=False):
             if type(value) is not int or not 0 <= value < 10**16:
                 raise ValueError("invalid inspection cursor")
         elif key == "prompt":
-            if query:
-                if value not in ("true", "false"):
-                    raise ValueError("invalid inspection prompt flag")
+            if query and value in ("true", "false"):
                 value = value == "true"
-            if type(value) is not bool:
-                raise ValueError("invalid inspection prompt flag")
+            if type(value) is not bool and not (
+                type(value) is str and len(value) == 32
+                and all(ch in "0123456789abcdef" for ch in value)
+            ):
+                raise ValueError("invalid inspection prompt reference")
         elif key == "ref":
             if not isinstance(value, str) or not 1 <= len(value) <= 128:
                 raise ValueError("invalid inspection reference")
@@ -231,7 +268,8 @@ async def runtime_window(session, stop):
             if target == "memory":
                 obj = await joined_io(session.memory.inspect, options["ref"])
                 return dict(meta, status="OK" if obj is not None else "REFERENCE_MISSING", data=obj)
-            return dict(meta, status="OK", data=inspect(session, target, options))
+            data = inspect(session, target, options)
+            return dict(meta, status="UNAVAILABLE" if data is None else "OK", data=data)
         return {"status": "REJECTED", "reason": "UNKNOWN_OPERATION"}
 
     async with endpoint(Path(session.individual.root) / "runtime.sock", handle):
