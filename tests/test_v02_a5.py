@@ -3,6 +3,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from urllib.error import HTTPError
 
 import pytest
 
@@ -245,3 +246,90 @@ def test_goal_representatives_reduce_virtual_delay_without_changing_stimuli():
     representative = dev.activity(Chooser(), 100, events=same_stimulus, policy="representative")
     assert score["hunger_delays_ms"][0] > representative["hunger_delays_ms"][0] == 100
     assert score["actions"] == representative["actions"] == 1
+
+
+def _reply_for_request(path, request, *, valid=True):
+    if path == "/v1/systemone":
+        options = request["questions"]["decision"]["criteria"]
+        return systemone(next(iter(options)) if valid else "?")
+    options = json.loads(request["messages"][-1]["content"])["options"]
+    return generated(options[0][0] if valid else "?")
+
+
+@pytest.mark.parametrize("after_single_shot", [False, True])
+def test_run_holds_if_one_mode_becomes_unavailable_after_first_success(
+    tmp_path, monkeypatch, after_single_shot
+):
+    cases = list(dev.matrix(True))
+    fail_at = len(cases) + 1 if after_single_shot else 2
+    calls = {"/v1/systemone": 0, "/v1/chat/completions": 0}
+    monkeypatch.setattr(dev, "preflight", lambda *args: {"mock": True})
+
+    def changing_server(base, path, request):
+        calls[path] += 1
+        if path == "/v1/systemone" and calls[path] == fail_at:
+            raise HTTPError(base + path, 501, "unavailable", None, None)
+        return _reply_for_request(path, request)
+
+    monkeypatch.setattr(dev, "wire", changing_server)
+    out = tmp_path / "hold"
+    assert dev.main(["--gguf", "fixture.gguf", "--out", str(out), "--quick"]) == 2
+    data = json.loads((out / "summary.json").read_text())
+    assert data["status"] == "HOLD"
+    assert data["single_shot"]["systemone"]["all"]["valid"] > 0
+    assert data["unavailable"]["systemone"].startswith("HTTP 501")
+    assert calls["/v1/systemone"] == fail_at
+    assert data["paired_coverage"]["activity_recorded"] == 0
+
+
+def test_separate_valid_responses_do_not_count_as_a_valid_comparison_pair(tmp_path, monkeypatch):
+    calls = {"/v1/systemone": 0, "/v1/chat/completions": 0}
+    monkeypatch.setattr(dev, "preflight", lambda *args: {"mock": True})
+
+    def disjoint(base, path, request):
+        calls[path] += 1
+        valid = calls[path] == (1 if path == "/v1/systemone" else 2)
+        return _reply_for_request(path, request, valid=valid)
+
+    monkeypatch.setattr(dev, "wire", disjoint)
+    out = tmp_path / "unpaired"
+    assert dev.main(["--gguf", "fixture.gguf", "--out", str(out), "--quick"]) == 2
+    data = json.loads((out / "summary.json").read_text())
+    assert data["status"] == "HOLD" and not data["unavailable"]
+    assert all(data["single_shot"][mode]["all"]["valid"] == 1 for mode in dev.MODES)
+    paired = data["paired_coverage"]
+    assert paired["single_shot_recorded"] == paired["single_shot_expected"]
+    assert paired["single_shot_both_valid"] == paired["activity_recorded"] == 0
+
+
+def test_all_paired_evidence_keeps_smoke_valid(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev, "preflight", lambda *args: {"mock": True})
+    monkeypatch.setattr(dev, "wire", lambda base, path, request: _reply_for_request(path, request))
+    out = tmp_path / "paired"
+    assert dev.main(["--gguf", "fixture.gguf", "--out", str(out), "--quick"]) == 0
+    data = json.loads((out / "summary.json").read_text())
+    assert data["status"] == "SMOKE_ONLY"
+    paired = data["paired_coverage"]
+    assert paired["single_shot_both_valid"] == paired["single_shot_expected"] > 0
+    assert paired["activity_recorded"] == paired["activity_expected"] == 2
+
+
+@pytest.mark.parametrize("policy", ["question_fetch", "question_add_one"])
+def test_question_is_offered_while_shelter_blocked_and_no_direct_action(policy):
+    class Chooser:
+        mode = "generated"
+
+        def select(self, state, criteria, lang):
+            return dev.Reply("OK", next(iter(criteria)), 100, 1, 1)
+
+    events = (
+        (0, {"hunger": 14, "bread": 0, "danger": True, "shelter": False}),
+        (500, {"shelter": True}),
+    )
+    run = dev.activity(Chooser(), 100, events=events, policy=policy, horizon_ms=1000)
+    first = run["trace"][0]
+    assert first["start_ms"] == 0
+    assert list(first["options"].values()) == ["QUESTION", "DEFER"]
+    assert not first["applied"]
+    assert [row["chosen"] for row in run["trace"]].count("QUESTION") == 1
+    assert run["actions"] == 1

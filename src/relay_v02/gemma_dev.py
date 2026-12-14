@@ -573,7 +573,7 @@ def activity(backend, fixed_ms=None, *, horizon_ms=HORIZON_MS, events=STIMULI, p
 
     def options():
         choices = physical_options()
-        if policy is not None and choices:
+        if policy is not None:
             pool = [
                 Option(
                     name,
@@ -706,6 +706,13 @@ def write_file(out, name, data):
     temporary.replace(out / name)
 
 
+def pair_rows(rows, *keys):
+    groups = defaultdict(dict)
+    for row in rows:
+        groups[tuple(row[key] for key in keys)][row["mode"]] = row
+    return [group for group in groups.values() if group.keys() == set(MODES)]
+
+
 def run(args):
     cases = list(matrix(args.quick))
     if args.fixtures:
@@ -740,6 +747,7 @@ def run(args):
                 for mode in MODES if (ix + repetition) % 2 == 0 else MODES[::-1]:
                     row = assess(engines[mode], case)
                     row["repetition"] = repetition
+                    row["fixture_index"] = ix
                     rows.append(row)
                     raw.write(compact(row) + "\n")
                     if row["reply"]["status"] == "TRANSPORT_UNKNOWN":
@@ -749,25 +757,24 @@ def run(args):
                     break
             if stopped:
                 break
-    if not stopped:
-        policies = (
-            (None,)
-            if args.quick
-            else (
-                None,
-                "score",
-                "representative",
-                "half",
-                "question_fetch",
-                "question_add_one",
-            )
-        )
+    policies = (
+        (None,)
+        if args.quick
+        else (None, "score", "representative", "half", "question_fetch", "question_add_one")
+    )
+
+    def interrupted():
+        return stopped or any(engine.unavailable for engine in engines.values())
+
+    trial_pairs = pair_rows(rows, "repetition", "fixture_index")
+    paired_valid_trials = sum(
+        all(row["reply"]["status"] == "OK" for row in pair.values()) for pair in trial_pairs
+    )
+    if not interrupted() and paired_valid_trials:
         for repetition in range(args.repeats):
             for speed in (None, args.matched_ms):
                 for policy in policies:
                     for mode in MODES if repetition % 2 == 0 else MODES[::-1]:
-                        if engines[mode].unavailable:
-                            continue  # not replaced by a different backend
                         run_data = activity(engines[mode], speed, policy=policy)
                         run_data["repetition"] = repetition
                         activities.append(run_data)
@@ -776,15 +783,31 @@ def run(args):
                             and run_data["trace"][-1]["reply"]["status"] == "TRANSPORT_UNKNOWN"
                         ):
                             stopped = True
+                        if interrupted():
                             break
-                    if stopped:
+                    if interrupted():
                         break
-                if stopped:
+                if interrupted():
                     break
-            if stopped:
+            if interrupted():
                 break
     groups = aggregate(rows)
-    complete = not stopped and all(groups[m]["all"]["valid"] for m in MODES)
+    unavailable = {m: e.unavailable for m, e in engines.items() if e.unavailable}
+    activity_pairs = pair_rows(activities, "repetition", "clock", "policy")
+    paired = {
+        "single_shot_expected": args.repeats * len(cases),
+        "single_shot_recorded": len(trial_pairs),
+        "single_shot_both_valid": paired_valid_trials,
+        "activity_expected": args.repeats * 2 * len(policies),
+        "activity_recorded": len(activity_pairs),
+    }
+    complete = (
+        not stopped
+        and not unavailable
+        and paired["single_shot_recorded"] == paired["single_shot_expected"]
+        and paired["single_shot_both_valid"] > 0
+        and paired["activity_recorded"] == paired["activity_expected"]
+    )
     status = ("SMOKE_ONLY" if args.quick else "RUN_RECORDED") if complete else "HOLD"
     write_file(args.out, "activities.json", activities)
     write_file(
@@ -794,7 +817,8 @@ def run(args):
             "status": status,
             "single_shot": groups,
             "stopped_for_unknown_transport": stopped,
-            "unavailable": {m: e.unavailable for m, e in engines.items() if e.unavailable},
+            "unavailable": unavailable,
+            "paired_coverage": paired,
             "activities": [{k: v for k, v in row.items() if k != "trace"} for row in activities],
             "requests": sum(r["reply"]["wall_ms"] > 0 for r in rows)
             + sum(len(a["trace"]) for a in activities),
