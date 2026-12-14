@@ -244,8 +244,12 @@ class Execution:
                         result = Result(ref, "UNKNOWN", "UNMATCHED_THINK")
                         return
                     self._apply_understanding(run, reply)
-                    run.action_started = True
-                    result = await self.action.communicate(run.speech, reply.text, ref)
+                # Cognitive delivery is complete; the still-active Run owns its receipt.
+                # The WorldBody adapter owns transport ordering for independent sends.
+                if self.cognition.stop.is_set() or run.detail.get("cancel_requested"):
+                    return
+                run.action_started = True
+                result = await self.action.communicate(run.speech, reply.text, ref)
                 return
             if skill.profile == "ROUTINE":
                 async with self.recognition:

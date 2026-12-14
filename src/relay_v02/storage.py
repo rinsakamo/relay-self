@@ -2,9 +2,10 @@
 
 import fcntl
 import json
+import logging
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -59,6 +60,7 @@ class Individual:
     continuity: Continuity
     generation: int = 0
     current: str = "save_b.json"
+    unreadable_slots: set[str] = field(default_factory=set, repr=False)
 
     def snapshot(self):
         return dict(
@@ -72,6 +74,20 @@ class Individual:
 
     def save(self, db, data):
         target = "save_a.json" if self.current == "save_b.json" else "save_b.json"
+        if target in self.unreadable_slots:
+            # Open failure did not establish ownership or age. Never overwrite blind.
+            try:
+                existing = read_json(self.root / target)
+            except (FileNotFoundError, ValueError, RecursionError):
+                pass  # gone or now demonstrably malformed
+            else:
+                if "self_id" in existing:
+                    require(existing["self_id"] == self.self_id, "foreign Save Point")
+                generation = existing.get("generation")
+                require(
+                    type(generation) is not int or generation <= self.generation,
+                    "a newer Save Point became readable; restart before saving",
+                )
         # IMP48: fsync JSON, then commit Memory, then publish the other slot.
         with NamedTemporaryFile(
             dir=self.root, mode="w", encoding="utf-8", delete_on_close=False
@@ -85,6 +101,7 @@ class Individual:
             sync_dir(self.root)
         self.current = target
         self.generation += 1
+        self.unreadable_slots.discard(target)
 
 
 def create(root, soul_text, texts, world="mock"):
@@ -113,10 +130,15 @@ def restore(root):
     identity = meta["self_id"]
     soul = Soul((root / "soul.txt").read_bytes().decode())
     best = None
+    unreadable_slots = set()
     for filename in ("save_a.json", "save_b.json"):
         try:
             data = read_json(root / filename)
         except (FileNotFoundError, ValueError, RecursionError):
+            continue
+        except OSError:
+            unreadable_slots.add(filename)
+            logging.warning("Save slot %s unreadable; checking the other generation", filename)
             continue
         # Foreign data is a mix-up, never silently overwrite it on the next save.
         if "self_id" in data:
@@ -141,4 +163,5 @@ def restore(root):
         if best is None or gen > best.generation:
             best = candidate
     require(best is not None, "no valid Save Point")
+    best.unreadable_slots = unreadable_slots
     return best
