@@ -47,6 +47,29 @@ class Soul:
         return None
 
 
+LENSES = ("SELF", "WORLD", "BODY")
+EPISTEMIC = ("OBSERVED", "REMEMBERED", "INFERRED", "HYPOTHETICAL", "UNKNOWN")
+
+
+@dataclass(frozen=True)
+class UnderstandingDelta:
+    op: str
+    text: str
+    epistemic: str
+    lenses: tuple[str, ...] = ()
+    entry_id: str | None = None
+
+
+def _think_reference(ref):
+    return (
+        isinstance(ref, dict)
+        and set(ref) == {"session_id", "run_id", "request_id", "speech_event"}
+        and all(valid_id(ref[key]) for key in ("session_id", "run_id", "request_id"))
+        and type(ref["speech_event"]) is int
+        and ref["speech_event"] >= 0
+    )
+
+
 @dataclass
 class Understanding:
     revision: int
@@ -72,6 +95,64 @@ class Understanding:
             ],
         )
 
+    def apply_think(self, revision, presented, operations, ref):
+        """Return accepted before/after changes; validation is atomic."""
+        require(revision == self.revision, "stale understanding revision")
+        require(_think_reference(ref), "invalid understanding provenance")
+        positions = {entry["id"]: index for index, entry in enumerate(self.entries)}
+        next_entries = list(self.entries)
+        accepted, touched = [], set()
+        for op in operations:
+            require(
+                isinstance(op, UnderstandingDelta)
+                and nonempty(op.text)
+                and len(op.text) <= 512
+                and op.epistemic in EPISTEMIC,
+                "invalid understanding operation",
+            )
+            if op.op == "ADD":
+                require(
+                    op.entry_id is None
+                    and op.lenses
+                    and all(lens in LENSES for lens in op.lenses)
+                    and len(set(op.lenses)) == len(op.lenses),
+                    "invalid ADD",
+                )
+                before = None
+                after = dict(id=str(uuid4()), lenses=list(op.lenses), goal_tags=[])
+            else:
+                entry_id = op.entry_id
+                require(
+                    op.op == "MODIFY"
+                    and not op.lenses
+                    and entry_id in presented
+                    and entry_id in positions
+                    and entry_id not in touched,
+                    "MODIFY target not presented or already updated",
+                )
+                touched.add(entry_id)
+                before = self.entries[positions[entry_id]]
+                if before["text"] == op.text and before["epistemic_status"] == op.epistemic:
+                    continue
+                after = before.copy()
+            after.update(
+                text=op.text,
+                epistemic_status=op.epistemic,
+                source="THINK",
+                refs=[ref.copy()],
+                updated_at=now(),
+                reviewed_at=None,
+            )
+            if before is None:
+                next_entries.append(after)
+            else:
+                next_entries[positions[before["id"]]] = after
+            accepted.append({"op": op.op, "before": before, "after": after})
+        if accepted:
+            self.entries = next_entries
+            self.revision += 1
+        return accepted
+
     def export(self):
         return asdict(self)
 
@@ -88,14 +169,31 @@ class Understanding:
             require(state.revision and valid_id(entry["id"]) and entry["id"] not in seen)
             seen.add(entry["id"])
             require(nonempty(entry["text"]) and valid_time(entry["updated_at"]))
-            require(
-                entry["lenses"] == ["SELF"]
-                and entry["goal_tags"] == ["GENERAL"]
-                and entry["epistemic_status"] == "REMEMBERED"
-                and entry["source"] == "INITIAL"
-                and entry["refs"] == []
-                and entry["reviewed_at"] is None
-            )
+            if entry["source"] == "INITIAL":
+                require(
+                    entry["lenses"] == ["SELF"]
+                    and entry["goal_tags"] == ["GENERAL"]
+                    and entry["epistemic_status"] == "REMEMBERED"
+                    and entry["refs"] == []
+                    and entry["reviewed_at"] is None
+                )
+            else:
+                lenses = entry["lenses"]
+                refs = entry["refs"]
+                require(
+                    entry["source"] == "THINK"
+                    and len(entry["text"]) <= 512
+                    and isinstance(lenses, list)
+                    and bool(lenses)
+                    and all(lens in LENSES for lens in lenses)
+                    and len(set(lenses)) == len(lenses)
+                    and (entry["goal_tags"] == [] or entry["goal_tags"] == ["GENERAL"])
+                    and entry["epistemic_status"] in EPISTEMIC
+                    and isinstance(refs, list)
+                    and len(refs) == 1
+                    and _think_reference(refs[0])
+                    and entry["reviewed_at"] is None
+                )
         return state
 
 

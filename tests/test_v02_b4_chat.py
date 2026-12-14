@@ -70,11 +70,11 @@ class TraceChat(MockBackend):
             or (v != "DEFER" and v["skill"]["operation"] == self.choose)
         )
 
-    async def reply(self, binding):
-        self.thinks.append(binding)
+    async def reply(self, request):
+        self.thinks.append(request.binding)
         if self.think_gate and len(self.thinks) == 1:
             await self.think_gate.wait()
-        return self.answer
+        return json.dumps({"result": {"reply": self.answer}, "understanding_delta": None})
 
 
 def events(session, kind):

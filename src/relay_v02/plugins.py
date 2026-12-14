@@ -8,6 +8,7 @@ from typing import Protocol
 
 from .chat import SpeechBinding
 from .perception import Frame, State
+from .think import ReplyInput
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,7 @@ class Backend(Protocol):
 
 
 class ChatBackend(Backend, Protocol):
-    def begin_reply(self, binding: SpeechBinding) -> Inference: ...
+    def begin_reply(self, request: ReplyInput) -> Inference: ...
 
 
 class WorldBody(Protocol):
@@ -84,13 +85,13 @@ class MockBackend:
     def begin_select(self, prompt, identifiers):
         return MockInference(asyncio.create_task(self.select(prompt, identifiers)))
 
-    def begin_reply(self, binding):
-        return MockInference(asyncio.create_task(self.reply(binding)))
+    def begin_reply(self, request):
+        return MockInference(asyncio.create_task(self.reply(request)))
 
-    async def reply(self, binding):
+    async def reply(self, request):
         if not self.connected:
             raise ConnectionError("Backend disconnected")
-        return "聞いてるよ。"
+        return json.dumps({"result": {"reply": "聞いてるよ。"}, "understanding_delta": None})
 
     async def select(self, prompt, identifiers):
         if not self.connected:

@@ -234,14 +234,18 @@ class Execution:
                 return
             if run.speech is not None:
                 async with self.recognition:
-                    reply = await self.cognition.reply(run.speech)
-                    if self.cognition.stop.is_set():
+                    reply = await self.cognition.reply(run.speech, ref)
+                    if self.cognition.stop.is_set() or run.detail.get("cancel_requested"):
                         return
                     if reply is None:
-                        result = Result(ref, None, "NO_CHAT_REPLY")
+                        result = Result(ref, "FAILED", "NO_CHAT_REPLY")
                         return
+                    if reply.source.ref != ref or reply.source.binding != run.speech:
+                        result = Result(ref, "UNKNOWN", "UNMATCHED_THINK")
+                        return
+                    self._apply_understanding(run, reply)
                     run.action_started = True
-                    result = await self.action.communicate(run.speech, reply, ref)
+                    result = await self.action.communicate(run.speech, reply.text, ref)
                 return
             if skill.profile == "ROUTINE":
                 async with self.recognition:
@@ -324,6 +328,31 @@ class Execution:
                     self.capability.goals.pop(candidate.goal_id)
             if result.reason != "BUSY":
                 self.pending.set()
+
+    def _apply_understanding(self, run, reply):
+        run.detail["understanding_update"] = reply.delta_status
+        if reply.delta_status != "PROPOSED":
+            return
+        ref = run.ref
+        store = self.cognition.context.state.understanding
+        try:
+            changes = store.apply_think(
+                reply.source.revision,
+                reply.source.presented_ids,
+                reply.changes,
+                dict(
+                    session_id=ref.session_id,
+                    run_id=ref.run_id,
+                    request_id=ref.request_id,
+                    speech_event=run.speech.speech.sequence,
+                ),
+            )
+        except ValueError:
+            run.detail["understanding_update"] = "REJECTED"
+        else:
+            run.detail["understanding_update"] = "APPLIED" if changes else "UNCHANGED"
+            if changes:
+                run.detail["understanding_changes"] = changes
 
     def _ref(self, run_id=None):
         p = self.capability.perception

@@ -6,7 +6,8 @@ import logging
 from dataclasses import asdict, dataclass, replace
 from string import ascii_uppercase
 
-from .chat import SpeechBinding, valid_text
+from .chat import SpeechBinding
+from .think import ReplyInput, parse_reply
 
 CHAT_GOAL = "communication:RESPOND:self"
 
@@ -210,6 +211,36 @@ class Context:
         token = p.subscribe((*Schema.rules, "Inventory", "Stationary"), changed)
         return lambda: p.unsubscribe(token)
 
+    def compile_reply(self, binding, ref, max_chars):
+        understanding = self.state.understanding
+        data = dict(
+            profile="THINK_REPLY",
+            speech=binding.speech.text,
+            current=self.capability.current(),
+            soul=self.state.soul.text,
+            understanding=[],
+        )
+
+        def render():
+            return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+        if len(render()) > max_chars:
+            return None
+        included = set()
+        for entry in sorted(understanding.entries, key=lambda e: "GENERAL" not in e["goal_tags"]):
+            item = {
+                "id": entry["id"],
+                "text": entry["text"],
+                "lenses": entry["lenses"],
+                "epistemic_status": entry["epistemic_status"],
+            }
+            data["understanding"].append(item)
+            if len(render()) > max_chars:
+                data["understanding"].pop()
+                continue
+            included.add(item["id"])
+        return ReplyInput(ref, binding, render(), understanding.revision, frozenset(included))
+
     def compile(self, max_chars, pick=None):
         cap = self.capability
         current = cap.current()
@@ -283,7 +314,15 @@ class Context:
             options={k: c.view() if c else "DEFER" for k, c in options.items()},
             soul=soul[0],
             understanding=[],
-            recent=recent[:1],
+            recent=[
+                {
+                    **e,
+                    "payload": {
+                        k: v for k, v in e["payload"].items() if k != "understanding_changes"
+                    },
+                }
+                for e in recent[:1]
+            ],
             active=[
                 {k: r[k] for k in ("run_id", "skill_id", "target", "operation")} for r in active
             ],
@@ -388,7 +427,7 @@ class Cognition:
             return None
         return answer
 
-    async def reply(self, binding):
+    async def reply(self, binding, ref):
         # Same slot/stop handling as SELECT; pass the bound event, not the latest perception.
         async with self.slot:
             try:
@@ -399,9 +438,12 @@ class Cognition:
                 begin = getattr(self.backend, "begin_reply", None)
                 if begin is None:
                     return None
+                request = self.context.compile_reply(binding, ref, self.max_chars)
+                if request is None:
+                    return None
                 view = {"status": "INFERENCE"}
-                reply = await self._infer(lambda: begin(binding), view)
-                return reply if valid_text(reply) else None
+                raw = await self._infer(lambda: begin(request), view)
+                return parse_reply(request, raw)
             finally:
                 self.phase = "IDLE" if self._reusable else "STOP_UNKNOWN"
 
