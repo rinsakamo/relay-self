@@ -1,15 +1,26 @@
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import readline from 'node:readline'
+import { publicChat } from './v02_chat.mjs'
+import { adjacentOnce } from './v02_route.mjs'
 
 import {
   attachHealthSynchronizedSpawnListeners,
   attachInventoryUpdateListenerAfterInjection,
-  entityHurtPayload,
+  createControlPulse,
+  attachRestoreInventoryGate,
+  onParentLoss,
+  captureProbeWitness,
+  observedNpc,
+  entityBinding,
+  admitWitnessedEffect,
+  scopedHurt,
   resolveAttackEntity
 } from './bridge_hooks.mjs'
 import {
+  admitProbeRequestId,
   makeEnvelope,
+  makeProbePayload,
   parseArgs,
   parseCommand,
   shouldEmitTimeObservation,
@@ -41,15 +52,24 @@ const sessionId = randomUUID()
 let seq = 0
 let spawned = false
 let closing = false
+let ended = false
+let parentGone = false
 let inputReader = null
+let witness = null
+let currentNpc = null
+let issuedNpc = null
+let actor = null
 let lastObservedDay = null
 let lastObservedIsDay = null
 const seenActionIds = new Set()
+const seenProbeRequestIds = new Set()
 
 function emit (type, payload = {}) {
+  if (parentGone) return
   const message = makeEnvelope(sessionId, seq, type, payload)
   seq += 1
   process.stdout.write(JSON.stringify(message) + '\n')
+  return message.seq
 }
 
 function emitAdapterError (error) {
@@ -58,13 +78,22 @@ function emitAdapterError (error) {
   emit('adapter_error', { message })
 }
 
-function emitObservation (kind) {
+function emitObservation (kind, requestId = undefined, goneId = undefined) {
   try {
-    emit('observation', {
-      kind,
-      snapshot: snapshotFromBot(bot)
-    })
+    if (spawned && !freshInventory.currentSelf()) return
+    const snapshot = snapshotFromBot(bot, goneId, freshInventory)
+    if (spawned) snapshot.actor = { entity_id: actor.id, spawn_seq: actor.since }
+    if (step) snapshot.footing = spawned && pulseReady ? step.project(snapshot, seq) : null
+    currentNpc = pulseReady ? observedNpc(bot, snapshot, seq, currentNpc) : null
+    if (kind === 'probe') {
+      witness = requestId === undefined ? null : captureProbeWitness(bot, requestId, snapshot, currentNpc, actor)
+      if (step && witness) witness.footing = snapshot.footing
+    }
+    emit('observation', kind === 'probe'
+      ? makeProbePayload(snapshot, requestId)
+      : { kind, snapshot })
   } catch (error) {
+    step?.close()
     emitAdapterError(error)
   }
 }
@@ -87,13 +116,34 @@ emit('adapter_started', {
 })
 
 const bot = mineflayer.createBot(options)
+let pulseReady = false
+const chat = publicChat(bot, config.chat, emit, () =>
+  spawned && pulseReady && !closing && !ended && bot.health > 0 && freshInventory.currentSelf())
+const movePulse = createControlPulse(bot, (error) => {
+  pulseReady = false
+  emitAdapterError(error)
+  bot.quit('timed movement release failed')
+})
+
+const step = config.move === 'adjacent_once' ? adjacentOnce(bot, movePulse) : null
+const freshInventory = attachRestoreInventoryGate(bot, returning => {
+  if (closing || ended || parentGone) return
+  // Keep old coordinates and slots off the wire even on the lifecycle marker.
+  if (returning) emitObservation('respawn')
+  spawned = true
+  chat.reset()
+  currentNpc = issuedNpc = null
+  pulseReady = true
+  witness = null
+  actor = entityBinding(bot.entity, seq)
+  emitObservation('spawn')
+}, () => {
+  if (spawned && pulseReady) emitObservation('inventory')
+}, actorLost)
 
 attachHealthSynchronizedSpawnListeners(
   bot,
-  () => {
-    spawned = true
-    emitObservation('spawn')
-  },
+  freshInventory.ready,
   () => {
     if (spawned) emitObservation('health')
   }
@@ -122,21 +172,38 @@ attachInventoryUpdateListenerAfterInjection(bot, () => {
   if (spawned) emitObservation('inventory')
 })
 
+function actorLost () {
+  if (!spawned) return
+  step?.close()
+  spawned = pulseReady = false
+  witness = currentNpc = issuedNpc = actor = null
+  chat.reset()
+  try {
+    movePulse.stop()
+    bot.clearControlStates()
+  } finally {
+    emitAdapterError(new Error('current_body_replaced'))
+  }
+}
+
 bot.on('entitySpawn', (entity) => {
-  if (spawned && entity.id !== bot.entity.id) emitObservation('entities')
+  if (!spawned || entity.id === bot.entity.id) return
+  const replaced = currentNpc?.id === entity.id
+  if (replaced) currentNpc = null
+  emitObservation(replaced ? 'entity_renewed' : 'entities')
 })
 
 bot.on('entityGone', (entity) => {
-  if (spawned && entity.id !== bot.entity.id) emitObservation('entities')
+  // Mineflayer may notify before removing the object from its registry.
+  if (currentNpc?.id === entity.id) currentNpc = null
+  if (spawned && entity.id !== bot.entity.id) emitObservation('entities', undefined, entity.id)
 })
 
 bot.on('entityHurt', (entity, source) => {
   if (!spawned) return
   try {
-    emit(
-      'entity_hurt',
-      entityHurtPayload(entity, source, bot.entity.id)
-    )
+    if (!freshInventory.currentSelf()) return
+    emit('entity_hurt', scopedHurt(bot, issuedNpc, actor, currentNpc, entity, source))
   } catch (error) {
     emitAdapterError(error)
   }
@@ -151,13 +218,23 @@ bot.on('forcedMove', () => {
 })
 
 bot.on('death', () => {
+  step?.close()
+  chat.reset()
+  witness = null
+  pulseReady = false
+  movePulse.stop()
   if (spawned) emitObservation('death')
   spawned = false
 })
 
 bot.on('respawn', () => {
-  spawned = true
-  emitObservation('respawn')
+  step?.close()
+  chat.reset()
+  witness = null
+  pulseReady = false
+  movePulse.stop()
+  // A lifecycle marker is not a body grant, even for legacy untimed commands.
+  spawned = false
 })
 
 bot.on('error', (error) => {
@@ -165,10 +242,15 @@ bot.on('error', (error) => {
 })
 
 bot.on('end', (reason) => {
+  ended = true
+  chat.reset()
+  witness = null
+  pulseReady = false
+  movePulse.stop()
   spawned = false
   emit('connection_end', { reason: String(reason || 'connection ended') })
   if (inputReader !== null) inputReader.close()
-  process.exitCode = closing ? 0 : 3
+  process.exitCode = closing && !parentGone ? 0 : 3
 })
 
 function emitEffectResult (command, result, error = null) {
@@ -187,19 +269,53 @@ async function handleEffect (command) {
   }
   seenActionIds.add(command.action_id)
 
+  if (spawned) freshInventory.currentSelf()
   if (!spawned) {
     emitEffectResult(command, 'rejected', 'not_spawned')
     return
   }
 
   try {
+    if (!freshInventory.handKnown() && ['equip_item', 'consume_held', 'attack_entity'].includes(command.effect)) {
+      emitEffectResult(command, 'rejected', 'selected_slot_unconfirmed')
+      return
+    }
+    const starting = command.effect === 'set_control' && command.state
+    const current = starting || command.effect === 'attack_entity'
+      ? snapshotFromBot(bot, undefined, freshInventory)
+      : null
+    if (current && !current.readiness.nearby) {
+      emitEffectResult(command, 'rejected', 'nearby_scope_unconfirmed')
+      return
+    }
+    if (!step && command.step_seq !== undefined) throw new Error('adjacent_mode_unavailable')
+    if (command.witness !== undefined) {
+      if (!pulseReady || closing) throw new Error('body_unavailable')
+      admitWitnessedEffect(bot, witness, command, currentNpc)
+    }
     if (command.effect === 'set_control') {
-      bot.setControlState(command.control, command.state)
+      if (step && starting) {
+        current.actor = { entity_id: actor.id, spawn_seq: actor.since }
+        if (!step.admit(current, witness, command)) throw new Error('unconfirmed_adjacent_step')
+      }
+      if (command.pulse_ms !== undefined) {
+        if (!pulseReady || closing || !movePulse.start(command.control, command.pulse_ms, command.remaining)) {
+          emitEffectResult(command, 'rejected', 'timed_control_unavailable')
+          return
+        }
+      } else {
+        if (movePulse.active()) {
+          emitEffectResult(command, 'rejected', 'timed_control_active')
+          return
+        }
+        bot.setControlState(command.control, command.state)
+      }
       emitEffectResult(command, 'applied')
       return
     }
 
     if (command.effect === 'clear_controls') {
+      movePulse.stop()
       bot.clearControlStates()
       emitEffectResult(command, 'applied')
       return
@@ -214,6 +330,10 @@ async function handleEffect (command) {
         return
       }
       await bot.equip(item, 'hand')
+      if (command.witness !== undefined) {
+        if (witness?.id !== command.witness) throw new Error('stale_equip')
+        witness.equipped = item.name
+      }
       emitEffectResult(command, 'applied')
       return
     }
@@ -236,6 +356,7 @@ async function handleEffect (command) {
 
     if (command.effect === 'attack_entity') {
       const target = resolveAttackEntity(bot, command.entity_id)
+      issuedNpc = command.witness !== undefined ? witness : null
       await bot.attack(target)
       emitEffectResult(command, 'applied')
       return
@@ -252,7 +373,11 @@ async function handleEffect (command) {
 }
 
 function handleShutdown () {
+  chat.reset()
+  witness = null
   closing = true
+  pulseReady = false
+  movePulse.stop()
   if (spawned) {
     bot.clearControlStates()
   }
@@ -262,6 +387,7 @@ function handleShutdown () {
 }
 
 async function handleLine (line) {
+  if (closing || ended) return
   let raw
   try {
     raw = JSON.parse(line)
@@ -280,6 +406,10 @@ async function handleLine (line) {
     return
   }
 
+  if (command.type === 'chat_reply') {
+    chat.reply(command)
+    return
+  }
   if (command.type === 'effect') {
     await handleEffect(command)
     return
@@ -290,7 +420,12 @@ async function handleLine (line) {
       emit('command_error', { message: 'observe_before_spawn' })
       return
     }
-    emitObservation('probe')
+    if (command.request_id !== undefined &&
+        !admitProbeRequestId(seenProbeRequestIds, command.request_id)) {
+      emit('command_error', { message: 'duplicate_probe_request_id' })
+      return
+    }
+    emitObservation('probe', command.request_id)
     return
   }
 
@@ -305,6 +440,18 @@ inputReader = readline.createInterface({
 })
 
 let commandQueue = Promise.resolve()
+const lostParent = onParentLoss(bot, movePulse, () => {
+  closing = parentGone = true
+  chat.reset()
+  pulseReady = false
+  witness = null
+  process.exitCode = 3
+})
+function disconnectParent () {
+  if (!closing && !ended) lostParent()
+}
+inputReader.on('close', disconnectParent)
+process.stdout.on('error', disconnectParent)
 inputReader.on('line', (line) => {
   commandQueue = commandQueue
     .then(() => handleLine(line))

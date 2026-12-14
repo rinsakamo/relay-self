@@ -8,8 +8,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test protocol.test.mjs bridge_hooks.test.mjs",
-    "check": "node --check protocol.mjs && node --check bridge_hooks.mjs && node --check bridge.mjs && node --test protocol.test.mjs bridge_hooks.test.mjs"
+    "test:locked": "node --test v02_plugins.test.mjs",
+    "test": "node --test protocol.test.mjs bridge_hooks.test.mjs v02_chat.test.mjs v02_route.test.mjs",
+    "check": "node --check protocol.mjs && node --check bridge_hooks.mjs && node --check v02_chat.mjs && node --check v02_route.mjs && node --check bridge.mjs && node --test protocol.test.mjs bridge_hooks.test.mjs v02_chat.test.mjs v02_route.test.mjs"
   },
   "dependencies": {
     "mineflayer": "4.39.0"

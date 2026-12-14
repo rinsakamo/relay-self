@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from time import time_ns
 from typing import Protocol
 
+from .chat import SpeechBinding
 from .perception import Frame, State
+from .think import ReplyInput
 
 
 @dataclass(frozen=True)
@@ -24,10 +26,133 @@ class Receipt:
     reason: str
 
 
+@dataclass(frozen=True)
+class ObservedReceipt(Receipt):
+    """An adapter-correlated result; sequence identifies its post-action frame."""
+
+    operation: str
+    target: str
+    native_session: str
+    before_sequence: int
+    ack_sequence: int | None
+    stop_sequence: int | None
+    outcome: str
+
+    def matches(self, skill, issued):
+        if not (
+            self.operation == skill.operation
+            and self.target == skill.target
+            and type(self.native_session) is str
+            and self.native_session
+            and type(self.before_sequence) is int
+            and type(self.sequence) is int
+            and issued < self.before_sequence < self.sequence
+            and self.outcome in ("SUCCESS", "FAILED", "UNKNOWN")
+        ):
+            return False
+        if (self.operation, self.outcome, self.reason) not in (
+            ("MOVE", "SUCCESS", "OBSERVED_PROGRESS"),
+            ("MOVE", "SUCCESS", "OBSERVED_ARRIVAL"),
+            ("MOVE", "FAILED", "NO_OBSERVED_PROGRESS"),
+            ("MOVE", "UNKNOWN", "TARGET_LOST"),
+            ("REST", "SUCCESS", "RESTED_RECOVERED"),
+            ("REST", "SUCCESS", "RESTED_NO_RECOVERY"),
+            ("REST", "FAILED", "REST_INTERRUPTED"),
+            ("EAT", "SUCCESS", "OBSERVED_CONSUMPTION"),
+            ("ATTACK", "SUCCESS", "OBSERVED_HIT"),
+        ):
+            return False
+        if self.operation == "REST":
+            return self.ack_sequence is self.stop_sequence is None
+        if (
+            type(self.ack_sequence) is not int
+            or not self.before_sequence < self.ack_sequence < self.sequence
+        ):
+            return False
+        if self.operation == "MOVE":
+            return (
+                type(self.stop_sequence) is int
+                and self.ack_sequence < self.stop_sequence < self.sequence
+            )
+        return self.operation in ("EAT", "ATTACK") and self.stop_sequence is None
+
+    def corroborated(self, skill, before, after):
+        if self.operation == "MOVE" and skill.meter == "StepOpen":
+            # A negative result is still a claim about this exact target.
+            if before is None or len(before) != 3 or before[1] is None:
+                return False
+            source = before[1]
+            return (
+                self.target == f"step:{source}" and before == (0, source, 1)
+                and (
+                    self.outcome == "UNKNOWN"
+                    or after == (int(self.reason == "OBSERVED_ARRIVAL"), source, 0)
+                )
+            )
+        if self.outcome != "SUCCESS" or self.operation == "MOVE":
+            return True
+        if self.operation == "REST" and skill.skill_id != "REST":
+            return True  # Other skills own their own completion predicates.
+        if before is None or None in before:
+            return False
+        if self.operation == "ATTACK":
+            return len(before) == 3 and before[2] == 1 and self.target == f"{before[0]}:{before[1]}"
+        if None in after or len(before) != 2 or len(after) != 2:
+            return False
+        if self.operation == "EAT":
+            return after[0] > before[0] and after[1] == before[1] - 1
+        return (
+            before[1] == after[1] == 1
+            and before[0] <= after[0]
+            and (self.reason == "RESTED_RECOVERED") == (after[0] > before[0])
+        )
+
+
+@dataclass(frozen=True)
+class ChatReceipt:
+    ref: Ref
+    binding: SpeechBinding
+    status: str  # SENT, REJECTED (not sent), or UNKNOWN
+
+
+class PreparationOutage(ConnectionError):
+    """Backend transport failed before generation was dispatched."""
+
+
+class PaperUnavailable(ConnectionError):
+    """The loopback server was specifically identified as temporarily unavailable."""
+
+
+class BodyTransportLost(ConnectionError):
+    """The owned transport failed, not an authentication or protocol rejection."""
+
+
+class ContextOverflow(ValueError):
+    """The rendered request cannot fit the backend's context."""
+
+
+class Inference(Protocol):
+    # A successful reply includes positive evidence that this inference has stopped.
+    # Losing the reply (including an exception) is not evidence of a free slot.
+    @property
+    def reply(self) -> asyncio.Future[str]: ...
+
+    async def stop(self) -> bool:
+        """Request cancellation if supported and confirm this request actually stopped."""
+        ...
+
+
 class Backend(Protocol):
-    async def select(self, prompt: str, identifiers: tuple[str, ...]) -> str: ...
+    def begin_select(self, prompt: str, identifiers: tuple[str, ...]) -> Inference:
+        """Return a handle before dispatching; a synchronous failure must not dispatch."""
+        ...
+
     async def connect(self) -> None: ...
     async def close(self) -> None: ...
+
+
+class ChatBackend(Backend, Protocol):
+    def begin_reply(self, request: ReplyInput, *, max_tokens: int | None = None) -> Inference: ...
 
 
 class WorldBody(Protocol):
@@ -37,8 +162,38 @@ class WorldBody(Protocol):
     async def close(self) -> None: ...
 
 
+class ChatWorldBody(WorldBody, Protocol):
+    async def send_chat(self, binding: SpeechBinding, text: str, ref: Ref) -> ChatReceipt: ...
+
+
+@dataclass
+class MockInference:
+    reply: asyncio.Task[str]
+
+    async def stop(self) -> bool:
+        # For the in-process adapter only, joining the task proves execution stopped.
+        self.reply.cancel()
+        await asyncio.gather(self.reply, return_exceptions=True)
+        return True
+
+
 class MockBackend:
     connected = False
+
+    @property
+    def restart_safe(self):
+        return not self.connected
+
+    def begin_select(self, prompt, identifiers):
+        return MockInference(asyncio.create_task(self.select(prompt, identifiers)))
+
+    def begin_reply(self, request, *, max_tokens=None):
+        return MockInference(asyncio.create_task(self.reply(request)))
+
+    async def reply(self, request):
+        if not self.connected:
+            raise ConnectionError("Backend disconnected")
+        return json.dumps({"result": {"reply": "聞いてるよ。"}, "understanding_delta": None})
 
     async def select(self, prompt, identifiers):
         if not self.connected:
@@ -54,6 +209,10 @@ class MockBackend:
 
 
 class MockWorldBody:
+    @property
+    def restart_safe(self):
+        return not self.connected
+
     def __init__(self):
         self.frames = asyncio.Queue()
         self.connected = False

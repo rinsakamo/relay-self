@@ -7,11 +7,12 @@
 <link rel="stylesheet" href="/assets/console.css">
 <script defer src="/assets/console.js"></script>
 </head>
-<body>
+<body data-auth-required="false">
 <header>
   <div><span class="brand">RELAY</span><h1>Console</h1><p id="identity">ローカル · CPU DEV</p></div>
   <div class="live"><span id="status" role="status" data-state="STOPPED">取得中</span>
-    <button id="pause" aria-pressed="false">PAUSE</button><button id="refresh">更新</button>
+    <button id="chat-toggle" aria-controls="paper-chat" aria-expanded="false">チャット</button>
+    <button id="logout" hidden>ログアウト</button><button id="pause" aria-pressed="false">PAUSE</button><button id="refresh">更新</button>
     <small id="updated">未取得</small></div>
 </header>
 <nav aria-label="画面">
@@ -20,6 +21,13 @@
   <button data-target="runtime">管理</button>
 </nav>
 <main>
+  <form id="login" hidden>
+    <h2>Relay Console にログイン</h2>
+    <label for="password">パスワード</label>
+    <input required type="password" id="password" autocomplete="current-password" maxlength="512">
+    <button id="sign-in" type="submit">ログイン</button>
+  </form>
+  <p id="auth-message" role="status" hidden></p>
   <h2 id="title">概要</h2>
   <p id="notice" aria-live="polite"></p>
   <section id="actions" hidden>
@@ -31,9 +39,30 @@
     <p id="receipt" role="status"></p>
   </section>
   <section id="report" aria-label="取得内容"></section>
-  <button id="prompt" hidden>実際の入力を表示</button>
+  <details id="metrics" hidden>
+    <summary>直近の計測と予算</summary>
+    <pre id="metrics-body"></pre>
+  </details>
+  <button id="prompt" aria-controls="extra" aria-expanded="false" hidden>L1 の送信内容</button>
+  <button id="think-prompt" aria-controls="extra" aria-expanded="false" hidden>L2 の送信内容</button>
   <button id="soul" hidden>Soulを表示</button>
   <pre id="extra" hidden></pre>
 </main>
+<aside id="paper-chat" hidden aria-labelledby="chat-title">
+  <div class="chat-heading"><h2 id="chat-title">ワールドチャット</h2>
+    <button id="chat-close" aria-label="チャットを閉じる">閉じる</button></div>
+  <p id="chat-source" role="status">Paperとの接続を確認中</p>
+  <pre id="chat-log" aria-label="Paperで確認した公開発話"></pre>
+  <form id="chat-form">
+    <label for="chat-text">Oracleとしてワールド全員に送信</label>
+    <div class="chat-compose">
+      <input id="chat-text" type="text" required maxlength="256" autocomplete="off"
+         autocapitalize="off" disabled>
+      <button id="chat-send" type="button" disabled>送信</button>
+    </div>
+  </form>
+  <p id="chat-result" role="status"></p>
+  <small>Paperの公開発話を表示します。Selfの知覚・理解・返信を示すものではありません。</small>
+</aside>
 </body>
 </html>

@@ -1,11 +1,12 @@
-"""State-only CPU subset. An omitted key keeps its previous observation."""
+"""Session-scoped CPU Perception; omitted still-current state is preserved."""
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 
-from .observations import valid_value
+from .chat import Speech
+from .observations import operation_ready, valid_value
 from .state import nonempty, require
 
 
@@ -27,6 +28,9 @@ class Frame:
     sequence: int
     observed_at: int  # Unix milliseconds
     percepts: tuple[State, ...]
+    speech: tuple[Speech, ...] = ()
+    body_change: str | None = None  # Authoritative adapter event, not inferred from a meter.
+    native_probe: str | None = None  # Correlation only; a probe grants no operation.
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,11 @@ class Perception:
         self.self_id = self_id
         self.session_id = session_id
         self.sequence = -1
+        self.body_sequence = -1
+        self._speech_sequence = -1
+        self.body_epoch = 0
+        self.body_since = -1
+        self.body_available = True
         self._cache = {}
         self._updated = asyncio.Event()
         self._subscriptions = {}
@@ -62,6 +71,17 @@ class Perception:
     def get(self, kind, subject="self"):
         return self._cache.get((kind, subject), Observation(State(kind, None, subject), None))
 
+    def confirmed(self, kind):
+        # Mocks without a readiness contract are unchanged. LiveBody emits each
+        # readiness field on every accepted body frame, including UNKNOWN.
+        observation = self.get(kind)
+        return self.body_available and (observation.frame is None or observation.state.value == 1)
+
+    def operation_ready(self, operation):
+        return self.body_available and operation_ready(
+            operation, self.confirmed("HandReady"), self.confirmed("NearbyReady")
+        )
+
     async def wait_through(self, sequence):
         while self.sequence < sequence:
             await self._updated.wait()
@@ -76,18 +96,60 @@ class Perception:
             type(frame.observed_at) is int
             and frame.observed_at >= 0
             and isinstance(frame.percepts, tuple)
+            and isinstance(frame.speech, tuple)
+            and all(isinstance(item, Speech) for item in frame.speech)
         )
+        if not self.body_available and frame.body_change is None:
+            return False  # No life, target or message can leak across the resync gap.
+        speech_sequence = self._speech_sequence
+        fresh = []
+        for item in frame.speech:
+            if item.sequence > speech_sequence:
+                speech_sequence = item.sequence
+                fresh.append(item)
+        if len(fresh) != len(frame.speech):
+            frame = replace(frame, speech=tuple(fresh))
         updates = {}
         changes = []
         for item in frame.percepts:
-            require(isinstance(item, State) and nonempty(item.subject), "invalid State")
-            require(valid_value(item.type, item.value), "invalid value")
+            require(
+                isinstance(item, State) and nonempty(item.subject),
+                "invalid State",
+            )
+            require(
+                valid_value(item.type, item.value),
+                "invalid value",
+            )
             key = (item.type, item.subject)
             require(key not in updates, "duplicate State")
             updates[key] = Observation(item, frame)
             if key not in self._cache or self._cache[key].state != item:
                 changes.append(updates[key])
+        if frame.body_change is not None:
+            health = updates.get(("BodyHealth", "self"))
+            died = frame.body_change == "DIED"
+            require(
+                frame.body_change == ("DIED" if self.body_available else "RESTORED")
+                and health is not None
+                and health.state.value is not None
+                and (
+                    (health.state.value == 0 and not frame.speech and len(updates) == 1)
+                    if died
+                    else health.state.value > 0
+                ),
+                "unconfirmed body transition",
+            )
+            self.body_available = not died
+            if died:
+                self.body_epoch += 1
+            else:
+                self.body_since = frame.sequence
+            self._cache.clear()
+            changes = [] if died else list(updates.values())
         self.sequence = frame.sequence
+        if frame.percepts or frame.body_change:
+            self.body_sequence = frame.sequence
+        self._speech_sequence = speech_sequence
         self._cache.update(updates)
         for receiver in tuple(self._frame_receivers.values()):
             receiver(frame)

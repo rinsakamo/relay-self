@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
+  admitProbeRequestId,
   makeEnvelope,
+  makeProbePayload,
   parseArgs,
   parseCommand,
   shouldEmitTimeObservation,
@@ -561,4 +563,72 @@ test('envelope preserves target-local session and monotonic sequence fields', ()
       kind: 'health'
     }
   )
+})
+
+test('observe correlation is optional, exact, ASCII and single-use in its session', () => {
+  const parse = parseCommand
+  assert.deepEqual(parse({ type: 'observe' }), { type: 'observe' })
+  const command = { type: 'observe', request_id: 'MOVE-1:stop.probe' }
+  assert.deepEqual(parse(command), command)
+  for (const request_id of [null, '', 'bad\n', ' 日本', '.bad', 'a'.repeat(129)]) {
+    assert.throws(() => parse({ type: 'observe', request_id }), /request_id/)
+  }
+  assert.throws(() => parse({ ...command, action_id: 'x' }), /fields/)
+  const seen = new Set()
+  assert.equal(admitProbeRequestId(seen, command.request_id), true)
+  assert.equal(admitProbeRequestId(seen, command.request_id), false)
+  assert.equal(admitProbeRequestId(new Set(), command.request_id), true)
+  assert.deepEqual(makeProbePayload({ position: {} }, command.request_id), {
+    kind: 'probe', snapshot: { position: {} }, request_id: command.request_id
+  })
+})
+
+test('timed directional control is strictly bounded and unwinds by design', () => {
+  const start = { type: 'effect', effect: 'set_control', action_id: 'move:start',
+    control: 'forward', state: true, pulse_ms: 200 }
+  assert.deepEqual(parseCommand(start), start)
+  assert.throws(() => parseCommand({ ...start, pulse_ms: 201 }), /200 ms/)
+  assert.throws(() => parseCommand({ ...start, control: 'jump' }), /directional/)
+  assert.throws(() => parseCommand({ ...start, state: false }), /directional/)
+})
+
+test('witnessed effects keep strict primitive validation', () => {
+  const command = { type: 'effect', effect: 'consume_held', action_id: 'eat', witness: 'request:before' }
+  assert.deepEqual(parseCommand(command), command)
+  assert.throws(() => parseCommand({ ...command, witness: 'bad\nvalue' }))
+  assert.throws(() => parseCommand({ ...command, injected: true }))
+})
+
+test('approach distance is restricted to a witnessed timed direction', () => {
+  const move = { type: 'effect', effect: 'set_control', action_id: 'm', control: 'forward',
+    state: true, pulse_ms: 200, witness: 'before', remaining: 0.7 }
+  assert.deepEqual(parseCommand(move), move)
+  for (const remaining of [null, -1, '0.7', NaN, Infinity]) {
+    assert.throws(() => parseCommand({ ...move, remaining }))
+  }
+  const { witness, ...plain } = move
+  assert.throws(() => parseCommand(plain))
+})
+
+test('departing entity closes the binding before registry deletion or numeric reuse', () => {
+  const bot = {
+    entity: { id: 1, position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: { id: 7, type: 'hostile', name: 'zombie', position: { x: 0, y: 64, z: 1 } } },
+    health: 20, food: 20, foodSaturation: 10, inventory: { items: () => [] }
+  }
+  assert.equal(snapshotFromBot(bot).nearby_entities.length, 1)
+  assert.equal(snapshotFromBot(bot, 7).nearby_entities.length, 0)
+  assert.equal(snapshotFromBot(bot, 7).nearby_entities_coverage.candidate_count, 0)
+  bot.entities[7] = { ...bot.entities[7] }
+  assert.equal(snapshotFromBot(bot).nearby_entities.length, 1)
+})
+
+test('witnessed NPC binding requires a valid, scoped observation generation', () => {
+  const raw = { type: 'effect', effect: 'attack_entity', entity_id: 7, action_id: 'requested', witness: 'probe' }
+  assert.throws(() => parseCommand(raw))
+  for (const since of [null, -1, '1', 1.5, true]) {
+    assert.throws(() => parseCommand({ ...raw, seen_since: since }))
+  }
+  assert.equal(parseCommand({ ...raw, seen_since: 3 }).seen_since, 3)
+  assert.throws(() => parseCommand({ type: 'effect', effect: 'consume_held', action_id: 'a', witness: 'w', seen_since: 1 }))
 })
