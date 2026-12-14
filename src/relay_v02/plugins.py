@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from time import time_ns
 from typing import Protocol
 
+from .chat import SpeechBinding
 from .perception import Frame, State
 
 
@@ -22,6 +23,13 @@ class Receipt:
     ref: Ref
     sequence: int | None
     reason: str
+
+
+@dataclass(frozen=True)
+class ChatReceipt:
+    ref: Ref
+    binding: SpeechBinding
+    status: str  # SENT, REJECTED (not sent), or UNKNOWN
 
 
 class Inference(Protocol):
@@ -44,11 +52,19 @@ class Backend(Protocol):
     async def close(self) -> None: ...
 
 
+class ChatBackend(Backend, Protocol):
+    def begin_reply(self, binding: SpeechBinding) -> Inference: ...
+
+
 class WorldBody(Protocol):
     async def operate(self, operation: str, target: str, ref: Ref) -> Receipt: ...
     async def connect(self, self_id: str, session_id: str) -> frozenset[str]: ...
     async def observe(self) -> Frame: ...
     async def close(self) -> None: ...
+
+
+class ChatWorldBody(WorldBody, Protocol):
+    async def send_chat(self, binding: SpeechBinding, text: str, ref: Ref) -> ChatReceipt: ...
 
 
 @dataclass
@@ -67,6 +83,14 @@ class MockBackend:
 
     def begin_select(self, prompt, identifiers):
         return MockInference(asyncio.create_task(self.select(prompt, identifiers)))
+
+    def begin_reply(self, binding):
+        return MockInference(asyncio.create_task(self.reply(binding)))
+
+    async def reply(self, binding):
+        if not self.connected:
+            raise ConnectionError("Backend disconnected")
+        return "聞いてるよ。"
 
     async def select(self, prompt, identifiers):
         if not self.connected:

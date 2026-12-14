@@ -85,6 +85,11 @@ async def start(
                     perception.unsubscribe, perception.subscribe(schema.rules, schema.observe)
                 )
                 stack.callback(context.subscribe(execution.pending.set))
+                stack.callback(
+                    perception.subscribe_frames(
+                        lambda frame: schema.observe_speech(frame, execution.pending.set)
+                    )
+                )
                 stack.push_async_callback(backend.close)
                 ready = asyncio.create_task(
                     bootstrap(

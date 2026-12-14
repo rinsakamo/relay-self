@@ -1,10 +1,11 @@
-"""State-only CPU subset. An omitted key keeps its previous observation."""
+"""Session-scoped CPU Perception; omitted still-current state is preserved."""
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 
+from .chat import Speech
 from .state import nonempty, require
 
 
@@ -26,6 +27,7 @@ class Frame:
     sequence: int
     observed_at: int  # Unix milliseconds
     percepts: tuple[State, ...]
+    speech: tuple[Speech, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class Perception:
         self.self_id = self_id
         self.session_id = session_id
         self.sequence = -1
+        self._speech_sequence = -1
         self._cache = {}
         self._updated = asyncio.Event()
         self._subscriptions = {}
@@ -79,7 +82,17 @@ class Perception:
             type(frame.observed_at) is int
             and frame.observed_at >= 0
             and isinstance(frame.percepts, tuple)
+            and isinstance(frame.speech, tuple)
+            and all(isinstance(item, Speech) for item in frame.speech)
         )
+        speech_sequence = self._speech_sequence
+        fresh = []
+        for item in frame.speech:
+            if item.sequence > speech_sequence:
+                speech_sequence = item.sequence
+                fresh.append(item)
+        if len(fresh) != len(frame.speech):
+            frame = replace(frame, speech=tuple(fresh))
         updates = {}
         changes = []
         for item in frame.percepts:
@@ -98,6 +111,7 @@ class Perception:
             if key not in self._cache or self._cache[key].state != item:
                 changes.append(updates[key])
         self.sequence = frame.sequence
+        self._speech_sequence = speech_sequence
         self._cache.update(updates)
         for receiver in tuple(self._frame_receivers.values()):
             receiver(frame)

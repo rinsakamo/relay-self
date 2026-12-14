@@ -6,6 +6,10 @@ import logging
 from dataclasses import asdict, dataclass, replace
 from string import ascii_uppercase
 
+from .chat import SpeechBinding, valid_text
+
+CHAT_GOAL = "communication:RESPOND:self"
+
 
 @dataclass(frozen=True)
 class Goal:
@@ -13,6 +17,15 @@ class Goal:
     strength: float
     description: str
     sequence: int
+    speech: SpeechBinding | None = None
+
+    def view(self):
+        return dict(
+            goal_id=self.goal_id,
+            strength=self.strength,
+            description=self.description,
+            sequence=self.sequence,
+        )
 
 
 class Schema:
@@ -35,6 +48,17 @@ class Schema:
         if state.type == "ReturnMargin":
             strength = 1.0 if state.value < 5 else 0.0
         self.replace(Goal(key, strength, description, observation.frame.sequence))
+
+    def observe_speech(self, frame, notify):
+        for speech in frame.speech:
+            if speech.speaker == frame.self_id or speech.route is None:
+                continue
+            # Minimal detector only: no text is interpreted as an instruction or identity.
+            question = speech.text.rstrip().endswith(("?", "？"))
+            label = "質問への応答を検討" if question else "発話への応答を検討"
+            binding = SpeechBinding(frame.session_id, speech)
+            self.replace(Goal(CHAT_GOAL, 0.5 if question else 0.3, label, frame.sequence, binding))
+            notify()
 
 
 @dataclass(frozen=True)
@@ -63,6 +87,10 @@ class Candidate:
     skill: Skill
     goal_id: str
     score: float
+    speech: SpeechBinding | None = None
+
+    def view(self):
+        return dict(skill=asdict(self.skill), goal_id=self.goal_id, score=self.score)
 
 
 class Capability:
@@ -123,6 +151,14 @@ class Capability:
             elif skill.skill_id == "REST" and values["stationary"] != 1:
                 continue
             yield Candidate(skill, goal.goal_id, goal.strength)
+        if CHAT_GOAL in allowed and "CHAT" in self.operations:
+            goal = self.goals[CHAT_GOAL]
+            binding = goal.speech
+            if binding is not None:
+                skill = Skill(
+                    "REPLY", "CHAT", "Speech", str(binding.speech.sequence), profile="THINK_REPLY"
+                )
+                yield Candidate(skill, goal.goal_id, goal.strength, binding)
 
 
 def premise(skill_id, values, target="bread"):
@@ -185,7 +221,7 @@ class Context:
 
         def eligible(candidates):
             for candidate in candidates:
-                extracted.append(asdict(candidate))
+                extracted.append(candidate.view())
                 skill = candidate.skill
                 key = (skill.operation, skill.target)
                 if (
@@ -221,6 +257,7 @@ class Context:
                 )
                 if (
                     pick is None
+                    and candidate.speech is None
                     and last
                     and last["outcome"] != "SUCCESS"
                     and last["reason"] != "BUSY"
@@ -242,8 +279,8 @@ class Context:
             return None
         body = dict(
             current=current,
-            goals=[asdict(g) for g in cap.goals.values()],
-            options={k: asdict(c) if c else "DEFER" for k, c in options.items()},
+            goals=[g.view() for g in cap.goals.values()],
+            options={k: c.view() if c else "DEFER" for k, c in options.items()},
             soul=soul[0],
             understanding=[],
             recent=recent[:1],
@@ -305,12 +342,68 @@ class Cognition:
                 stopped = await request.stop()
         except (Exception, asyncio.CancelledError) as exc:
             view["status"] = "STOP_UNKNOWN"
-            raise BackendStopUnknown("SELECT did not confirm inference stop") from exc
+            raise BackendStopUnknown("Inference stop was not confirmed") from exc
         if budget.expired() or stopped is not True:
             view["status"] = "STOP_UNKNOWN"
-            raise BackendStopUnknown("SELECT did not confirm inference stop")
+            raise BackendStopUnknown("Inference stop was not confirmed")
         view["status"] = reason
         self._reusable = True
+
+    async def _infer(self, begin, view):
+        loop = asyncio.get_running_loop()
+        self.phase = "INFERENCE"
+        started = loop.time()
+        try:
+            request = begin()
+        except Exception:
+            view["status"] = "ERROR"
+            raise
+        waiting = self._waiting = asyncio.shield(request.reply)
+        try:
+            try:
+                async with asyncio.timeout(self.inference_timeout):
+                    answer = await waiting
+            finally:
+                self._waiting = None
+                view["inference_ms"] = round((loop.time() - started) * 1000, 2)
+        except TimeoutError:
+            await self._confirm_stop(request, view, "TIMEOUT")
+            logging.warning("Inference timed out")
+            return None
+        except asyncio.CancelledError:
+            caller_cancelled = asyncio.current_task().cancelling()
+            closing = self.stop.is_set()
+            if caller_cancelled or closing:
+                await self._confirm_stop(request, view, "CANCELLED")
+                if caller_cancelled:
+                    raise
+                return None
+            await self._confirm_stop(request, view, "ERROR")
+            raise ConnectionError("Inference reply cancelled by backend") from None
+        except Exception:
+            await self._confirm_stop(request, view, "ERROR")
+            raise
+        if self.stop.is_set():
+            view["status"] = "CANCELLED"
+            return None
+        return answer
+
+    async def reply(self, binding):
+        # Same slot/stop handling as SELECT; pass the bound event, not the latest perception.
+        async with self.slot:
+            try:
+                if not self._reusable:
+                    raise BackendStopUnknown("Reply slot is not reusable")
+                if self.stop.is_set():
+                    return None
+                begin = getattr(self.backend, "begin_reply", None)
+                if begin is None:
+                    return None
+                view = {"status": "INFERENCE"}
+                reply = await self._infer(lambda: begin(binding), view)
+                return reply if valid_text(reply) else None
+            finally:
+                self.phase = "IDLE" if self._reusable else "STOP_UNKNOWN"
 
     async def decide(self, pending=None, *, pick=None):
         loop = asyncio.get_running_loop()
@@ -343,40 +436,10 @@ class Cognition:
                     "prompt": prompt,
                 }
                 self.latest = view
-                self.phase = "INFERENCE"
-                started = loop.time()
-                try:
-                    request = self.backend.begin_select(prompt, tuple(options))
-                except Exception:
-                    view["status"] = "ERROR"
-                    raise
-                waiting = self._waiting = asyncio.shield(request.reply)
-                try:
-                    try:
-                        async with asyncio.timeout(self.inference_timeout):
-                            answer = await waiting
-                    finally:
-                        self._waiting = None
-                        view["inference_ms"] = round((loop.time() - started) * 1000, 2)
-                except TimeoutError:
-                    await self._confirm_stop(request, view, "TIMEOUT")
-                    logging.warning("SELECT timed out")
-                    return None
-                except asyncio.CancelledError:
-                    caller_cancelled = asyncio.current_task().cancelling()
-                    closing = self.stop.is_set()
-                    if caller_cancelled or closing:
-                        await self._confirm_stop(request, view, "CANCELLED")
-                        if caller_cancelled:
-                            raise
-                        return None
-                    await self._confirm_stop(request, view, "ERROR")
-                    raise ConnectionError("SELECT reply cancelled by backend") from None
-                except Exception:
-                    await self._confirm_stop(request, view, "ERROR")
-                    raise
-                if self.stop.is_set():
-                    view["status"] = "CANCELLED"
+                answer = await self._infer(
+                    lambda: self.backend.begin_select(prompt, tuple(options)), view
+                )
+                if view["status"] != "INFERENCE":
                     return None
                 if type(answer) is not str or answer not in options:
                     view["status"] = "INVALID_IDENTIFIER"

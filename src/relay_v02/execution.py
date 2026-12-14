@@ -5,7 +5,8 @@ from collections import deque
 from dataclasses import dataclass, replace
 from uuid import uuid4
 
-from .plugins import Ref
+from .chat import SpeechBinding
+from .plugins import ChatReceipt, Ref
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,32 @@ class Action:
     def __init__(self, world, capability):
         self.world = world
         self.capability = capability
+
+    async def communicate(self, binding, text, ref):
+        p = self.capability.perception
+        route = binding.speech.route
+        if (
+            binding.session_id != p.session_id
+            or ref.session_id != p.session_id
+            or ref.self_id != p.self_id
+            or route is None
+        ):
+            return Result(ref, None, "STALE_CHAT_BINDING")
+        send = getattr(self.world, "send_chat", None)
+        if "CHAT" not in self.capability.operations or send is None:
+            return Result(ref, None, "CHAT_UNAVAILABLE")
+        try:
+            async with asyncio.timeout(2):
+                receipt = await send(binding, text, ref)
+        except OSError:
+            return Result(ref, "UNKNOWN", "CHAT_UNCONFIRMED")
+        if not isinstance(receipt, ChatReceipt) or receipt.ref != ref or receipt.binding != binding:
+            return Result(ref, "UNKNOWN", "CHAT_UNMATCHED")
+        if receipt.status == "SENT":
+            return Result(ref, "SUCCESS", "CHAT_SENT")
+        if receipt.status == "REJECTED":
+            return Result(ref, "FAILED", "CHAT_REJECTED")
+        return Result(ref, "UNKNOWN", "CHAT_UNCONFIRMED")
 
     async def run(self, skill, ref):
         p = self.capability.perception
@@ -77,6 +104,7 @@ class Run:
     detail: dict
     task: asyncio.Task | None = None
     action_started: bool = False
+    speech: SpeechBinding | None = None
 
 
 class Execution:
@@ -98,8 +126,29 @@ class Execution:
 
     def available(self, candidate):
         # Do not reject an identifier just because Goal strength changed during inference.
+        binding = candidate.speech
+        if binding is not None:
+            event = binding.speech.sequence
+            if (
+                binding.session_id != self.capability.perception.session_id
+                or any(
+                    r.speech is not None
+                    and r.speech.session_id == binding.session_id
+                    and r.speech.speech.sequence == event
+                    for r in self.runs.values()
+                )
+                or any(
+                    entry["session_id"] == binding.session_id
+                    and entry["event_type"] == "RUN_ENDED"
+                    and entry["payload"].get("speech_event") == event
+                    for entry in reversed(self.continuity.history)
+                )
+            ):
+                return False
         return any(
-            current.skill == candidate.skill and current.goal_id == candidate.goal_id
+            current.skill == candidate.skill
+            and current.goal_id == candidate.goal_id
+            and current.speech == binding
             for current in self.capability.candidates(goal_limit=None)
         )
 
@@ -181,7 +230,18 @@ class Execution:
         result = Result(ref, None, "CANCELLED")
         child = None
         try:
-            if run.detail.get("cancel_requested"):
+            if run.detail.get("cancel_requested") or self.cognition.stop.is_set():
+                return
+            if run.speech is not None:
+                async with self.recognition:
+                    reply = await self.cognition.reply(run.speech)
+                    if self.cognition.stop.is_set():
+                        return
+                    if reply is None:
+                        result = Result(ref, None, "NO_CHAT_REPLY")
+                        return
+                    run.action_started = True
+                    result = await self.action.communicate(run.speech, reply, ref)
                 return
             if skill.profile == "ROUTINE":
                 async with self.recognition:
@@ -237,6 +297,8 @@ class Execution:
                     self._record(child_ref, "RUN_STARTED", child)
             else:
                 child_ref = ref
+            if self.cognition.stop.is_set():
+                return
             run.action_started = True
             result = await self.action.run(skill, child_ref)
             if result.reason == "BUSY":
@@ -256,6 +318,10 @@ class Execution:
                 result,
             )
             self.runs.pop(ref.run_id)
+            if run.speech is not None:
+                goal = self.capability.goals.get(candidate.goal_id)
+                if goal is not None and goal.speech == run.speech:
+                    self.capability.goals.pop(candidate.goal_id)
             if result.reason != "BUSY":
                 self.pending.set()
 
@@ -294,13 +360,18 @@ class Execution:
                             continue
                         ref = self._ref()
                         detail = self._detail(ref, skill, candidate.goal_id, identifier)
+                        if candidate.speech is not None:
+                            detail["speech_event"] = candidate.speech.speech.sequence
                         for kind in ("SELECTED", "RUN_STARTED"):
                             self._record(ref, kind, detail)
-                        run = Run(ref, detail)
+                        run = Run(ref, detail, speech=candidate.speech)
                         self.runs[ref.run_id] = run
                         run.task = tasks.create_task(self._execute(run, candidate))
-                for run_id in tuple(self.runs):
-                    self.cancel(run_id)
+                for run_id, run in tuple(self.runs.items()):
+                    # Cognition already invalidates its wait. A second task cancellation
+                    # here would interrupt the single attempt to prove inference stopped.
+                    if run.action_started:
+                        self.cancel(run_id)
         finally:
             for dispose in tuple(self.busy.values()):
                 dispose()
