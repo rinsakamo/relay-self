@@ -69,6 +69,16 @@ class LanEndpoint:
         return dict(ssl_certfile=str(self.cert), ssl_keyfile=str(self.key))
 
 
+def require_home_bind(address):
+    require(
+        type(address) is IPv4Interface
+        and 16 <= address.network.prefixlen <= 30
+        and any(address.network.subnet_of(block) for block in _HOME)
+        and address.ip not in (address.network.network_address, address.network.broadcast_address),
+        "Console requires a specific private IPv4 address and home subnet",
+    )
+
+
 def console_endpoint(settings, base):
     require(isinstance(settings, dict), "invalid console settings")
     if settings.get("access", "local") == "local":
@@ -82,12 +92,7 @@ def console_endpoint(settings, base):
         "LAN Console requires an IPv4 interface, local CA, certificate and key paths",
     )
     address = IPv4Interface(settings["address"])
-    require(
-        16 <= address.network.prefixlen <= 30
-        and any(address.network.subnet_of(block) for block in _HOME)
-        and address.ip not in (address.network.network_address, address.network.broadcast_address),
-        "Console requires a specific private IPv4 address and home subnet",
-    )
+    require_home_bind(address)
     paths = (base / settings[key] for key in ("cert", "key", "ca"))
     return LanEndpoint(address, *paths)
 

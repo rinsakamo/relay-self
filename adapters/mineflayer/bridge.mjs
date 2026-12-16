@@ -15,6 +15,7 @@ import {
   entityBinding,
   admitWitnessedEffect,
   scopedHurt,
+  attachSelfDamage,
   resolveAttackEntity
 } from './bridge_hooks.mjs'
 import {
@@ -139,7 +140,14 @@ const freshInventory = attachRestoreInventoryGate(bot, returning => {
   emitObservation('spawn')
 }, () => {
   if (spawned && pulseReady) emitObservation('inventory')
-}, actorLost)
+}, actorLost, config.version === '1.21.8' ? () => seq : null)
+
+if (config.version === '1.21.8') {
+  attachSelfDamage(bot, () =>
+    spawned && pulseReady && !closing && !ended && bot.health > 0 &&
+    freshInventory.currentSelf() ? { actor, npc: currentNpc } : null,
+  freshInventory.serverBirth, damage => emit('self_damage', damage))
+}
 
 attachHealthSynchronizedSpawnListeners(
   bot,

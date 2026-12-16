@@ -27,11 +27,33 @@ most 200 and never forces a scroll while reading older lines.
 Paper chat is **unavailable by default**. An authenticated Console can receive
 separate typed read and publish callbacks, with explicit public-send
 permission and independent LAN scope. No RCON, arbitrary command, special
-Self input, Paper launch/control, or live callbacks are installed by this CLI.
+Self input, Paper launch/control, or live publisher is installed by this CLI.
 A callback receives only plain Oracle text or returns a bounded public feed.
 Recheck session validity before returning asynchronous results. Timed-out
 read/send reports UNAVAILABLE/UNKNOWN; no replay or false delivery claim.
 
+For opt-in, read-only Paper log readback on an already configured authenticated
+home-LAN HTTPS Console, use:
+
+```sh
+relay console --config relay.toml --paper-chat-log /srv/paper/logs/latest.log
+```
+
+The option applies only to Console. A relative path is interpreted beside the
+configuration file. Use a direct local path ending in `logs/latest.log`,
+without symlinks or parent-directory (`..`) segments. No discovery,
+privilege escalation, raw log download, or new server is involved. The
+authenticated Console displays only the supported public chat form from
+Paper’s default async chat log. Unsigned, custom-rendered, main-thread, and
+unrecognized rows may be omitted. Only the most recent 50 matching records
+from a bounded tail are shown. This is a rolling snapshot, not a verified
+player identity, server liveness check, authoritative chat record, or input
+to the Self. The
+publisher remains disabled. A failed read is shown as unavailable; the rest
+of Console continues. This path is covered by fixtures only; Paper's actual
+log format and receipt behavior still require an exact-version DEV check.
+
 CPU checks: `tests/test_v02_console_auth.py`, `tests/test_v02_console_login.py`,
-`tests/test_v02_b4_lan.py`, `tests/test_v02_b4_console_chat.py` and
+`tests/test_v02_b4_lan.py`, `tests/test_v02_b4_console_chat.py`,
+`tests/test_v02_b4_paper_chat_cli.py`, `tests/test_v02_b4_paper_chat_log.py` and
 `node tests/test_v02_console_login_ui.mjs` (synthetic DOM/fetch/timers).

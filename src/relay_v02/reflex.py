@@ -1,48 +1,136 @@
-"""One fixed, short A3 DIRECT reflex. No pending trigger or cognition."""
+"""Fixed DIRECT reflexes. No queued trigger, priority, or cognition."""
 
 import asyncio
 import logging
 from uuid import uuid4
 
-from .decision import BRACE
+from .decision import BRACE, attack_skill, hostile_target
+from .observations import LIMITS
 from .plugins import Ref
 
 
+def _normal_health(perception, minimum):
+    health = perception.get("BodyHealth")
+    if (
+        health.frame is not None
+        and perception.body_since <= health.frame.sequence == perception.body_sequence
+        and health.state.value is not None and health.state.value >= minimum
+    ):
+        return health
+    return None
+
+
 class Reflex:
-    def __init__(self, action, continuity):
+    def __init__(self, action, continuity, stop, *, on_terminal=None, counter_min_health=None):
+        if counter_min_health is not None and (
+            type(counter_min_health) is not int or not 1 <= counter_min_health <= LIMITS["BodyHealth"]
+        ):
+            raise ValueError("counter-attack requires an explicit normal-health floor")
+        self._stop = stop
+        self._counter_min_health = counter_min_health
         self.action = action
         self.continuity = continuity
-        self.running = None
+        self._on_terminal = on_terminal
+        self._runs = {}
+
+    @property
+    def running(self):
+        # Console reports presence, not a count or the owner of a body operation.
+        return next((task for task in self._runs.values() if not task.done()), None)
 
     def observe(self, observation):
         state = observation.state
-        cap = self.action.capability
-        if state.subject != "self" or state.value != 1 or "BRACE" not in cap.operations:
-            return
-        if self.running is not None and not self.running.done():
-            return
-        self.running = asyncio.create_task(self._run())
+        if (
+            state.subject == "self" and state.value == 1
+            and "BRACE" in self.action.capability.operations
+        ):
+            self._offer("BRACE", BRACE)
 
-    async def _run(self):
+    def observe_damage(self, frame):
+        """Consume an accepted occurrence once, never a cached or replayed stimulus."""
+        minimum_health = self._counter_min_health
+        if minimum_health is None or frame.damage is None:
+            return
         cap = self.action.capability
         p = cap.perception
+        if (
+            not p.body_available or "ATTACK" not in cap.operations
+            or (frame.self_id, frame.session_id, frame.sequence) != (p.self_id, p.session_id, p.sequence)
+        ):
+            return
+        source = frame.damage.observed_source
+        if source is None or source != hostile_target(p):
+            return
+
+        # Use the accepted body meter available at the stimulus, never a
+        # damage amount or a claim that health was measured after this hit.
+        health = _normal_health(p, minimum_health)
+        if health is None or health.frame.sequence >= frame.sequence:
+            return
+        self._offer(
+            "COUNTER_ATTACK", attack_skill(source), minimum_health,
+            stimulus_sequence=frame.sequence,
+            observed_health=health.state.value,
+            health_sequence=health.frame.sequence,
+        )
+
+    def _offer(self, pattern, skill, minimum_health=None, **stimulus):
+        key = (pattern, skill.target)
+        existing = self._runs.get(key)
+        if self._stop.is_set() or (existing is not None and not existing.done()):
+            return
+        p = self.action.capability.perception
         ref = Ref(p.self_id, p.session_id, str(uuid4()), str(uuid4()))
+        task = asyncio.create_task(
+            self._run(pattern, skill, ref, p.body_epoch, minimum_health, stimulus)
+        )
+        self._runs[key] = task
+
+        def forget(done):
+            if self._runs.get(key) is done:
+                del self._runs[key]
+
+        task.add_done_callback(forget)
+
+    async def _run(self, pattern, skill, ref, epoch, minimum_health, stimulus):
+        cap = self.action.capability
+        p = cap.perception
+        if (
+            self._stop.is_set() or not p.body_available or p.body_epoch != epoch
+            or (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.operation not in cap.operations
+            or (minimum_health is not None and _normal_health(p, minimum_health) is None)
+        ):
+            return
         detail = dict(
             run_id=ref.run_id,
             request_id=ref.request_id,
-            skill_id=BRACE.skill_id,
-            version=BRACE.version,
-            target=BRACE.target,
-            goal_id="reflex:threat",
+            skill_id=skill.skill_id,
+            version=skill.version,
+            target=skill.target,
+            goal_id="reflex:threat" if pattern == "BRACE" else "reflex:counter_attack",
             identifier="REFLEX",
             before=cap.current(),
             before_sequence=p.sequence,
+            **stimulus,
         )
+        if stimulus:
+            detail.update(
+                pattern_id=pattern, operation=skill.operation, body_epoch=epoch,
+                counter_min_health=minimum_health,
+            )
         self.continuity.record(ref.session_id, "RUN_STARTED", "Reflex", detail.copy())
         outcome, reason = "UNKNOWN", "ACTION_ERROR"
         try:
-            result = await self.action.run(BRACE, ref)
+            if self._stop.is_set():  # A synchronous RUN_STARTED listener may request shutdown.
+                outcome, reason = None, "CANCELLED"
+                return
+            # Shared Action revalidates ATTACK's exact live target/readiness;
+            # any native contention, admission or WAL remains WorldBody-owned.
+            result = await self.action.run(skill, ref)
             outcome, reason = result.outcome, result.reason
+            if result.evidence is not None:
+                detail["native_evidence"] = result.evidence
         except asyncio.CancelledError:
             reason = "CANCELLED_AFTER_DISPATCH"
         except Exception:
@@ -60,8 +148,18 @@ class Reflex:
                     after_sequence=p.sequence,
                 ),
             )
+            if self._on_terminal is not None:
+                self._on_terminal(ref, epoch)
+
+    def cancel_running(self):
+        for task in tuple(self._runs.values()):
+            if not task.done() and not task.cancelling():
+                task.cancel()
 
     async def close(self):
-        if self.running is not None:
-            self.running.cancel()
-            await asyncio.gather(self.running, return_exceptions=True)
+        running = tuple(self._runs.values())
+        self.cancel_running()
+        if running:
+            # Reader shutdown can interrupt a death join. Only cancel_running()
+            # may cancel the task; never interrupt its ongoing native cleanup twice.
+            await asyncio.shield(asyncio.gather(*running, return_exceptions=True))

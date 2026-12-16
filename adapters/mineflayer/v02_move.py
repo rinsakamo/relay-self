@@ -18,6 +18,7 @@ from adapters.mineflayer.python_protocol import (
     MineflayerEffectResult,
     MineflayerEntityHurt,
     MineflayerObservation,
+    MineflayerSelfDamage,
 )
 from relay_v02.persistence import joined_io
 from relay_v02.plugins import Ref
@@ -69,7 +70,7 @@ class ExclusiveMineflayerMoveTransport:
                 item = await self.child.receive()
                 if item.session_id != self.native_session:
                     raise MoveHold("native MOVE attachment changed")
-                if isinstance(item, MineflayerEntityHurt):
+                if isinstance(item, (MineflayerEntityHurt, MineflayerSelfDamage)):
                     continue
                 if isinstance(item, MineflayerObservation):
                     if item.kind in ("death", "respawn", "spawn"):

@@ -17,6 +17,7 @@ from adapters.mineflayer.python_protocol import (
     MineflayerEntityHurt,
     MineflayerLaunchConfig,
     MineflayerObservation,
+    MineflayerSelfDamage,
 )
 from adapters.mineflayer.v02_body_epoch import BodyObservationFence, BodyPhase
 from relay_v02.observations import LIMITS
@@ -109,6 +110,9 @@ class MineflayerObservationBody:
     def _speech(self, event):
         raise ConnectionError("chat not enabled for this body")
 
+    def _damage(self, _event):
+        return None
+
     async def _next(self, *, spawn=False):
         while True:
             try:
@@ -128,6 +132,13 @@ class MineflayerObservationBody:
                 raise ConnectionError("Mineflayer adapter error")
             if isinstance(event, MineflayerEntityHurt):
                 # A raw damage event is not a qualified v0.2 Threat observation.
+                continue
+            if isinstance(event, MineflayerSelfDamage):
+                damage = None if spawn else self._damage(event)
+                if damage is not None:
+                    return Frame(
+                        *self._identity, event.seq, time_ns() // 1_000_000, (), damage=damage
+                    )
                 continue
             if isinstance(event, MineflayerChatInput):
                 if spawn or self._fence is None or self._fence.phase is not BodyPhase.LIVE:

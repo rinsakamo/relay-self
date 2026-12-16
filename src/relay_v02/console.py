@@ -6,17 +6,18 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import MethodType
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .backup import RESTORE_MARKER
-from .console_auth import SessionStateError
+from .console_auth import ConsoleSessions, SessionStateError
 from .console_chat import FEED_KEY, OracleLine, PaperChat
 from .console_login import COOKIE, LOGIN, LOGOUT, ConsoleLogin
-from .console_settings import LanEndpoint, session_store
+from .console_settings import LanEndpoint, require_home_bind, session_store
 from .control import INSPECTIONS, ask, decode_request, inspection_options
-from .paper_world import PaperWorld
+from .paper_world import PaperWorld, _AuthorizationRequired
 
 ASSETS = Path(__file__).with_name("console_assets")
 WORLD_STATUS = "/api/paper/status"
@@ -52,6 +53,16 @@ def app_for(
         raise ValueError("LAN access requires Console authentication")
     if auth is not None and not isinstance(auth, ConsoleLogin):
         raise ValueError("invalid Console authentication configuration")
+    if paper.publish_owned is not None:
+        if type(auth) is not ConsoleLogin or type(auth.sessions) is not ConsoleSessions:
+            raise ValueError("Owned Paper chat requires the local Console session store")
+        bound = paper.publish_owned
+        if (
+            type(bound) is not MethodType or type(bound.__self__) is not PaperWorld
+            or bound.__func__ is not PaperWorld.publish_oracle
+            or (paper_world is not None and bound.__self__ is not paper_world)
+        ):
+            raise ValueError("Paper chat and lifecycle must share the exact managed owner")
     if paper_world is not None and (
         type(paper_world) is not PaperWorld or type(auth) is not ConsoleLogin or lan is not None
     ):
@@ -244,26 +255,50 @@ def app_for(
         status = "LOGIN_REQUIRED" if denial == 401 else "UNAVAILABLE"
         return JSONResponse({"status": status}, status_code=denial)
 
-    if paper_world is not None:
-        async def guarded(request, operation, **values):
-            # The controller rechecks after its probe. A deferred adapter must
-            # recheck this same authority at its own final, fixed issue point.
-            state, token = request.state, request.cookies.get(COOKIE)
+    async def guarded(request, operation, *, atomic_issue=False, **values):
+        # The controller rechecks after its probe. A deferred adapter must
+        # recheck this same authority at its own final, fixed issue point.
+        state, token = request.state, request.cookies.get(COOKIE)
 
-            async def authorize():
-                if not token or getattr(state, "paper_auth_lost", None) is not None:
-                    return False
-                denial = await paper_denial(token)
-                if denial is not None:
-                    state.paper_auth_lost = denial
-                    return False
-                return token is not None
+        async def authorize():
+            if not token or getattr(state, "paper_auth_lost", None) is not None:
+                return False
+            denial = await paper_denial(token)
+            if denial is not None:
+                state.paper_auth_lost = denial
+                return False
+            return token is not None
+
+        def issue_authorized(issue):
+            if not token or getattr(state, "paper_auth_lost", None) is not None:
+                raise _AuthorizationRequired
+            started = False
+
+            def enter():
+                nonlocal started
+                started = True
+                return issue()
 
             try:
-                return await operation(**values, authorize=authorize)
-            finally:
-                token = None  # A retained deadline cannot keep this request alive.
+                allowed, result = auth.sessions.while_current(token, enter)
+            except (OSError, SessionStateError):
+                if started:
+                    raise  # The bounded dispatch may already have written.
+                state.paper_auth_lost = 503
+                raise _AuthorizationRequired from None
+            if not allowed:
+                state.paper_auth_lost = 401
+                raise _AuthorizationRequired
+            return result
 
+        try:
+            if atomic_issue:
+                values["issue_authorized"] = issue_authorized
+            return await operation(**values, authorize=authorize)
+        finally:
+            token = None  # A retained deadline cannot keep this request alive.
+
+    if paper_world is not None:
         @app.get(WORLD_STATUS)
         async def paper_status(request: Request):
             return await checked_paper(request, paper_world.snapshot())
@@ -294,6 +329,10 @@ def app_for(
             return JSONResponse({"status": "REJECTED"}, status_code=400)
         if not getattr(request.state, "console_authenticated", False):
             return {"status": "UNAVAILABLE"}
+        if paper.publish_owned is not None:
+            return await checked_paper(
+                request, guarded(request, paper.send, atomic_issue=True, line=request.state.paper_line)
+            )
         return await checked_paper(request, paper.send(request.state.paper_line))
 
     @app.get("/api/self/status")
@@ -352,9 +391,29 @@ def app_for(
     return app
 
 
-def serve_console(root, config, port, *, lan=None, local_start_only=False, paper_chat=None):
+def serve_console(
+    root, config, port, *, lan=None, local_start_only=False,
+    paper_chat=None, owned_paper: PaperWorld | None = None,
+):
     import uvicorn
 
+    if paper_chat is not None and (
+        type(paper_chat) is not PaperChat or paper_chat.allow_public_send
+    ):
+        raise ValueError("Server-side Paper sends must come from the configured owner")
+    if owned_paper is not None:
+        if (
+            type(owned_paper) is not PaperWorld or type(lan) is not LanEndpoint
+            or (paper_chat is not None and not paper_chat.lan)
+        ):
+            raise ValueError("Owned Paper chat requires explicit authenticated HTTPS")
+        require_home_bind(lan.address)
+        # Trusted local composition only. An owner is not a World-management
+        # route grant to this HTTPS endpoint or a new CLI setting.
+        paper_chat = PaperChat(
+            read=None if paper_chat is None else paper_chat.read, lan=True,
+            publish_owned=owned_paper.publish_oracle, allow_public_send=True,
+        )
     auth = ConsoleLogin(session_store(root, config)) if lan is not None else None
     tls = lan.tls() if lan is not None else {}
     uvicorn.run(

@@ -7,12 +7,14 @@ from inspect import iscoroutine
 from secrets import token_hex
 from uuid import UUID
 
+from .console_chat import OracleLine
 from .minecraft_dev import DevStartup, ObservationStartup
 from .state import require
 
 PAPER_TIMEOUT = 2
 _STATES = ("STOPPED", "STARTING", "RUNNING", "STOPPING", "UNKNOWN")
 Authorize = Callable[[], Awaitable[bool]]
+IssueGuard = Callable[[Callable[[], object]], object]
 
 
 class _AuthorizationRequired(Exception):
@@ -26,6 +28,13 @@ class PaperDeadline:
     loop: asyncio.AbstractEventLoop
     at: float
     _authorize: Authorize | None = field(default=None, repr=False, compare=False)
+    _issue_authorized: IssueGuard | None = field(default=None, repr=False, compare=False)
+
+    def issue_authorized(self, issue):
+        self.check()
+        if self._issue_authorized is None or asyncio.current_task().cancelling():
+            raise _AuthorizationRequired
+        return self._issue_authorized(issue)
 
     async def authorize_issue(self) -> None:
         """Recheck request authority after deferral. Propagate refusal before any effect."""
@@ -47,9 +56,9 @@ class PaperDeadline:
             raise TimeoutError
 
 
-def _deadline(authorize=None):
+def _deadline(authorize=None, issue_authorized=None):
     loop = asyncio.get_running_loop()
-    return PaperDeadline(loop, loop.time() + PAPER_TIMEOUT, authorize)
+    return PaperDeadline(loop, loop.time() + PAPER_TIMEOUT, authorize, issue_authorized)
 
 
 @dataclass(frozen=True)
@@ -96,10 +105,12 @@ class OwnedPaper:
     target: ObservationStartup
     instance: UUID
     stop_if_current: Callable[[PaperSample, PaperDeadline], Awaitable[bool]]
+    publish_if_current: Callable[[PaperSample, OracleLine, PaperDeadline], Awaitable[str]] | None = None
 
     def __post_init__(self):
         require(type(self.target) in (ObservationStartup, DevStartup))
         require(type(self.instance) is UUID and callable(self.stop_if_current))
+        require(self.publish_if_current is None or callable(self.publish_if_current))
 
 
 class PaperWorld:
@@ -233,6 +244,36 @@ class PaperWorld:
             return dict(status="UNKNOWN")
         self._owned = receipt
         return dict(status="ACCEPTED")
+
+    async def publish_oracle(
+        self, line: OracleLine, *, authorize: Authorize, issue_authorized: IssueGuard,
+    ):
+        # Same authority and in-flight slot as managed shutdown; never adopt
+        # a running server from a status/log observation.
+        require(type(line) is OracleLine and callable(authorize) and callable(issue_authorized))
+        if self._pending is not None:
+            return "BUSY"
+        owner = self._owned
+        if owner is None or owner.publish_if_current is None:
+            return "UNAVAILABLE"
+        end = _deadline(authorize, issue_authorized)
+        sample = await self._probe(end)
+        if (
+            self._owned is not owner or sample is None or sample.status != "RUNNING"
+            or sample.instance != owner.instance
+        ):
+            return "REJECTED"
+
+        def publish(expected, deadline):
+            return owner.publish_if_current(expected, line, deadline)
+
+        try:
+            status = await self._call(end, publish, sample)
+        except _AuthorizationRequired:
+            return "REJECTED"
+        except Exception:
+            return "UNKNOWN"
+        return status if type(status) is str and status in ("ACCEPTED", "REJECTED") else "UNKNOWN"
 
     async def shutdown(
         self, confirmation: str, *, confirmed: bool = False, players_confirmed: bool = False,

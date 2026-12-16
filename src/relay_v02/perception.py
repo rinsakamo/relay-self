@@ -22,6 +22,20 @@ class State:
 
 
 @dataclass(frozen=True)
+class DamageEvent:
+    # A source-bound occurrence, not cached Threat or measured health.
+
+    source_entity_id: int | None = None
+    source_seen_since: int | None = None
+
+    @property
+    def observed_source(self):
+        if self.source_entity_id is not None:
+            return f"{self.source_entity_id}:{self.source_seen_since}"
+        return None
+
+
+@dataclass(frozen=True)
 class Frame:
     self_id: str
     session_id: str
@@ -31,6 +45,7 @@ class Frame:
     speech: tuple[Speech, ...] = ()
     body_change: str | None = None  # Authoritative adapter event, not inferred from a meter.
     native_probe: str | None = None  # Correlation only; a probe grants no operation.
+    damage: DamageEvent | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +116,21 @@ class Perception:
         )
         if not self.body_available and frame.body_change is None:
             return False  # No life, target or message can leak across the resync gap.
+        damage = frame.damage
+        if damage is not None:
+            require(
+                isinstance(damage, DamageEvent)
+                and self.body_sequence >= 0
+                and not frame.percepts and not frame.speech
+                and frame.body_change is None and frame.native_probe is None
+                and (
+                    (damage.source_entity_id is None and damage.source_seen_since is None)
+                    or (type(damage.source_entity_id) is int and damage.source_entity_id >= 0
+                        and type(damage.source_seen_since) is int
+                        and max(1, self.body_since) <= damage.source_seen_since <= self.body_sequence)
+                ),
+                "invalid damage occurrence",
+            )
         speech_sequence = self._speech_sequence
         fresh = []
         for item in frame.speech:
