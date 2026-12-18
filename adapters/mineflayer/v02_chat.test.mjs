@@ -56,6 +56,22 @@ test('receive-only hears public speech, not private, rendered, unsolicited syste
   assert.deepEqual(sends, [])
 })
 
+test('receive-only accepts the compact plain Oracle part from Paper', () => {
+  const { bot, events } = setup('receive')
+  // Paper compact NBT text reaches Mineflayer as a single string in extra.
+  const text = 'compact Oracle message'
+  const json = { text: '[Oracle] ', extra: [text] }
+  bot.emit('message', { json }, 'game_info', null)
+  bot.emit('message', { json }, 'system', other)
+  bot.emit('message', { json, unsigned: {} }, 'system', null)
+  bot.emit('message', { json: { ...json, text: '[Other] ' } }, 'system', null)
+  bot.emit('message', { json: { ...json, extra: [text, 'extra'] } }, 'system', null)
+  bot.emit('message', { json: { ...json, extra: [{ text, bold: true }] } }, 'system', null)
+  bot.emit('message', { json: { ...json, extra: ['not\na plain line'] } }, 'system', null)
+  bot.emit('message', { json }, 'system', null)
+  assert.deepEqual(events, [{ type: 'public_speech', sender: null, text }])
+})
+
 test('only the exact own echo confirms one public send without feeding back', () => {
   const { hear, say, events, sends } = setup()
   hear('a')

@@ -43,10 +43,8 @@ function messageData (registry, msg, position, sender) {
   // speaker or a privileged source. Never accept arbitrary system messages.
   if (position === 'system' && sender == null && raw?.text === '[Oracle] ' &&
       Object.keys(raw).length === 2 && Array.isArray(raw.extra) && raw.extra.length === 1) {
-    const part = raw.extra[0]
-    if (part && Object.keys(part).length === 1 && plainLine(part.text)) {
-      return { sender: null, text: part.text }
-    }
+    const text = plainComponent(raw.extra[0])
+    if (plainLine(text)) return { sender: null, text }
   }
   return null
 }
