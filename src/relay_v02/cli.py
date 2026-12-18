@@ -375,6 +375,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--arm-isolated-dev", action="store_true")
     parser.add_argument("--dev-prompts", action="store_true")
+    parser.add_argument("--paper-chat-log", type=Path)
     args = parser.parse_args()
     try:
         creating = args.command == "create"
@@ -385,6 +386,10 @@ def main():
             "only start can arm a Minecraft DEV session",
         )
         require(not args.dev_prompts or args.command == "start", "only start can enable DEV prompts")
+        require(
+            args.paper_chat_log is None or args.command == "console",
+            "only console can read a Paper chat log",
+        )
         if args.command in ("console-password", "console-revoke-all"):
             # Local revocation must not depend on unrelated World, Backend or TLS settings.
             directory = tomllib.loads(args.config.read_text(encoding="utf-8")).get("directory")
@@ -429,10 +434,17 @@ def main():
             from .console import serve_console
 
             require(1 <= args.port <= 65535, "invalid port")
-            serve_console(
-                root, args.config.resolve(), args.port, lan=lan,
-                **({"local_start_only": True} if dev else {}),
-            )
+            console_options = {"local_start_only": True} if dev else {}
+            if args.paper_chat_log is not None:
+                require(lan is not None, "Paper chat readback requires authenticated LAN HTTPS")
+                from .console_chat import PaperChat
+                from .paper_chat_log import PaperChatLog
+
+                # The supplied path is operator-only; it cannot be changed through HTTP.
+                # Preserve path components for the adapter's non-symlink validation.
+                path = args.config.parent.absolute() / args.paper_chat_log
+                console_options["paper_chat"] = PaperChat(read=PaperChatLog(path), lan=True)
+            serve_console(root, args.config.resolve(), args.port, lan=lan, **console_options)
         else:
             asyncio.run(
                 launch(

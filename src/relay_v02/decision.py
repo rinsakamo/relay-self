@@ -153,6 +153,10 @@ SKILLS = (
 )
 
 
+def attack_skill(target):
+    return Skill("ATTACK", "ATTACK", "HostileEntity", target)
+
+
 @dataclass(frozen=True)
 class Candidate:
     skill: Skill
@@ -236,7 +240,7 @@ class Capability:
         if THREAT_GOAL in allowed and "ATTACK" in self.operations:
             target = hostile_target(self.perception)
             if target is not None:
-                skill = Skill("ATTACK", "ATTACK", "HostileEntity", target)
+                skill = attack_skill(target)
                 yield Candidate(skill, THREAT_GOAL, self.goals[THREAT_GOAL].strength)
         if CHAT_GOAL in allowed and "CHAT" in self.operations:
             goal = self.goals[CHAT_GOAL]
@@ -332,6 +336,7 @@ class Context:
         self.active = lambda: ()
         self.blocked = lambda _: False
         self.request_decision = lambda: None
+        self._recent_damage = None
 
     def subscribe(self, notify):
         cap = self.capability
@@ -409,9 +414,15 @@ class Context:
             ),
             changed,
         )
+        def note_damage(frame):
+            if frame.body_change is not None or frame.damage is not None:
+                self._recent_damage = frame if frame.damage is not None else None
+
+        release_frames = p.subscribe_frames(note_damage)
         self.request_decision = notify
 
         def unsubscribe():
+            release_frames()
             p.unsubscribe(token)
             self.request_decision = lambda: None
 
@@ -496,6 +507,9 @@ class Context:
         return options, extracted
 
     def compile(self, max_chars, pick=None):
+        # One optional observation for the next ordinary DECISION prompt.
+        # No trigger, queue, action binding, or memory write is created.
+        damage = self._recent_damage if pick is None else None
         cap = self.capability
         current = cap.current()
         recent = self.state.continuity.recent()
@@ -545,6 +559,14 @@ class Context:
         if len(render()) > max_chars:
             logging.warning("Required SELECT context exceeds input budget")
             return None
+        if damage is not None:
+            self._recent_damage = None
+            body["recent_damage"] = {
+                "frame_sequence": damage.sequence,
+                "observed_source": damage.damage.observed_source,
+            }
+            if len(render()) > max_chars:
+                del body["recent_damage"]
         if "understanding" not in body:
             return render(), options, extracted
         for entry in self.state.understanding.entries:

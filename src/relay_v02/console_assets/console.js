@@ -437,6 +437,10 @@ async function sendChat() {
     if (result.status === "ACCEPTED") message = "Paperが受け付けました。";
     if (result.status === "REJECTED") message = "送信は拒否されました。";
     if (result.status === "UNAVAILABLE") message = "送信は利用できません。";
+    if (result.status === "BUSY") {
+      message = "Paperが別の処理中です。送信していません。";
+      if (token === authEpoch && !authBlocked && !input.value) input.value = text;
+    }
   } catch { /* No retry. */ }
   finally {
     chatSending = false; enableChat();

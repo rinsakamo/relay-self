@@ -30,7 +30,7 @@ function fixture(authRequired, coarse = false) {
     clearTimeout(id) { timers.delete(id); },
     fetch: async (path, options) => {
       calls.push({path, options});
-      const entry = responses.shift();
+      const entry = await responses.shift();
       assert.notEqual(entry, undefined, "unexpected fetch " + path);
       const status = typeof entry === "number" ? entry : 200;
       return {status, ok: status >= 200 && status < 300,
@@ -142,6 +142,18 @@ assert.equal(post.path, "/api/paper/chat");
 assert.equal(post.options.method, "POST");
 assert.deepEqual(JSON.parse(post.options.body), {text:"はじめよう！"});
 assert.equal(panel.get("chat-text").value, "");
+panel.responses.push({status:"BUSY"});
+await send("あとで送る下書き");
+assert.match(panel.get("chat-result").textContent, /送信していません/);
+assert.equal(panel.get("chat-text").value, "あとで送る下書き");
+panel.responses.push(view);
+await panel.advancePoll("readChat");
+assert.equal(panel.calls.filter(item => item.options.method === "POST").length, 2);
+assert.equal(panel.get("chat-text").value, "あとで送る下書き");
+panel.responses.push({status:"ACCEPTED"});
+await panel.get("chat-send").onclick();
+assert.equal(panel.get("chat-text").value, "");
+assert.deepEqual(JSON.parse(panel.calls.at(-1).options.body), {text:"あとで送る下書き"});
 panel.responses.push(401);
 await send("次の質問");
 assert.equal(panel.get("paper-chat").hidden, true);
@@ -149,7 +161,25 @@ assert.equal(panel.get("chat-log").textContent, "");
 assert.equal(panel.get("chat-text").value, "");
 assert.equal(panel.get("chat-result").textContent, "");
 assert.equal(panel.timers.size, 0);
-assert.equal(panel.calls.filter(item => item.options.method === "POST").length, 2);
+assert.equal(panel.calls.filter(item => item.options.method === "POST").length, 4);
+
+// A delayed definite BUSY cannot restore a previous authentication's draft.
+const expiredChat = fixture(true);
+expiredChat.responses.push(200, view);
+expiredChat.start();
+await settle();
+await expiredChat.get("chat-toggle").onclick();
+let releaseBusy;
+expiredChat.responses.push(new Promise(resolve => { releaseBusy = resolve; }));
+expiredChat.get("chat-text").value = "以前の認証の下書き";
+const pendingSend = expiredChat.get("chat-send").onclick();
+expiredChat.responses.push(401);
+await expiredChat.advancePoll();
+releaseBusy({status:"BUSY"});
+await pendingSend;
+assert.equal(expiredChat.get("chat-text").value, "");
+assert.equal(expiredChat.get("chat-result").textContent, "");
+assert.equal(expiredChat.calls.filter(item => item.options.method === "POST").length, 1);
 
 local.responses.push({read:"UNAVAILABLE", can_send:false, messages:[]});
 await local.get("chat-toggle").onclick();

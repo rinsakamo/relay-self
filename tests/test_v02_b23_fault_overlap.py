@@ -1,0 +1,105 @@
+"""Offline qualification of B2/B3 interaction, not a live receipt for this tree."""
+
+import asyncio
+
+import pytest
+
+from relay_v02.storage import exclusive, restore
+from test_v02_a2 import until
+from test_v02_b1_stop import ControlledBackend, started
+from test_v02_b2_counter_fixture import NORMAL_FIXTURE_HP, history
+from test_v02_b2_counter_runtime import listening
+from test_v02_b2_live_effects import records, setup
+from test_v02_b2_self_damage import enqueue
+
+
+@pytest.mark.parametrize("gate", [":before", ":after:0"])
+def test_reader_binding_fault_closes_live_counter_and_never_finishes_save(
+    tmp_path, monkeypatch, gate
+):
+    root = tmp_path / "self"
+    body, child = setup(root, monkeypatch, "hit", ["ATTACK"])
+
+    async def case():
+        backend = ControlledBackend()
+        reached, canceled = asyncio.Event(), asyncio.Event()
+        probe, receive = child.send_observe, body.observe
+        channel_fault = []
+        before_tasks = asyncio.all_tasks()
+
+        async def pause_at_cut(key):
+            if key.endswith(gate):
+                reached.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    canceled.set()
+            await probe(key)
+
+        async def observed():
+            try:
+                return await receive()
+            except ConnectionError:
+                # Read this at the adapter boundary, not after close clears the channel.
+                channel = body.channel
+                channel_fault.append((channel.live, channel.actor, channel.latest, channel.mob))
+                raise
+
+        child.send_observe = pause_at_cut
+        body.observe = observed
+        stop, worker, session = await started(
+            root, backend, body, confirmation=2, dev_counter_min_health=NORMAL_FIXTURE_HP
+        )
+        ref = None
+        try:
+            async with asyncio.timeout(2):
+                await until(lambda: backend.requests)
+                ref, = backend.requests
+                await session.perception.wait_through(enqueue(child).seq)
+                await reached.wait()
+                assert listening(session) and session.reflex.running is not None
+                assert not worker.done()
+                prior_sent = list(child.sent)
+                prior_rows = records(body.journal)
+                # Contradictory actor generation on the same transport, not an actual death.
+                child.spawn_seq += 1
+                child.emit("move")
+                await ref.stop_requested.wait()
+                await canceled.wait()
+                assert not listening(session) and channel_fault == [(False, None, None, None)]
+                assert body.channel is not None and not body.channel.live
+                assert ref.stop_calls == 1 and not worker.done()
+                ref.reply.set_result("A")  # Stale answer cannot issue an ordinary action.
+                ref.proof.set_result(True)
+                with pytest.RaisesGroup(
+                    pytest.RaisesExc(ConnectionError, match="unconfirmed Mineflayer body change"),
+                    flatten_subgroups=True,
+                ):
+                    await worker
+            assert child.sent == prior_sent == ([] if gate == ":before" else ["attack"])
+            assert records(body.journal) == prior_rows
+            assert [row[2] for row in prior_rows] == (
+                [] if gate == ":before" else ["PREPARED_UNRESOLVED"]
+            )
+            assert len(child.readers) == 1 and len(backend.requests) == 1
+            assert body.restart_safe is False and backend.restart_safe
+            assert not history(session.individual.continuity, "SELECTED", "Execution")
+            ends = history(session.individual.continuity, "RUN_ENDED")
+            assert [(x["outcome"], x["reason"]) for x in ends] == [
+                ("UNKNOWN", "CANCELLED_AFTER_DISPATCH")
+            ]
+            assert not session.reflex.running and not listening(session)
+            assert child.process_returncode == 0 and asyncio.all_tasks() == before_tasks
+            with exclusive(root):
+                saved = restore(root)
+                assert saved.generation == 1 and not saved.continuity.history
+        finally:
+            if not worker.done():
+                if ref is not None and not ref.proof.done():
+                    ref.proof.set_result(True)
+                # Cancel the outer task only in a failing fixture, never convert it to PASS.
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            assert not stop.is_set()  # Fault branch did not fake a graceful request.
+
+    asyncio.run(case())

@@ -6,7 +6,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 
 from relay_v02.observations import operation_ready, valid_value
-from relay_v02.perception import State
+from relay_v02.perception import DamageEvent, State
 from relay_v02.persistence import joined_io
 from relay_v02.plugins import ChatReceipt, ObservedReceipt, Receipt
 
@@ -167,6 +167,13 @@ class LiveBody(MineflayerObservationBody):
         self._rest_done.set()
         self.channel = self._raw = self._fix = self._probe_fix = None
         self._busy = self._hold = False
+        self._action_stopping = None
+
+    def bind_dev_attack_stop(self, is_stopping):
+        """Bind the Runtime effect stop token; it cannot grant an operation."""
+        if self._action_stopping is not None or not callable(is_stopping):
+            raise ValueError("invalid DEV ATTACK stop binding")
+        self._action_stopping = is_stopping
 
     @property
     def native_session(self):
@@ -204,9 +211,23 @@ class LiveBody(MineflayerObservationBody):
         self._raw = await self.channel.read()
         return self._raw
 
+    def _damage(self, event):
+        if self.config.version != "1.21.8" or not self.channel.matches_damage(event):
+            return None
+        source = event.source_entity_id, event.source_seen_since
+        if source != (self.channel.mob, self.channel.mob_since):
+            return DamageEvent()
+        return DamageEvent(*source)
+
     async def observe(self):
-        frame = await super().observe()
-        if frame.speech:
+        try:
+            frame = await super().observe()
+        except ConnectionError:
+            # A rejected body can fail the fence before channel.accept().
+            if self.channel is not None:
+                self.channel.invalidate()
+            raise
+        if frame.speech or frame.damage is not None:
             return frame
         self._fix = None
         if frame.body_change == "DIED":
@@ -351,7 +372,12 @@ class LiveBody(MineflayerObservationBody):
         finally:
             self._busy = False
 
+    def _stopping_effects(self):
+        return self._action_stopping is not None and self._action_stopping()
+
     def _eligible(self, operation, target, row):
+        if operation in {"MOVE", "EAT", "ATTACK"} and self._stopping_effects():
+            return False
         if row is None or row.snapshot.health <= 0 or row.snapshot.actor is None:
             return False
         if not operation_ready(operation, row.snapshot.hand_ready, row.snapshot.nearby_ready):
@@ -379,6 +405,8 @@ class LiveBody(MineflayerObservationBody):
         if operation == "EAT":
             food = food_binding(row, target)
             return food is not None and food[0] > 0 and food[1] < 20
+        # For ATTACK, perform_effect checks this after durable preparation.
+        # Its native send reaches stdin.write without another suspension.
         return (
             operation == "ATTACK"
             and self.channel.mob is not None
@@ -447,7 +475,8 @@ class LiveBody(MineflayerObservationBody):
             nonlocal before
             fix = self._probe_fix if before is None else self._fix
             if (
-                row is None
+                self._stopping_effects()
+                or row is None
                 or fix is None
                 or not fix.valid(row)
                 or fix.arrived
@@ -507,6 +536,8 @@ class LiveBody(MineflayerObservationBody):
         )
 
     async def close(self):
+        if self._action_stopping is not None:
+            self._action_stopping = lambda: True  # A retired attachment never reopens admission.
         if self.channel is not None:
             self.channel.invalidate()
         await super().close()
