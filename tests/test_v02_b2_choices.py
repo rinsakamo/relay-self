@@ -10,7 +10,7 @@ from relay_v02.chat import Speech
 from relay_v02.decision import Capability, Context, Schema
 from relay_v02.execution import Action
 from relay_v02.memory import memory
-from relay_v02.perception import Frame, Perception, State
+from relay_v02.perception import DamageEvent, Frame, Perception, State
 from relay_v02.plugins import Ref
 from relay_v02.storage import create, restore
 
@@ -248,3 +248,38 @@ def test_optional_history_does_not_displace_soul_goals_choices_or_defer(scene, s
     assert ctx.compile(4096)[0] == generous
     assert ctx.state.continuity.recent() == [original]
     assert ctx.compile(64) is None
+
+
+def test_unknown_damage_needs_body_anchor_and_does_not_survive_death_or_respawn(scene):
+    p, cap, ctx, _ = scene
+    with pytest.raises(ValueError, match="invalid damage occurrence"):
+        p.receive(replace(body(p, 1), damage=DamageEvent()))
+    assert p.sequence == -1
+    cap.operations = {"ATTACK"}
+    assert p.receive(npc(p, 1))
+    assert p.receive(replace(body(p, 2), damage=DamageEvent()))
+    assert p.receive(replace(body(p, 3, State("BodyHealth", 0)), body_change="DIED"))
+    assert not p.receive(replace(body(p, 4), damage=DamageEvent()))
+    restored = npc(p, 5, since=5)
+    assert p.receive(replace(
+        restored, body_change="RESTORED", percepts=restored.percepts + (State("BodyHealth", 20),)
+    ))
+    prompt, options, _ = ctx.compile(4096)
+    assert options["A"].skill.target == "7:5"
+    assert "recent_damage" not in json.loads(prompt)
+
+
+def test_optional_damage_does_not_replace_ordinary_context_or_options_under_budget(scene):
+    p, cap, ctx, _ = scene
+    assert p.receive(npc(p, 1))
+    assert p.receive(replace(body(p, 2), damage=DamageEvent()))
+    assert ctx.compile(4096) is None  # No eligible decision, without clearing the occurrence.
+    cap.operations = {"ATTACK"}
+    prompt, _, _ = ctx.compile(4096)
+    assert json.loads(prompt)["recent_damage"]["observed_source"] is None
+
+    ordinary, expected, _ = ctx.compile(4096)
+    assert p.receive(replace(body(p, 3), damage=DamageEvent()))
+    prompt, options, _ = ctx.compile(len(ordinary))
+    assert prompt == ordinary and options == expected
+    assert "recent_damage" not in json.loads(ctx.compile(4096)[0])

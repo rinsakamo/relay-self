@@ -478,6 +478,29 @@ class MineflayerEntityHurt(MineflayerMessage):
 
 
 @dataclass(frozen=True, slots=True)
+class MineflayerSelfDamage(MineflayerMessage):
+    # A direct incoming occurrence, never a health meter or effect receipt.
+
+    actor: MineflayerActor
+    source_entity_id: int | None
+    source_seen_since: int | None
+
+    def __post_init__(self) -> None:
+        MineflayerMessage.__post_init__(self)
+        if not isinstance(self.actor, MineflayerActor) or self.actor.spawn_seq >= self.seq:
+            raise MineflayerAdapterProtocolError("invalid Self damage victim")
+        if self.source_entity_id is None and self.source_seen_since is None:
+            return
+        _require_non_negative_int("damage source entity", self.source_entity_id)
+        _require_seq(self.source_seen_since)
+        if (
+            self.actor.entity_id == self.source_entity_id
+            or not self.actor.spawn_seq <= self.source_seen_since < self.seq
+        ):
+            raise MineflayerAdapterProtocolError("invalid Self damage source")
+
+
+@dataclass(frozen=True, slots=True)
 class MineflayerEffectResult(MineflayerMessage):
     action_id: str
     effect: str
@@ -543,6 +566,7 @@ MineflayerDecodedMessage = Union[
     MineflayerAdapterStarted,
     MineflayerObservation,
     MineflayerEntityHurt,
+    MineflayerSelfDamage,
     MineflayerChatInput,
     IgnoredSpeech,
     MineflayerChatResult,
@@ -681,6 +705,19 @@ def parse_mineflayer_line(line: str, *, move: str = "off") -> MineflayerDecodedM
         )
         return MineflayerChatResult(
             session_id, seq, payload["request_id"], payload["input_seq"], payload["status"]
+        )
+
+    if message_type == "self_damage":
+        _require_exact_keys(
+            "self_damage",
+            payload,
+            {"type", "session_id", "seq", "actor", "source_entity_id", "source_seen_since"},
+        )
+        actor = _require_mapping("damage actor", payload["actor"])
+        _require_exact_keys("damage actor", actor, {"entity_id", "spawn_seq"})
+        return MineflayerSelfDamage(
+            session_id, seq, MineflayerActor(**actor),
+            payload["source_entity_id"], payload["source_seen_since"],
         )
 
     if message_type == "entity_hurt":
