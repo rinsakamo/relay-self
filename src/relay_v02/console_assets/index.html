@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/assets/console.css">
 <script defer src="/assets/console.js"></script>
 </head>
-<body data-auth-required="false">
+<body data-auth-required="false" data-paper-management="false">
 <header>
   <div><span class="brand">RELAY</span><h1>Console</h1><p id="identity">ローカル · CPU DEV</p></div>
   <div class="live"><span id="status" role="status" data-state="STOPPED">取得中</span>
@@ -37,6 +37,15 @@
       <button data-op="backup">バックアップ</button>
     </div>
     <p id="receipt" role="status"></p>
+  </section>
+  <section id="paper-management" aria-labelledby="paper-management-title" hidden>
+    <h3 id="paper-management-title">マイクラワールド（Paper）</h3>
+    <p id="paper-world-state" role="status">管理先未設定</p>
+    <div class="commands">
+      <button id="paper-world-start" type="button" disabled>ワールドを起動</button>
+      <button id="paper-world-stop" type="button" disabled>ワールドを正常停止</button>
+    </div>
+    <p id="paper-world-receipt" role="status"></p>
   </section>
   <section id="report" aria-label="取得内容"></section>
   <details id="metrics" hidden>

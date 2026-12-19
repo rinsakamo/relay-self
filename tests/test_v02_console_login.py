@@ -25,13 +25,15 @@ async def http(
     raw=None,
     root_path="",
     capture=None,
+    host=None,
 ):
+    host = HOST if host is None else host
     method = "GET" if form is None and raw is None else "POST"
-    headers = [(b"host", HOST.encode())]
+    headers = [(b"host", host.encode())]
     if method == "POST":
         headers += [(b"content-type", b"application/json"), (b"x-relay-console", b"manage")]
         if origin:
-            headers.append((b"origin", f"{scheme}://{HOST}".encode()))
+            headers.append((b"origin", f"{scheme}://{host}".encode()))
     if cookie:
         headers.append((b"cookie", cookie.encode()))
     body = raw if raw is not None else json.dumps(form).encode() if form is not None else b""

@@ -7,12 +7,14 @@ from inspect import iscoroutine
 from secrets import token_hex
 from uuid import UUID
 
+from .console_chat import OracleLine
 from .minecraft_dev import DevStartup, ObservationStartup
 from .state import require
 
 PAPER_TIMEOUT = 2
 _STATES = ("STOPPED", "STARTING", "RUNNING", "STOPPING", "UNKNOWN")
 Authorize = Callable[[], Awaitable[bool]]
+IssueGuard = Callable[[Callable[[], object]], object]
 
 
 class _AuthorizationRequired(Exception):
@@ -26,6 +28,21 @@ class PaperDeadline:
     loop: asyncio.AbstractEventLoop
     at: float
     _authorize: Authorize | None = field(default=None, repr=False, compare=False)
+    _issue_authorized: IssueGuard | None = field(default=None, repr=False, compare=False)
+
+    def issue_authorized(self, issue):
+        self.check()
+        if self._issue_authorized is None or asyncio.current_task().cancelling():
+            raise _AuthorizationRequired
+
+        def current_issue():
+            # The session-store check itself can spend the remaining time.
+            # Refuse under the same lock immediately before the first effect.
+            if self.expired() or asyncio.current_task().cancelling():
+                raise _AuthorizationRequired
+            return issue()
+
+        return self._issue_authorized(current_issue)
 
     async def authorize_issue(self) -> None:
         """Recheck request authority after deferral. Propagate refusal before any effect."""
@@ -47,9 +64,9 @@ class PaperDeadline:
             raise TimeoutError
 
 
-def _deadline(authorize=None):
+def _deadline(authorize=None, issue_authorized=None):
     loop = asyncio.get_running_loop()
-    return PaperDeadline(loop, loop.time() + PAPER_TIMEOUT, authorize)
+    return PaperDeadline(loop, loop.time() + PAPER_TIMEOUT, authorize, issue_authorized)
 
 
 @dataclass(frozen=True)
@@ -96,10 +113,12 @@ class OwnedPaper:
     target: ObservationStartup
     instance: UUID
     stop_if_current: Callable[[PaperSample, PaperDeadline], Awaitable[bool]]
+    publish_if_current: Callable[[PaperSample, OracleLine, PaperDeadline], Awaitable[str]] | None = None
 
     def __post_init__(self):
         require(type(self.target) in (ObservationStartup, DevStartup))
         require(type(self.instance) is UUID and callable(self.stop_if_current))
+        require(self.publish_if_current is None or callable(self.publish_if_current))
 
 
 class PaperWorld:
@@ -114,6 +133,7 @@ class PaperWorld:
             [PaperSample, PaperDeadline], Awaitable[OwnedPaper | None]
         ] | None = None,
         allow_management: bool = False,
+        recover_owned: Callable[[PaperSample], OwnedPaper | None] | None = None,
     ):
         require(
             (target is None and read is None)
@@ -122,11 +142,17 @@ class PaperWorld:
         )
         require(type(allow_management) is bool and allow_management == (launch_if_stopped is not None))
         require(not allow_management or (read is not None and callable(launch_if_stopped)))
+        require(recover_owned is None or (allow_management and callable(recover_owned)))
+        self._recover_owned = recover_owned
         self._target, self._read, self._launch = target, read, launch_if_stopped
         self._pending = None
         self._attempted: UUID | None = None
         self._owned: OwnedPaper | None = None
         self._confirmation: tuple[PaperSample, str] | None = None
+
+    @property
+    def management_configured(self):
+        return self._launch is not None
 
     def _release(self, task):
         self._pending = None
@@ -172,7 +198,14 @@ class PaperWorld:
                 task.add_done_callback(self._release)
                 task.cancel()
 
-    async def _probe(self, end):
+    @staticmethod
+    def _same_running(expected, current, confirm_players):
+        if confirm_players:
+            return expected == current
+        return (current is not None and expected.target is current.target
+                and expected.instance == current.instance and current.status == "RUNNING")
+
+    async def _probe(self, end, *, confirm_players=True):
         try:
             sample = await self._call(end, self._read)
             require(type(sample) is PaperSample and sample.target is self._target)
@@ -181,19 +214,29 @@ class PaperWorld:
             require(sample.status != "STOPPED" or sample.instance != self._attempted)
         except Exception:
             sample = None
-        if self._confirmation and self._confirmation[0] != sample:
+        if self._confirmation and not self._same_running(
+            self._confirmation[0], sample, confirm_players,
+        ):
             self._confirmation = None
         if sample and self._owned and (
             sample.instance != self._owned.instance or sample.status == "STOPPED"
         ):
             self._owned = None
+        if sample and sample.status == "RUNNING" and self._owned is None and self._recover_owned:
+            try:
+                owner = self._recover_owned(sample)
+                if (type(owner) is OwnedPaper and owner.target is self._target
+                        and owner.instance == sample.instance):
+                    self._owned = owner
+            except (OSError, ValueError):
+                pass
         return sample
 
-    async def snapshot(self):
+    async def snapshot(self, *, confirm_players=True):
         view = dict(status="UNKNOWN", players=None, can_start=False, can_shutdown=False)
         if self._read is None or self._pending is not None:
             return view
-        sample = await self._probe(_deadline())
+        sample = await self._probe(_deadline(), confirm_players=confirm_players)
         if sample is not None:
             view.update(
                 status=sample.status,
@@ -205,16 +248,18 @@ class PaperWorld:
                     self._confirmation = sample, token_hex(16)
                 view.update(
                     can_shutdown=True, confirmation=self._confirmation[1],
-                    extra_confirmation=sample.extra_confirmation,
+                    extra_confirmation=confirm_players and sample.extra_confirmation,
                 )
         return view
 
-    async def start(self, *, authorize: Authorize | None = None):
+    async def start(
+        self, *, authorize: Authorize | None = None, issue_authorized: IssueGuard | None = None,
+    ):
         if self._launch is None:
             return dict(status="UNAVAILABLE")
         if self._pending is not None:
             return dict(status="BUSY")
-        end = _deadline(authorize)
+        end = _deadline(authorize, issue_authorized)
         sample = await self._probe(end)
         if sample is None or sample.status != "STOPPED":
             return dict(status="REJECTED", reason="NOT_CONFIRMED_STOPPED")
@@ -234,9 +279,37 @@ class PaperWorld:
         self._owned = receipt
         return dict(status="ACCEPTED")
 
+    async def publish_oracle(
+        self, line: OracleLine, *, authorize: Authorize, issue_authorized: IssueGuard,
+    ):
+        # Same authority and in-flight slot as managed shutdown; never adopt
+        # a running server from a status/log observation.
+        require(type(line) is OracleLine and callable(authorize) and callable(issue_authorized))
+        if self._pending is not None:
+            return "BUSY"
+        end = _deadline(authorize, issue_authorized)
+        sample = await self._probe(end)
+        owner = self._owned
+        if owner is None or owner.publish_if_current is None:
+            return "UNAVAILABLE"
+        if sample is None or sample.status != "RUNNING" or sample.instance != owner.instance:
+            return "REJECTED"
+
+        def publish(expected, deadline):
+            return owner.publish_if_current(expected, line, deadline)
+
+        try:
+            status = await self._call(end, publish, sample)
+        except _AuthorizationRequired:
+            return "REJECTED"
+        except Exception:
+            return "UNKNOWN"
+        return status if type(status) is str and status in ("ACCEPTED", "REJECTED") else "UNKNOWN"
+
     async def shutdown(
         self, confirmation: str, *, confirmed: bool = False, players_confirmed: bool = False,
-        authorize: Authorize | None = None,
+        confirm_players: bool = True,
+        authorize: Authorize | None = None, issue_authorized: IssueGuard | None = None,
     ):
         if self._launch is None:
             return dict(status="UNAVAILABLE")
@@ -246,17 +319,18 @@ class PaperWorld:
             self._confirmation is None or type(confirmation) is not str
             or confirmation != self._confirmation[1] or confirmed is not True
             or type(players_confirmed) is not bool
-            or (self._confirmation[0].extra_confirmation and not players_confirmed)
+            or (confirm_players and self._confirmation[0].extra_confirmation and not players_confirmed)
         ):
             return dict(status="REJECTED", reason="CONFIRM_REQUIRED")
         expected, _ = self._confirmation
         self._confirmation = None
-        end = _deadline(authorize)
-        if await self._probe(end) != expected or self._owned is None:
+        end = _deadline(authorize, issue_authorized)
+        current = await self._probe(end, confirm_players=confirm_players)
+        if not self._same_running(expected, current, confirm_players) or self._owned is None:
             return dict(status="REJECTED", reason="RECONFIRM")
         owner, self._owned = self._owned, None  # No replay on cancellation or uncertain delivery.
         try:
-            accepted = await self._call(end, owner.stop_if_current, expected)
+            accepted = await self._call(end, owner.stop_if_current, current)
         except _AuthorizationRequired:
             self._owned = owner
             return dict(status="REJECTED", reason="AUTHORIZATION_REQUIRED")

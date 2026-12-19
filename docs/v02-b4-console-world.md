@@ -1,8 +1,9 @@
 # B4 / RC14 · local Console route contract (CPU only)
 
-No World routes are installed by default. Only the in-process app factory
-accepts an explicitly supplied `PaperWorld` for a local, authenticated HTTPS
-Console. Its fixed target and its rights come from the injected authority,
+See [the PC operator entry point](v02-console-local-paper.md) for authenticated
+loopback HTTP and an opt-in managed Paper. No World routes are installed by default. Only the in-process app factory
+accepts an explicitly supplied `PaperWorld`. The product CLI makes that grant
+only in the local, authenticated HTTP mode. Its fixed target and its rights come from the injected authority,
 not from a request or a discovered process. A status reader cannot create
 control rights. The routes are independent of the Self and public chat APIs.
 
@@ -13,11 +14,11 @@ control rights. The routes are independent of the Self and public chat APIs.
   stopped slot can launch; a running server is not adopted.
 - `POST /api/paper/shutdown`: exactly `confirmation` (32 lowercase hexadecimal
   characters), `confirmed` and `players_confirmed` (booleans). Confirmation is
-  mandatory. Others present or unknown participation require both affirmative
-  answers. If the generation, target, participants or Relay binding change,
-  stop and ask again using the latest status.
+  mandatory. The local PC mode does not ask about participants; a change in
+  target or generation still invalidates the confirmation. Other policy modes
+  must not skip a required participant confirmation.
 
-All three require a verified Console login, HTTPS, a direct IPv4 loopback
+All three require a verified Console login, the configured scheme, a direct IPv4 loopback
 peer and the configured Host. Queries, noncanonical paths and ambiguous
 session cookies are rejected. Mutations also require the matching Origin,
 JSON and the management header. After probing, the controller re-verifies
@@ -28,7 +29,4 @@ Cookie renewal survives loss of authority during the operation.
 
 Acceptance is not completion. On a disconnect, timeout or loss of access,
 get current status after authenticating; never replay automatically.
-No Console-managed launcher, listener, live credentials, LAN grant, RCON,
-command input, participant warning UI or combined World/Self workflow is
-installed here. This does not qualify a real Paper process, its independence
-across Console restart, or RC-D6.
+No LAN grant, RCON, arbitrary command input or combined World/Self workflow.

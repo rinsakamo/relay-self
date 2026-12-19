@@ -12,6 +12,10 @@ let epoch = 0, fails = 0, session = null, rows = [], cursor = null, revision = n
 let command = null, sending = false;
 const authRequired = document.body.dataset.authRequired === "true";
 let authBlocked = false, authBusy = false, authEpoch = 0;
+const paperManaged = authRequired && document.body.dataset.paperManagement === "true";
+const worldStart = el("paper-world-start"), worldStop = el("paper-world-stop");
+const worldReceipt = el("paper-world-receipt");
+let paperView = null, paperSending = false;
 
 async function authPost(operation, payload) {
   return fetch("/api/auth/" + operation, {
@@ -56,6 +60,7 @@ el("login").onsubmit = async event => {
     el("pause").textContent = "PAUSE"; el("pause").setAttribute("aria-pressed","false");
     nav.forEach(b => { b.disabled = false; });
     el("actions").hidden = active !== "runtime";
+    renderPaper();
     poll(true);
   } catch { el("auth-message").textContent = "接続できませんでした。"; }
   finally { authBusy = false; el("sign-in").disabled = false; }
@@ -242,6 +247,54 @@ function render(value, operationStatus) {
     if (operationStatus) card("Launcher", operationStatus);
   }
 }
+function renderPaper(view = null) {
+  paperView = view;
+  const visible = !authBlocked && active === "runtime";
+  el("paper-management").hidden = !visible;
+  const phase = view?.status;
+  const canStart = phase === "STOPPED" && view.can_start === true;
+  const canStop = phase === "RUNNING" && view.can_shutdown === true &&
+    typeof view.extra_confirmation === "boolean" && typeof view.confirmation === "string" &&
+    /^[a-f0-9]{32}$/.test(view.confirmation);
+  const enabled = visible && paperManaged && !paused && !document.hidden && !paperSending;
+  worldStart.disabled = !enabled || !canStart;
+  worldStop.disabled = !enabled || !canStop;
+  const known = ["STOPPED", "STARTING", "RUNNING", "STOPPING"].includes(phase);
+  const players = Number.isSafeInteger(view?.players) && view.players >= 0 ?
+    " · 参加者 " + view.players + "人" : phase === "RUNNING" ? " · 参加状況不明" : "";
+  const readOnly = (phase === "STOPPED" || phase === "RUNNING") && !canStart && !canStop;
+  el("paper-world-state").textContent = !paperManaged ? "管理先未設定" : !known ?
+    "Paperの状態を確認できません" :
+    labels[phase] + players + (readOnly ? " · この画面からは操作できません" : "");
+}
+async function managePaper(stop) {
+  if ((stop ? worldStop : worldStart).disabled) return;
+  const view = paperView;
+  const extra = stop && view.extra_confirmation;
+  if (stop && !confirm("ワールドを正常停止しますか？ Selfが稼働中なら最終保存は保証されません。")) return;
+  if (extra && !confirm("ほかの参加者がいるか、参加状況が不明です。それでも停止しますか？")) return;
+  const payload = stop ? {confirmation:view.confirmation, confirmed:true, players_confirmed:extra} : {};
+  paperSending = true;
+  invalidate();
+  const token = epoch;
+  let message = "完了を確認できません。状態を再確認します（自動再送なし）。";
+  try {
+    const path = stop ? "/api/paper/shutdown" : "/api/paper/start";
+    const result = await request(path, AbortSignal.timeout(4000), true, payload);
+    if (result.status === "ACCEPTED") message = "操作を受け付けました。完了は未確認です。";
+    if (result.status === "REJECTED") message = "操作は拒否されました。状態を確認してください。";
+    if (result.status === "BUSY") message = "Paperは処理中です。この操作は実行していません。";
+    if (result.status === "UNAVAILABLE") message = "Paperの管理は利用できません。";
+  } catch { /* No automatic repeat after ambiguous delivery or lost authorization. */ }
+  finally {
+    paperSending = false;
+    if (token === epoch) worldReceipt.textContent = message;
+    if (active === "runtime" && !document.hidden && !paused && !authBlocked) poll(true);
+  }
+}
+worldStart.onclick = () => managePaper(false);
+worldStop.onclick = () => managePaper(true);
+
 async function poll(force = false) {
   clearTimeout(timer);
   if (authBlocked || busy || (!force && (paused || document.hidden))) return;
@@ -250,6 +303,10 @@ async function poll(force = false) {
   const local = new AbortController(); controller = local;
   const limit = setTimeout(() => local.abort(), 4000);
   let delay = intervals[tab];
+  const paperRead = tab === "runtime" && paperManaged && !paperSending ?
+    request("/api/paper/status", local.signal).catch(() => null).then(view => {
+      if (token === epoch && !paperSending) renderPaper(view);
+    }) : null;
   try {
     const query = tab === "timeline" && cursor != null ? "?after=" + cursor :
       tab === "understanding" && revision != null ? "?revision=" + revision : "";
@@ -268,11 +325,15 @@ async function poll(force = false) {
       syncStatus({status:"UNAVAILABLE"}, false);
     }
   } finally {
+    await paperRead;
     clearTimeout(limit); controller = null; busy = false;
     if (!authBlocked && !paused && !document.hidden) timer = setTimeout(poll, token === epoch ? delay : 0);
   }
 }
-function invalidate() { epoch++; clearTimeout(timer); controller?.abort(); }
+function invalidate() {
+  epoch++; clearTimeout(timer); controller?.abort();
+  renderPaper(); worldReceipt.textContent = "";
+}
 for (const b of nav) b.onclick = () => {
   if (authBlocked || active === b.dataset.target) return;
   active = b.dataset.target; invalidate(); clearDecisions();
@@ -437,6 +498,10 @@ async function sendChat() {
     if (result.status === "ACCEPTED") message = "Paperが受け付けました。";
     if (result.status === "REJECTED") message = "送信は拒否されました。";
     if (result.status === "UNAVAILABLE") message = "送信は利用できません。";
+    if (result.status === "BUSY") {
+      message = "Paperが別の処理中です。送信していません。";
+      if (token === authEpoch && !authBlocked && !input.value) input.value = text;
+    }
   } catch { /* No retry. */ }
   finally {
     chatSending = false; enableChat();
