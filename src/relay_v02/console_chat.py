@@ -84,13 +84,17 @@ class PaperChat:
     publish: Callable[[OracleLine], Awaitable[str]] | None = None
     lan: bool = False
     allow_public_send: bool = False
+    # Request-scoped authorization is mandatory for the managed production seam.
+    publish_owned: Callable[..., Awaitable[str]] | None = None
 
     def __post_init__(self):
         require(self.read is None or callable(self.read))
         require(self.publish is None or callable(self.publish))
+        require(self.publish_owned is None or callable(self.publish_owned))
+        require(self.publish_owned is None or self.publish is None)
         require(type(self.lan) is bool and type(self.allow_public_send) is bool)
         require(
-            (self.publish is not None) == self.allow_public_send,
+            ((self.publish is not None) or (self.publish_owned is not None)) == self.allow_public_send,
             "both explicit public permission and a typed publisher are required",
         )
 
@@ -98,7 +102,7 @@ class PaperChat:
         view = dict(
             management="UNAVAILABLE",
             read="UNAVAILABLE",
-            can_send=self.publish is not None,
+            can_send=self.allow_public_send,
             messages=[],
         )
         if self.read is not None:
@@ -126,7 +130,18 @@ class PaperChat:
                 pass
         return view
 
-    async def send(self, line):
+    async def send(self, line, *, authorize=None, issue_authorized=None):
+        if self.publish_owned is not None:
+            if not callable(authorize) or not callable(issue_authorized):
+                return {"status": "REJECTED"}
+            require(type(line) is OracleLine)
+            try:
+                result = await self.publish_owned(line, authorize=authorize, issue_authorized=issue_authorized)
+                if type(result) is str and result in ("ACCEPTED", "REJECTED", "BUSY", "UNAVAILABLE"):
+                    return {"status": result}
+            except Exception:
+                pass
+            return {"status": "UNKNOWN"}
         if self.publish is None:
             return {"status": "UNAVAILABLE"}
         require(type(line) is OracleLine)

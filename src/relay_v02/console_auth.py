@@ -45,12 +45,12 @@ class ConsoleSessions:
         self.path = self.directory / "sessions.json"
 
     @contextmanager
-    def _locked(self):
+    def _locked(self, *, wait=True):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             self._require_private(os.fstat(fd))
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             yield fd
         finally:
             os.close(fd)
@@ -151,6 +151,21 @@ class ConsoleSessions:
                 state[key] = {"last_used": now, "expires": now + LIFETIME}
                 self._write(state, fd)
             return True
+
+    def while_current(self, token, issue):
+        """Validate and issue synchronously under the same lock as revocation.
+
+        The private state read is bounded; never wait to acquire this lock or
+        hold it across a receipt wait. No refresh or other disk write here.
+        """
+        key = _digest(token)
+        if key is None:
+            return False, None
+        with self._locked(wait=False):
+            record = self._read().get(key)
+            if record is None or not record["last_used"] <= self._now() < record["expires"]:
+                return False, None
+            return True, issue()
 
     def revoke(self, token):
         key = _digest(token)

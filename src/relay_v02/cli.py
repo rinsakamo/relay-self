@@ -374,6 +374,8 @@ def main():
     restore_modes.add_argument("--rollback-restore", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--arm-isolated-dev", action="store_true")
+    parser.add_argument("--local-console-http", action="store_true")
+    parser.add_argument("--paper-directory", type=Path)
     parser.add_argument("--dev-prompts", action="store_true")
     args = parser.parse_args()
     try:
@@ -385,12 +387,19 @@ def main():
             "only start can arm a Minecraft DEV session",
         )
         require(not args.dev_prompts or args.command == "start", "only start can enable DEV prompts")
+        require(not args.local_console_http or args.command in (
+            "console", "console-password", "console-revoke-all",
+        ), "only Console can use authenticated local HTTP")
+        require(
+            args.paper_directory is None or args.command == "console" and args.local_console_http,
+            "a managed Paper directory requires authenticated local Console HTTP",
+        )
         if args.command in ("console-password", "console-revoke-all"):
             # Local revocation must not depend on unrelated World, Backend or TLS settings.
             directory = tomllib.loads(args.config.read_text(encoding="utf-8")).get("directory")
             require(nonempty(directory), "directory required")
             root = (args.config.parent / directory).resolve()
-            sessions = session_store(root, args.config.resolve())
+            sessions = session_store(root, args.config.resolve(), local_http=args.local_console_http)
             if args.command == "console-password":
                 import getpass
 
@@ -429,10 +438,24 @@ def main():
             from .console import serve_console
 
             require(1 <= args.port <= 65535, "invalid port")
-            serve_console(
-                root, args.config.resolve(), args.port, lan=lan,
-                **({"local_start_only": True} if dev else {}),
-            )
+            console_options = {"local_start_only": True} if dev else {}
+            if args.local_console_http:
+                console_options["local_http"] = True
+            if args.paper_directory is not None:
+                from .console_chat import PaperChat
+                from .paper_chat_log import PaperChatLog
+                from .paper_local import LocalPaper
+
+                require(lan is None and isinstance(world, ObservationStartup),
+                        "Paper management needs a local Minecraft target")
+                directory = (args.config.parent / args.paper_directory).resolve(strict=True)
+                require(not (directory.is_relative_to(root) or root.is_relative_to(directory)),
+                        "Paper directory must be separate from the Self directory")
+                console_options.update(
+                    owned_paper=LocalPaper(directory, world).controller(),
+                    paper_chat=PaperChat(read=PaperChatLog(directory / "logs" / "latest.log")),
+                )
+            serve_console(root, args.config.resolve(), args.port, lan=lan, **console_options)
         else:
             asyncio.run(
                 launch(

@@ -14,6 +14,7 @@ from .console_auth import LIFETIME, ConsoleSessions, SessionStateError, _object
 from .persistence import joined_io
 
 COOKIE = "__Host-relay_console"
+HTTP_COOKIE = "relay_console_local_http"
 LOGIN = "/api/auth/login"
 LOGOUT = "/api/auth/logout"
 
@@ -80,6 +81,7 @@ class ConsoleLogin:
         verifier: PasswordVerifier | None = None,
         *,
         clock=monotonic,
+        secure_cookie: bool = True,
     ):
         if not isinstance(sessions, ConsoleSessions) or (
             verifier is not None and not isinstance(verifier, PasswordVerifier)
@@ -90,13 +92,14 @@ class ConsoleLogin:
                 _stored_verifier(sessions)
                 sessions._read()
         self.sessions, self.verifier, self.clock = sessions, verifier, clock
+        self.secure_cookie = secure_cookie
+        self.cookie_name = COOKIE if secure_cookie else HTTP_COOKIE
         self._attempt = asyncio.Lock()
         self._failures, self._retry_after = 0, 0
 
-    @staticmethod
-    def refresh_cookie(reply, token):
+    def refresh_cookie(self, reply, token):
         reply.set_cookie(
-            COOKIE, token, max_age=LIFETIME, path="/", secure=True, httponly=True, samesite="strict"
+            self.cookie_name, token, max_age=LIFETIME, path="/", secure=self.secure_cookie, httponly=True, samesite="strict"
         )
 
     async def verify(self, token):
@@ -105,7 +108,7 @@ class ConsoleLogin:
     async def logout(self, token):
         await joined_io(self.sessions.revoke, token)
         reply = JSONResponse({"status": "OK"})
-        reply.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="strict")
+        reply.delete_cookie(self.cookie_name, path="/", secure=self.secure_cookie, httponly=True, samesite="strict")
         return reply
 
     async def login(self, body):
