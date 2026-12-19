@@ -241,8 +241,8 @@ class Execution:
             await asyncio.gather(*(run.task for run in runs))
 
     def _release_confirmed(self):
-        # LiveBody has no second observer: the holder's ordinary terminal
-        # edge is also the opportunity to read back its current availability.
+        # A terminal edge is only an opportunity to read the current owner.
+        # Neither the result nor the fact of termination proves a release.
         if not self.busy:
             return False
         released = False
@@ -254,6 +254,17 @@ class Execution:
                     dispose()
                     released = True
         return released
+
+    def recheck_body_availability(self, ref, epoch):
+        """Read current WorldBody availability on an independent terminal edge."""
+        p = self.capability.perception
+        if (
+            self.cognition.stop.is_set() or not p.body_available
+            or (ref.self_id, ref.session_id, epoch) != (p.self_id, p.session_id, p.body_epoch)
+        ):
+            return
+        if self._release_confirmed():
+            self.pending.set()
 
     def _watch_busy(self, operation, issued):
         if operation in self.busy:

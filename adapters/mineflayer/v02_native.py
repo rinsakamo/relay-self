@@ -16,6 +16,7 @@ from .python_protocol import (
     MineflayerEffectResult,
     MineflayerEntityHurt,
     MineflayerObservation,
+    MineflayerSelfDamage,
 )
 from .v02_effects import BoundHurt, visible_mob
 from .v02_move import MoveHold
@@ -122,6 +123,15 @@ class NativeChannel:
             raise
         finally:
             self._reading = False
+
+    def matches_damage(self, event: MineflayerSelfDamage) -> bool:
+        return (
+            self.live
+            and self.latest is not None
+            and event.session_id == self.session
+            and self.latest.seq < event.seq == self._last
+            and event.actor == self.actor
+        )
 
     def accept(self, item):
         """Called only after the observation adapter's lifecycle and snapshot checks."""

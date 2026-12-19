@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 import { adjacentOnce } from './v02_route.mjs'
-import { attachHealthSynchronizedSpawnListeners, attachRestoreInventoryGate, createControlPulse } from './bridge_hooks.mjs'
+import { attachHealthSynchronizedSpawnListeners, attachRestoreInventoryGate, attachSelfDamage, createControlPulse, entityBinding } from './bridge_hooks.mjs'
 import { publicChat } from './v02_chat.mjs'
 import { snapshotFromBot } from './protocol.mjs'
 
@@ -299,4 +299,114 @@ test('pinned physics can grant a single grounded adjacent step from normal spawn
   assert.deepEqual(step.project(sample(), 4), { ...first, issued: true })
   assert.equal(step.admit(sample(), probe, command), false)
   bot.emit('end')
+})
+
+test('locked Self damage keeps unknown source and fences recycled entity generations', () => {
+  const bot = fixture()
+  bot.version = '1.21.8'
+  bot._client.write = () => assert.fail('observation cannot write')
+  require('mineflayer/lib/plugins/entities')(bot)
+  const protocol = require('minecraft-protocol')
+  const config = { version: bot.version, state: 'play' }
+  const serialize = protocol.createSerializer({ ...config, isServer: true })
+  const deserialize = protocol.createDeserializer(config)
+  let next = 2
+  let npc = null
+  let actor = null
+  let active = true
+  const seen = []
+  const gate = attachRestoreInventoryGate(bot, () => {}, undefined, undefined, () => next)
+  attachSelfDamage(bot, () => active && gate.currentSelf() ? { actor, npc } : null,
+    gate.serverBirth, damage => {
+      seen.push(damage)
+      next++ // one bridge envelope per damage occurrence
+    })
+  bot.emit('inject_allowed')
+  bot._client.emit('login', { entityId: 1 })
+  actor = entityBinding(bot.entity, 1)
+
+  function spawn (entityId = 7, uuid = other) {
+    bot._client.emit('spawn_entity', {
+      entityId, objectUUID: uuid, type: bot.registry.entitiesByName.zombie.internalId,
+      x: 1, y: 64, z: 0, yaw: 0, pitch: 0
+    })
+    return entityBinding(bot.entities[entityId], next++)
+  }
+  function damage (overrides = {}) {
+    const fields = {
+      entityId: 1, sourceTypeId: 0, sourceCauseId: 8, sourceDirectId: 8, ...overrides
+    }
+    const data = serialize.createPacketBuffer({ name: 'damage_event', params: fields })
+    const packet = deserialize.parsePacketBuffer(data).data
+    assert.equal(packet.name, 'damage_event')
+    bot._client.emit(packet.name, packet.params)
+  }
+  function assertOccurrence (send, source) {
+    const cursor = seen.length
+    send()
+    assert.deepEqual(seen.slice(cursor), [{
+      actor: { entity_id: actor.id, spawn_seq: actor.since },
+      source_entity_id: source?.id ?? null,
+      source_seen_since: source?.since ?? null
+    }])
+  }
+
+  npc = spawn()
+  const object = bot.entities[7]
+  bot._client.emit('entity_status', { entityId: 1, entityStatus: 2 })
+  bot.emit('entityHurt', bot.entity, object)
+  damage({ entityId: 7 })
+  assert.deepEqual(seen, [])
+
+  spawn(8, '12345678-1234-4321-abcd-098765432999')
+  for (const fields of [
+    { sourceCauseId: 0 }, { sourceDirectId: 0 }, { sourceDirectId: 9 },
+    { sourceCauseId: 9, sourceDirectId: 9 }, { sourceCauseId: 2, sourceDirectId: 2 },
+    { sourcePosition: { x: 0, y: 64, z: 0 } }
+  ]) assertOccurrence(() => damage(fields), null)
+  assertOccurrence(damage, npc)
+
+  // Repeat the raw spawn with unchanged object, UUID and numeric ID. The
+  // old projected candidate cannot attest the source of a later packet.
+  bot.once('entitySpawn', entity => {
+    const previous = npc
+    npc = entityBinding(entity, next)
+    assertOccurrence(damage, null) // Public listener, before the raw spawn has completed.
+    npc = previous
+  })
+  const replacement = spawn()
+  assert.equal(replacement.entity, object)
+  assert.equal(replacement.uuid, npc.uuid)
+  assertOccurrence(damage, null)
+  npc = replacement
+  assertOccurrence(damage, npc)
+
+  bot.on('entityGone', entity => {
+    if (entity.id === 7) assertOccurrence(damage, null) // Before registry deletion.
+  })
+  bot._client.emit('entity_destroy', { entityIds: [7] })
+  bot._client.emit('entity_status', { entityId: 7, entityStatus: 2 }) // Placeholder only.
+  assert.notEqual(bot.entities[7], object)
+  npc = entityBinding(bot.entities[7], next++)
+  bot.emit('entitySpawn', bot.entities[7]) // Not a server spawn.
+  assertOccurrence(damage, null)
+
+  npc = spawn()
+  active = false
+  const cursor = seen.length
+  damage()
+  bot.emit('death')
+  assert.equal(gate.serverBirth(npc.entity), undefined)
+  damage()
+  bot.emit('respawn')
+  damage()
+  assert.equal(seen.length, cursor)
+  actor = entityBinding(bot.entity, next++)
+  active = true
+  assertOccurrence(damage, null)
+  npc = spawn()
+  assertOccurrence(damage, npc)
+  bot.emit('end')
+  damage()
+  assert.equal(seen.length, cursor + 2)
 })

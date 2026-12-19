@@ -44,7 +44,7 @@ class ControlledBackend(MockBackend):
         return request
 
 
-async def started(root, backend, body, *, inference=5, confirmation=1):
+async def started(root, backend, body, *, inference=5, confirmation=1, **runtime_options):
     stop, ready = asyncio.Event(), asyncio.get_running_loop().create_future()
 
     def active(session):
@@ -52,7 +52,9 @@ async def started(root, backend, body, *, inference=5, confirmation=1):
         session.execution.cognition.stop_timeout = confirmation
         ready.set_result(session)
 
-    worker = asyncio.create_task(start(root, backend, body, stop, active, interval=60))
+    worker = asyncio.create_task(
+        start(root, backend, body, stop, active, interval=60, **runtime_options)
+    )
     return stop, worker, await asyncio.wait_for(ready, 2)
 
 

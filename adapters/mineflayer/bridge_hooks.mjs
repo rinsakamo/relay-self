@@ -237,6 +237,32 @@ export function scopedHurt (bot, issued, actor, npc, entity, source) {
   return result
 }
 
+// 1.21.8's pinned damage_event identifies a victim and ID+1 for both
+// the direct and causing entity. The generic entityHurt hook is also driven
+// by animations and status packets; it cannot establish this attribution.
+export function attachSelfDamage (bot, current, serverBirth, report) {
+  bot.once('inject_allowed', () => {
+    if (bot.version !== '1.21.8') return
+    bot._client.on('damage_event', packet => {
+      const live = current()
+      if (!live || live.actor.id !== packet.entityId) return
+      const { actor, npc } = live
+      const cause = packet.sourceCauseId
+      const source = npc && bot.entities?.[npc.id]
+      const bornAt = serverBirth(source)
+      const attributed = Number.isSafeInteger(cause) && cause > 0 &&
+        cause === packet.sourceDirectId && packet.sourcePosition == null &&
+        cause - 1 !== actor.id && npc?.id === cause - 1 && sameEntity(npc, source) &&
+        bornAt !== undefined && npc.since >= bornAt
+      report({
+        actor: { entity_id: actor.id, spawn_seq: actor.since },
+        source_entity_id: attributed ? npc.id : null,
+        source_seen_since: attributed ? npc.since : null
+      })
+    })
+  })
+}
+
 // Best effort only. Losing the parent never produces a shutdown ACK or a WAL proof.
 export function onParentLoss (bot, pulse, invalidate) {
   let stopped = false
@@ -301,15 +327,16 @@ function appliedAbsolutePosition (packet, position) {
 
 // One join/respawn barrier. A full current inventory does not imply a selected
 // hand. A fresh position does not refresh the old body's entity registry.
-export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, onLoss = () => {}) {
+export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, onLoss = () => {}, nextSequence = null) {
   // Pin once at the server login. Neither an old bot.entity reference nor
   // a synthetic self entitySpawn can replace this connection's own actor.
   let identity
   let pending = null
   let hand = false
   let entities = new WeakMap()
+  let wireSpawn = null
   function clear () {
-    pending = null
+    wireSpawn = pending = null
     hand = false
     entities = new WeakMap()
   }
@@ -331,7 +358,11 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     clear()
     if (currentSelf()) pending = { returning: true }
   })
-  bot.on('entitySpawn', entity => entities.set(entity, { id: entity.id, uuid: entity.uuid }))
+  bot.on('entitySpawn', entity => {
+    const seen = { id: entity.id, uuid: entity.uuid }
+    entities.set(entity, seen)
+    if (wireSpawn && wireSpawn.id === entity.id && wireSpawn.uuid === entity.uuid) wireSpawn.seen = seen
+  })
   bot.on('entityGone', entity => {
     if (identity && identity.id === entity.id) lost()
     else entities.delete(entity)
@@ -357,9 +388,22 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
       identity = entityBinding(bot.entity, 0)
       if (currentSelf()) pending = { returning: false }
     })
+    // The pinned plugin handles a wire spawn synchronously between handlers.
+    // Record its first possible observation sequence even for same-ID/UUID reuse.
+    if (nextSequence && bot.version === '1.21.8') {
+      bot._client.prependListener('spawn_entity', ({ entityId, objectUUID }) => {
+        entities.delete(bot.entities?.[entityId])
+        wireSpawn = typeof objectUUID === 'string' && objectUUID.length !== 0
+          ? { id: entityId, uuid: objectUUID, seq: nextSequence() }
+          : null
+      })
+    }
     // Pinned entities.js also emits a synthetic self entitySpawn on a
     // normal health/spawn. Only a *server* spawn packet replaces the ID.
     bot._client?.on('spawn_entity', packet => {
+      const seen = wireSpawn?.seen
+      if (seen && seen === entities.get(bot.entities?.[packet.entityId])) seen.bornAt = wireSpawn.seq
+      wireSpawn = null
       if (identity && packet.entityId === identity.id) lost()
     })
     bot._client?.on('entity_destroy', packet => {
@@ -385,6 +429,11 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     })
   })
 
+  function seenEntity (entity) {
+    const seen = entities.get(entity)
+    return seen && seen.id === entity.id && seen.uuid === entity.uuid ? seen : undefined
+  }
+
   return {
     ready () {
       if (!bind()) return
@@ -394,9 +443,7 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     currentSelf,
     handKnown: () => hand && currentSelf() && Number.isInteger(bot.quickBarSlot) &&
       bot.quickBarSlot >= 0 && bot.quickBarSlot < 9,
-    currentEntity (entity) {
-      const seen = entities.get(entity)
-      return !!seen && seen.id === entity.id && seen.uuid === entity.uuid
-    }
+    currentEntity: entity => !!seenEntity(entity),
+    serverBirth: entity => seenEntity(entity)?.bornAt
   }
 }
