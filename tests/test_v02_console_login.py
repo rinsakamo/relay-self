@@ -25,8 +25,9 @@ async def http(
     raw=None,
     root_path="",
     capture=None,
-    host=HOST,
+    host=None,
 ):
+    host = HOST if host is None else host
     method = "GET" if form is None and raw is None else "POST"
     headers = [(b"host", host.encode())]
     if method == "POST":
