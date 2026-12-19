@@ -5,8 +5,8 @@ import signal
 import socket
 import sys
 from contextlib import contextmanager
+from http.cookies import SimpleCookie
 
-import httpx
 import pytest
 
 from relay_v02 import cli, paper_local
@@ -14,8 +14,10 @@ from relay_v02.console import serve_console
 from relay_v02.console_login import HTTP_COOKIE, set_password
 from relay_v02.console_settings import session_store
 from relay_v02.minecraft_dev import ObservationStartup
+from test_v02_b4_console_world import call
 
 _PASSWORD = "isolated test password"
+_STATUS = "/api/paper/status"
 
 _STAND_IN = """
 import socket
@@ -42,13 +44,16 @@ def _socket():
         yield listener
 
 
-def _wait_ready_url():
-    return "/api/paper/status"
+async def _request(app, path=_STATUS, *, cookie=None, form=None, peer="127.0.0.1"):
+    return await call(
+        app, cookie, path, form=form, peer=peer, scheme="http", host="127.0.0.1:8765"
+    )
 
 
-async def _wait(client, state):
+async def _wait(app, cookie, state):
     for _ in range(100):
-        data = (await client.get(_wait_ready_url())).json()
+        code, _, data = await _request(app, cookie=cookie)
+        assert code == 200
         if data.get("status") == state:
             return data
         await asyncio.sleep(0.04)
@@ -120,52 +125,53 @@ def _client(me, config_file, world):
 
 def test_product_local_console_starts_sends_reconnects_and_normally_stops(scene):
     world, _, me, cfg = scene
-    url = "http://127.0.0.1:8765"
-    headers = {"Origin": url, "X-Relay-Console": "manage"}
-
-    def browser(app, address="127.0.0.1"):
-        return httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app, client=(address, 12345)),
-            base_url=url, headers=headers,
-        )
 
     async def run():
-        async with browser(_client(me, cfg, world)) as client:
-            assert (await client.get(_wait_ready_url())).status_code == 401
-            assert (await client.post("/api/paper/start", json={})).status_code == 401
-            response = await client.post("/api/auth/login", json={"password": _PASSWORD})
-            assert response.status_code == 200
-            assert HTTP_COOKIE in client.cookies
-            assert "HttpOnly" in response.headers["set-cookie"] and "Secure" not in response.headers["set-cookie"]
-            assert (await client.get(_wait_ready_url())).json()["status"] == "STOPPED"
-            assert (await client.post("/api/paper/start", json={})).json()["status"] == "ACCEPTED"
-            await _wait(client, "RUNNING")
-            assert (await client.post("/api/paper/start", json={})).json()["status"] == "REJECTED"
-            assert (await client.post("/api/self/shutdown", json={})).json()["status"] == "UNKNOWN"
-            assert (await client.get(_wait_ready_url())).json()["status"] == "RUNNING"
-            cookie = client.cookies.get(HTTP_COOKIE)
+        app = _client(me, cfg, world)
+        assert (await _request(app))[0] == 401
+        assert (await _request(app, "/api/paper/start", form={}))[0] == 401
+        code, headers, _ = await _request(app, "/api/auth/login", form={"password": _PASSWORD})
+        assert code == 200
+        cookies = SimpleCookie()
+        cookies.load(headers[b"set-cookie"].decode())
+        token = cookies[HTTP_COOKIE]
+        assert token.value and token["httponly"] and not token["secure"]
+        cookie = f"{HTTP_COOKIE}={token.value}"
+
+        assert (await _request(app, cookie=cookie))[2]["status"] == "STOPPED"
+        assert (await _request(app, "/api/paper/start", cookie=cookie, form={}))[2]["status"] == (
+            "ACCEPTED"
+        )
+        await _wait(app, cookie, "RUNNING")
+        assert (await _request(app, "/api/paper/start", cookie=cookie, form={}))[2]["status"] == (
+            "REJECTED"
+        )
+        assert (await _request(app, "/api/self/shutdown", cookie=cookie, form={}))[2]["status"] == (
+            "UNKNOWN"
+        )
+        assert (await _request(app, cookie=cookie))[2]["status"] == "RUNNING"
+
         # A new app retains no process object or stop token from the old app.
         app = _client(me, cfg, world)
-        async with browser(app, address="192.168.1.5") as external:
-            assert (await external.get(_wait_ready_url())).status_code == 403
-        async with browser(app) as restarted:
-            restarted.cookies.set(HTTP_COOKIE, cookie, domain="127.0.0.1", path="/")
-            view = await _wait(restarted, "RUNNING")
-            assert view["can_shutdown"] and view["extra_confirmation"] is False
-            assert (await restarted.post(
-                "/api/paper/chat", json={"text": "sent once 日本語"}
-            )).json() == {"status": "UNKNOWN"}
-            payload = dict(confirmation=view["confirmation"], confirmed=True, players_confirmed=False)
-            stopped = (await restarted.post("/api/paper/shutdown", json=payload)).json()
-            assert stopped == {"status": "ACCEPTED"}
-            assert (await restarted.post("/api/paper/shutdown", json=payload)).json()["status"] != "ACCEPTED"
-            await _wait(restarted, "STOPPED")
-            assert (world / "saved").is_file()
-            wire = (world / "trace").read_text().splitlines()
-            assert len(wire) == 2 and wire[1] == "stop"
-            assert json.loads(wire[0].removeprefix("minecraft:tellraw @a "))["extra"] == [
-                {"text": "sent once 日本語"}
-            ]
+        assert (await _request(app, cookie=cookie, peer="192.168.1.5"))[0] == 403
+        view = await _wait(app, cookie, "RUNNING")
+        assert view["can_shutdown"] and view["extra_confirmation"] is False
+        assert (await _request(
+            app, "/api/paper/chat", cookie=cookie, form={"text": "sent once 日本語"}
+        ))[2] == {"status": "UNKNOWN"}
+        payload = dict(confirmation=view["confirmation"], confirmed=True, players_confirmed=False)
+        stopped = (await _request(app, "/api/paper/shutdown", cookie=cookie, form=payload))[2]
+        assert stopped == {"status": "ACCEPTED"}
+        assert (await _request(
+            app, "/api/paper/shutdown", cookie=cookie, form=payload,
+        ))[2]["status"] != "ACCEPTED"
+        await _wait(app, cookie, "STOPPED")
+        assert (world / "saved").is_file()
+        wire = (world / "trace").read_text().splitlines()
+        assert len(wire) == 2 and wire[1] == "stop"
+        assert json.loads(wire[0].removeprefix("minecraft:tellraw @a "))["extra"] == [
+            {"text": "sent once 日本語"}
+        ]
 
     asyncio.run(run())
 
