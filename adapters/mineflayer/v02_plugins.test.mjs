@@ -5,8 +5,9 @@ import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 import { adjacentOnce } from './v02_route.mjs'
-import { attachHealthSynchronizedSpawnListeners, attachRestoreInventoryGate, attachSelfDamage, createControlPulse, entityBinding } from './bridge_hooks.mjs'
+import { attachHealthSynchronizedSpawnListeners, attachRestoreInventoryGate, attachSelfDamage, createControlPulse, entityBinding, observedDamageSubjects } from './bridge_hooks.mjs'
 import { publicChat } from './v02_chat.mjs'
+import { droppedObjects } from './v02_objects.mjs'
 import { snapshotFromBot } from './protocol.mjs'
 
 const require = createRequire(import.meta.url)
@@ -185,6 +186,169 @@ test('pinned health, all 46 applied slots and server position are independent of
       assert.equal(release.length, 2)
     }
   }
+})
+
+function oxygenFixture (onOxygenChange = () => {}) {
+  const bot = fixture()
+  bot.version = '1.21.8'
+  bot._client.write = () => {}
+  require('mineflayer/lib/plugins/entities')(bot, {})
+  require('mineflayer/lib/plugins/breath')(bot)
+  require('mineflayer/lib/plugins/health')(bot, { respawn: true })
+  require('mineflayer/lib/plugins/inventory')(bot, { hideErrors: true })
+  require('mineflayer/lib/plugins/simple_inventory')(bot)
+  let admitted = 0
+  const gate = attachRestoreInventoryGate(bot, () => { admitted++ }, undefined, undefined, null,
+    () => onOxygenChange(snapshotFromBot(bot, undefined, gate)))
+  attachHealthSynchronizedSpawnListeners(bot, gate.ready, () => {})
+  const send = (kind, fields) => bot._client.emit(kind, fields)
+  const health = n => send('update_health', { health: n, food: 10, foodSaturation: 2 })
+  bot.emit('inject_allowed')
+  send('login', { entityId: 1 })
+  const sync = () => {
+    bot.entity.position.set(2, 64, 3)
+    send('position', { x: 2, y: 64, z: 3, flags: { x: false, y: false, z: false } })
+    send('window_items', { windowId: 0, items: Array.from({ length: 46 }, () => ({ itemCount: 0 })) })
+    send('held_item_slot', { slot: 0 })
+    health(20)
+  }
+  const airKey = bot.registry.entitiesByName.player.metadataKeys.indexOf('air_supply')
+  assert.equal(bot.registry.entitiesByName.zombie.metadataKeys.indexOf('air_supply'), airKey)
+  const entry = (value, type = 'int') => ({ key: airKey, type, value })
+  const air = (id, ticks, type) => send('entity_metadata', { entityId: id, metadata: [entry(ticks, type)] })
+  const snapshot = () => snapshotFromBot(bot, undefined, gate)
+  bot.entities[2] = { id: 2, name: 'zombie', type: 'hostile', metadata: [] }
+  return { bot, gate, send, health, sync, air, entry, snapshot, admits: () => admitted }
+}
+
+test('pinned Mineflayer peer air cannot replace the admitted Self air reading', () => {
+  const { bot, gate, sync, air, snapshot } = oxygenFixture()
+  air(1, 300) // Existing Mineflayer cache predates this body's admission.
+  sync()
+  assert.equal(bot.oxygenLevel, 20)
+  assert.equal(snapshot().oxygen_level, null)
+  air(2, -12)
+  assert.equal(bot.oxygenLevel, -1)
+  assert.equal(snapshot().oxygen_level, null)
+
+  air(1, 240)
+  const known = snapshot()
+  assert.equal(known.oxygen_level, 16)
+  air(2, -12)
+  assert.equal(bot.oxygenLevel, -1)
+  assert.deepEqual(snapshot(), known)
+  air(2, 300)
+  assert.equal(bot.oxygenLevel, 20)
+  assert.deepEqual(snapshot(), known)
+  assert.equal(gate.handKnown(), true)
+  assert.equal(known.health, 20)
+  assert.deepEqual(known.position, { x: 2, y: 64, z: 3 })
+})
+
+test('only genuine own depletion is zero; malformed observations leave other fields intact', () => {
+  const { sync, air, send, entry, snapshot } = oxygenFixture()
+  sync()
+  air(1, 1)
+  let expected = snapshot()
+  assert.equal(expected.oxygen_level, 1 / 15)
+  send('entity_metadata', { entityId: 1, metadata: [] })
+  assert.deepEqual(snapshot(), expected)
+  air(1, 0)
+  assert.deepEqual(snapshot(), { ...expected, oxygen_level: 0 })
+  air(1, -12)
+  assert.deepEqual(snapshot(), { ...expected, oxygen_level: 0 })
+  air(1, 15, 'byte')
+  assert.deepEqual(snapshot(), { ...expected, oxygen_level: null })
+  for (const invalid of [NaN, Infinity, 1.5, '300', 2147483648, -2147483649]) {
+    air(1, 45)
+    assert.equal(snapshot().oxygen_level, 3)
+    air(1, invalid)
+    assert.deepEqual(snapshot(), { ...expected, oxygen_level: null })
+  }
+  send('entity_metadata', { entityId: 1, metadata: [entry(90), entry(120)] })
+  assert.deepEqual(snapshot(), { ...expected, oxygen_level: null })
+  air(1, 300)
+  assert.deepEqual(snapshot(), { ...expected, oxygen_level: 20 })
+})
+
+test('applied own oxygen changes publish a stationary body sample immediately', () => {
+  const observations = []
+  const { bot, send, sync, health, air, entry, snapshot } = oxygenFixture(row => observations.push(row))
+  air(1, 300) // pre-admission, no fabricated full oxygen
+  sync()
+  assert.deepEqual(observations, [])
+  const initial = { ...bot.entity.position }
+  air(2, 30) // peer triggers the pinned plugin's global breath, never our publication
+  assert.deepEqual(observations, [])
+  air(1, 240)
+  assert.equal(observations.length, 1)
+  assert.equal(observations.at(-1).oxygen_level, 16)
+  air(1, 240) // identical applied row is not a new observation
+  send('entity_metadata', { entityId: 1, metadata: [] })
+  air(2, 300)
+  assert.equal(observations.length, 1)
+  air(1, 150) // alone, without health, move, inventory, or other callbacks
+  assert.equal(observations.length, 2)
+  assert.equal(observations.at(-1).oxygen_level, 10)
+  assert.deepEqual({ ...bot.entity.position }, initial)
+  assert.deepEqual(observations.at(-1), snapshot())
+  // A contradictory own sample invalidates an earlier value, but duplicate
+  // invalid/unknown rows do not flood the ordinary observation stream.
+  send('entity_metadata', { entityId: 1, metadata: [entry(45), entry(60)] })
+  air(1, 45, 'byte')
+  assert.deepEqual(observations.map(row => row.oxygen_level), [16, 10, null])
+  air(1, 0)
+  air(1, -12) // same normalized zero
+  health(0)
+  air(1, 300)
+  send('respawn', {})
+  air(1, 225)
+  sync()
+  assert.deepEqual(observations.map(row => row.oxygen_level), [16, 10, null, 0])
+  assert.equal(snapshot().oxygen_level, null)
+  air(1, 75)
+  assert.equal(observations.at(-1).oxygen_level, 5)
+  send('start_configuration', {})
+  air(1, 60)
+  send('entity_destroy', { entityIds: [1] })
+  air(1, 15)
+  assert.deepEqual(observations.map(row => row.oxygen_level), [16, 10, null, 0, 5])
+})
+
+test('own air is invalidated by death, same-ID respawn, configuration and actor loss', () => {
+  const { bot, gate, send, health, sync, air, snapshot, admits } = oxygenFixture()
+  sync()
+  const actor = bot.entity
+  air(1, 150)
+  assert.equal(snapshot().oxygen_level, 10)
+  health(0)
+  air(1, 300)
+  assert.equal(snapshot().oxygen_level, null)
+  send('respawn', {})
+  air(1, 225)
+  sync()
+  assert.equal(admits(), 2)
+  assert.equal(bot.entity, actor)
+  assert.equal(bot.oxygenLevel, 15)
+  assert.equal(snapshot().oxygen_level, null)
+  air(1, 60)
+  assert.equal(snapshot().oxygen_level, 4)
+  send('start_configuration', {})
+  air(1, 300)
+  assert.equal(snapshot().oxygen_level, null)
+  assert.equal(gate.handKnown(), true) // No change to the unrelated hand gate.
+  health(0)
+  send('respawn', {})
+  sync()
+  assert.equal(admits(), 3)
+  assert.equal(snapshot().oxygen_level, null)
+  air(1, 75)
+  assert.equal(snapshot().oxygen_level, 5)
+  send('entity_destroy', { entityIds: [1] })
+  assert.equal(gate.currentSelf(), false)
+  assert.equal(gate.oxygenLevel(), null)
+  air(1, 300)
+  assert.equal(gate.oxygenLevel(), null)
 })
 
 test('pending join/restore cannot adopt an absent or re-created controlled actor', () => {
@@ -409,4 +573,188 @@ test('locked Self damage keeps unknown source and fences recycled entity generat
   bot.emit('end')
   damage()
   assert.equal(seen.length, cursor + 2)
+})
+
+test('pinned drop packets publish fresh item type only after the same server birth', () => {
+  const bot = fixture()
+  bot.version = '1.21.8'
+  bot._client.write = () => {}
+  bot.health = 20
+  bot.food = 18
+  bot.foodSaturation = 0
+  bot.time = { timeOfDay: 100, day: 0, isDay: true }
+  bot.inventory = { items: () => [] }
+  require('mineflayer/lib/plugins/entities')(bot)
+  let next = 2
+  const gate = attachRestoreInventoryGate(bot, () => {}, () => {}, () => {}, () => next)
+  const observer = droppedObjects(bot, gate.serverIncarnation)
+  const read = () => observer.read(snapshotFromBot(bot, undefined, gate).nearby_entities, next++)
+  const rows = []
+  let live = false
+  bot.on('entitySpawn', entity => {
+    if (live && entity.name === 'item') rows.push(read()) // Like the ordinary bridge observation.
+  })
+  bot.once('inject_allowed', () => {
+    bot._client.on('entity_metadata', packet => {
+      if (observer.appliedMetadata(packet) && live) rows.push(read())
+    })
+  })
+  bot.emit('inject_allowed')
+  bot._client.emit('login', { entityId: 1 })
+  bot.entity.position.set(0, 64, 0)
+  const spawn = () => bot._client.emit('spawn_entity', {
+    entityId: 7, objectUUID: other, type: bot.registry.entitiesByName.item.internalId,
+    x: 1, y: 64, z: 0, yaw: 0, pitch: 0
+  })
+  const Item = require('prismarine-item')(bot.registry)
+  const slot = bot.registry.supportFeature('metadataIxOfItem')
+  const metadata = (name, key = slot) => bot._client.emit('entity_metadata', {
+    entityId: 7,
+    metadata: [{
+      key, type: 'item_stack',
+      value: Item.toNotch(new Item(bot.registry.itemsByName[name].id, 1))
+    }]
+  })
+  spawn()
+  const firstEntity = bot.entities[7], firstBirth = gate.serverIncarnation(firstEntity)
+  metadata('apple')
+  spawn()
+  const secondBirth = gate.serverIncarnation(bot.entities[7])
+  assert.equal(bot.entities[7], firstEntity)
+  assert.notEqual(firstBirth, secondBirth)
+  assert.equal(firstBirth.bornAt, secondBirth.bornAt, 'readiness prevented any sequence advance')
+  assert.equal(firstEntity.getDroppedItem().name, 'apple', 'pinned plugin retains the old slot')
+  assert.deepEqual(rows, [])
+  live = true
+  assert.deepEqual(read(), [{ entity_id: 7, born_seq: 2, item: null }],
+    'the unobserved replacement did not inherit the item even with exactly the same wire seq')
+  metadata('apple')
+  assert.deepEqual(rows.at(-1), [{ entity_id: 7, born_seq: 2, item: 'apple' }])
+  metadata('apple')
+  assert.equal(rows.length, 1, 'no duplicate metadata observation')
+  const priorEntity = bot.entities[7], replacement = next
+  spawn()
+  assert.equal(bot.entities[7], priorEntity)
+  assert.deepEqual(rows.at(-1), [])
+  assert.deepEqual(read(), [{ entity_id: 7, born_seq: replacement, item: null }])
+  const waiting = rows.length
+  metadata('bread', slot + 1) // Mineflayer emits broad itemDrop for this too.
+  assert.equal(rows.length, waiting)
+  assert.equal(bot.entities[7].getDroppedItem().name, 'apple')
+  assert.deepEqual(read(), [{ entity_id: 7, born_seq: replacement, item: null }],
+    'the unrelated slot did not revalidate the old item')
+  metadata('bread')
+  assert.deepEqual(rows.at(-1), [{ entity_id: 7, born_seq: replacement, item: 'bread' }])
+  bot._client.emit('entity_metadata', {
+    entityId: 7, metadata: [{ key: slot, type: 'varint', value: 0 }]
+  })
+  assert.deepEqual(rows.at(-1), [{ entity_id: 7, born_seq: replacement, item: null }],
+    'an unsupported overwrite of the actual slot invalidates the previously confirmed name')
+  bot.emit('death')
+  assert.deepEqual(read(), [])
+})
+
+test('actor admission scopes early confirmed births exactly once and separates new incarnations', () => {
+  const bot = new EventEmitter()
+  bot._client = new EventEmitter()
+  bot.version = '1.21.8'
+  bot.entity = {id:1,uuid:'self',type:'player'}
+  bot.entities = {1:bot.entity}
+  let seq=2
+  const raw = (id,uuid) => {
+    bot.entities[id] = {id,uuid}
+    bot.emit('entitySpawn',bot.entities[id])
+  }
+  bot._client.on('spawn_entity', p=>raw(p.entityId,p.objectUUID))
+  const gate=attachRestoreInventoryGate(bot,()=>{},undefined,undefined,()=>seq)
+  bot.emit('inject_allowed')
+  bot._client.emit('login',{entityId:1})
+  bot._client.emit('spawn_entity',{entityId:7,objectUUID:'pig'})
+  const early=bot.entities[7]
+  assert.equal(gate.serverBirth(early),2)
+  seq=6
+  gate.admitBody(seq)
+  const scope=gate.serverIncarnation(early)
+  assert.equal(scope.bornAt,6)
+  seq=15
+  assert.equal(gate.serverBirth(early),6)
+  assert.equal(gate.serverIncarnation(early),scope)
+  bot._client.emit('spawn_entity',{entityId:7,objectUUID:'pig2'})
+  const curr=bot.entities[7]
+  assert.notEqual(gate.serverIncarnation(curr),scope)
+  assert.equal(gate.serverBirth(curr),15)
+  bot.entities[9]={id:9,uuid:'unknown'}
+  bot.emit('entitySpawn',bot.entities[9])
+  assert.equal(gate.serverBirth(bot.entities[9]),undefined)
+  gate.admitBody(20)
+  assert.equal(gate.serverBirth(curr),20)
+  assert.notEqual(gate.serverIncarnation(curr),scope)
+})
+
+test('generic packet causation is distinct from melee candidacy and requires a published subject', () => {
+  const bot = fixture()
+  bot.version = '1.21.8'
+  bot._client.write = () => assert.fail('observation cannot write')
+  require('mineflayer/lib/plugins/entities')(bot)
+  const protocol = require('minecraft-protocol')
+  const config = { version: bot.version, state: 'play' }
+  const serialize = protocol.createSerializer({ ...config, isServer: true })
+  const deserialize = protocol.createDeserializer(config)
+  let seq = 2, actor, subjects = new Map()
+  const seen = []
+  const gate = attachRestoreInventoryGate(bot, () => {}, undefined, undefined, () => seq)
+  attachSelfDamage(bot, () => gate.currentSelf() ? { actor, subjects } : null,
+    gate.serverBirth, row => { seen.push(row);seq++ })
+  bot.emit('inject_allowed')
+  bot._client.emit('login', { entityId: 1 })
+  actor = entityBinding(bot.entity, 1)
+
+  function spawn(entityId, name, uuid=other) {
+    bot._client.emit('spawn_entity', {
+      entityId, objectUUID:uuid, type:bot.registry.entitiesByName[name].internalId,
+      x:10,y:64,z:0,yaw:0,pitch:0
+    })
+    seq++
+    return bot.entities[entityId]
+  }
+  function publish(entities, ready=true) {
+    subjects = observedDamageSubjects(bot, {
+      readiness:{nearby:ready},
+      nearby_entities:entities.map(e=>({id:e.id,name:e.name??null,type:e.type??null,born_seq:gate.serverBirth(e)}))
+    },seq,actor,gate.serverBirth)
+    seq++
+  }
+  function damage(cause,direct,expected=null,extra={}) {
+    const fields={entityId:1,sourceTypeId:0,sourceCauseId:cause,sourceDirectId:direct,...extra}
+    const data=serialize.createPacketBuffer({name:'damage_event',params:fields})
+    bot._client.emit('damage_event',deserialize.parsePacketBuffer(data).data.params)
+    assert.equal(seen.at(-1).source_entity_id,expected?.id??null)
+    assert.equal(seen.at(-1).source_seen_since,expected?gate.serverBirth(expected):null)
+  }
+  let skeleton=spawn(7,'skeleton')
+  const arrow=spawn(8,'arrow','12345678-1234-4321-abcd-098765432999')
+  damage(8,9) // Received registry alone is not an observed causal subject.
+  publish([skeleton])
+  assert.equal(subjects.size,1)
+  damage(8,9,skeleton) // Causal subject, not direct projectile or melee candidate.
+  damage(8,8,skeleton)
+  damage(8,0)
+  damage(8,10)
+  damage(8,9,null,{sourcePosition:{x:1,y:64,z:0}})
+  damage(9,9) // Arrow was not a published causal subject.
+  publish([arrow])
+  damage(8,9)
+  publish([skeleton],false)
+  damage(8,9)
+  publish([skeleton])
+  // Same numeric ID and UUID reused: prior published birth is not authority.
+  skeleton=spawn(7,'skeleton')
+  damage(8,9)
+  publish([skeleton])
+  damage(8,9,skeleton)
+  bot._client.emit('entity_destroy',{entityIds:[8]})
+  damage(8,9) // Direct entity has vanished, so keep cause unknown.
+  damage(8,8,skeleton)
+  bot.emit('death')
+  assert.equal(gate.serverBirth(skeleton),undefined)
 })

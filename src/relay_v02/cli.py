@@ -9,6 +9,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .area_exploration import validate_idle_seconds
 from .backup import restore_bundle
 from .budget import BudgetTargets
 from .console_settings import console_endpoint, session_store
@@ -26,7 +27,7 @@ from .plugins import (
 )
 from .runtime import start
 from .state import nonempty, require
-from .storage import create, exclusive
+from .storage import create, exclusive, prepare_world_classification
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,7 @@ def _new_world(world):
     raise ValueError("unsupported WorldBody")
 
 
-def config(path, creating, *, launch_options=None):
+def config(path, creating, *, launch_options=None, return_binding=None):
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     require(
         data.keys()
@@ -98,9 +99,15 @@ def config(path, creating, *, launch_options=None):
             "backup_time",
             "restart",
             "console",
+            "idle_explore_seconds",
         },
         "unknown config key",
     )
+    if "idle_explore_seconds" in data:
+        value = data["idle_explore_seconds"]
+        validate_idle_seconds(value)
+        if launch_options is not None:
+            launch_options["idle_explore_seconds"] = value
     if "console" in data:
         lan = console_endpoint(data["console"], path.resolve().parent)
         if launch_options is not None:
@@ -119,7 +126,7 @@ def config(path, creating, *, launch_options=None):
     require(nonempty(data.get("directory")), "directory required")
     backend_type = data.get("backend", "mock")
     require(backend_type in ("mock", "llama_cpp"), "unsupported Backend")
-    world = configured_world(data, backend_type)
+    world = configured_world(data, backend_type, return_binding=return_binding)
     profile_preparation = budget_targets = None
     if backend_type == "llama_cpp":
         settings = data.get("llama_cpp")
@@ -239,6 +246,7 @@ async def launch(
     arm_isolated_dev=False,
     dev_prompts=False,
     mock_fixture=False,
+    idle_explore_seconds=None,
 ):
     require(
         type(dev_prompts) is bool and (not dev_prompts or type(backend) is LlamaBackend),
@@ -328,6 +336,7 @@ async def launch(
                         backup_options=backup_options,
                         locked=True,
                         control=runtime_window,
+                        idle_explore_seconds=idle_explore_seconds,
                     )
                 except (ConnectionError, ExceptionGroup) as exc:
                     if stop.is_set() or isinstance(world, DevStartup):
@@ -363,7 +372,10 @@ def main():
     parser = argparse.ArgumentParser(prog="relay", allow_abbrev=False)
     parser.add_argument(
         "command",
-        choices=("create", "start", "restore", "console", "console-password", "console-revoke-all"),
+        choices=(
+            "create", "start", "restore", "console", "console-password", "console-revoke-all",
+            "prepare-world-classification",
+        ),
         default="start",
         nargs="?",
     )
@@ -427,10 +439,17 @@ def main():
         if args.command == "start":
             require(args.arm_isolated_dev == dev, "minecraft_dev requires --arm-isolated-dev")
         if creating:
-            created_id = create(root, soul, texts)
+            if isinstance(world, ObservationStartup):
+                created_id = create(root, soul, texts, world="minecraft")
+            else:
+                created_id = create(root, soul, texts)
             if dev:
                 world.provision(root, created_id)
             print(json.dumps(dict(status="CREATED", self_id=created_id)))
+        elif args.command == "prepare-world-classification":
+            require(isinstance(world, ObservationStartup), "Minecraft profile required")
+            inserted = prepare_world_classification(root, "minecraft")
+            print(json.dumps(dict(status="CLASSIFICATION_PREPARED", inserted=inserted)))
         elif args.command == "restore":
             generation = restore_bundle(root, args.backup_from, rollback=args.rollback_restore)
             print(json.dumps(dict(status="RESTORED", generation=generation)))

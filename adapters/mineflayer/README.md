@@ -113,13 +113,34 @@ Mineflayer 4.39.0 also emits its first `spawn` event from the initial
 emits the first RelaySelf `spawn` observation on the following Mineflayer
 `health` event, after health/food are initialized.
 
-On Minecraft 26.1, `bot.oxygenLevel` is initialized separately only when
-Mineflayer receives player entity metadata containing `air_supply`. Vanilla
-startup may not provide that metadata before ordinary play begins. RelaySelf
-therefore represents oxygen as `null` until Mineflayer has actually reported a
-finite value rather than fabricating a default or blocking spawn indefinitely.
-Once observed, snapshots carry the finite oxygen value. Invalid non-null oxygen
-values still fail closed.
+On named-metadata versions such as Minecraft 1.21.8 and 26.1, the
+adapter reads `air_supply` only from an applied metadata packet for the
+admitted Self body. It does not read Mineflayer's global `bot.oxygenLevel`,
+which can also be changed by metadata from another entity. Death, respawn,
+configuration change and body loss discard the sample; no valid Self sample
+for the current body is `null`, not full oxygen or depletion. Actual Self air
+at or below zero is projected as zero; positive ticks are expressed as
+fractional bubble units (15 ticks per unit). A malformed air sample cannot
+invalidate the other facts in the snapshot. The wire type remains a finite
+nonnegative number or `null`.
+
+## Nearby danger and retreat
+
+The existing bounded registry observation (16 blocks / 16 entities) provides
+species/type and relative position. The shared Minecraft danger profile only
+classifies registry facts; it does not assign warning distances or infer
+current aggression, visibility, attack range, or server aggro. ATTACK remains
+independently bound to the same authorized zombie within 3 blocks.
+
+All movement opportunities require current body, loaded cells, terrain and
+entity collision checks. A classified or unknown species does not otherwise
+veto an independent directional route, nor cancel an existing movement solely
+because the species was observed. For the single legacy adjacent opportunity,
+Native may order available dry steps away from a nearest positively classified
+registry entity; this is an incidental relative-geometry hint, not an escape
+decision, and never suppresses independent directional opportunities or grants
+an attack. Actual damage and invalidated physical clearance remain separate
+observations/safety checks. The Self chooses whether, why and where to retreat.
 
 ## Transport
 

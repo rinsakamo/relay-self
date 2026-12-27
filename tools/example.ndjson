@@ -1,0 +1,15 @@
+{"index": 1, "t_ns": 1000000000, "event": "trace.open", "data": {}}
+{"index": 2, "t_ns": 2000000000, "event": "http.written", "data": {"http_id": "c", "path": "/v1/chat/completions", "method": "POST", "phase": "calibration", "profile": "DECISION", "decision_id": null, "run_id": null}}
+{"index": 3, "t_ns": 3000000000, "event": "http.response", "data": {"http_id": "c", "path": "/v1/chat/completions", "method": "POST", "phase": "calibration", "profile": "DECISION", "decision_id": null, "run_id": null, "status": 200, "finish_reason": "stop"}}
+{"index": 4, "t_ns": 4000000000, "event": "runtime.ready", "data": {"session_id": "s"}}
+{"index": 5, "t_ns": 5000000000, "event": "context.result", "data": {"decision_id": "d1", "profile": "DECISION", "compile_seq": 42, "goals": [{"goal_id": "walk", "sequence": 40, "strength": 0.07}], "candidates": {"A": {"skill": {"skill_id": "MOVE"}}, "B": "DEFER"}, "look_seq": 41}}
+{"index": 6, "t_ns": 6000000000, "event": "http.written", "data": {"http_id": "w1", "path": "/v1/chat/completions", "method": "POST", "phase": "runtime", "profile": "DECISION", "decision_id": "d1", "run_id": null, "raw_body": "SECRET-MUST-NOT-PROPAGATE"}}
+{"index": 7, "t_ns": 7000000000, "event": "http.response", "data": {"http_id": "w1", "path": "/v1/chat/completions", "method": "POST", "phase": "runtime", "profile": "DECISION", "decision_id": "d1", "run_id": null, "status": 200, "finish_reason": "stop"}}
+{"index": 8, "t_ns": 8000000000, "event": "cognition.result", "data": {"decision_id": "d1", "profile": "DECISION", "status": "SELECTED", "selected": "A", "selected_skill": "MOVE"}}
+{"index": 9, "t_ns": 9000000000, "event": "execution.apply", "data": {"decision_id": "d1", "ref": {"run_id": "r1", "session_id": "s", "request_id": "rq"}, "skill": "MOVE", "operation": "MOVE", "target": "place:12:-9:68:-46", "target_source": "LOOK", "target_observation_seq": 41}}
+{"index": 10, "t_ns": 10000000000, "event": "world.receipt", "data": {"ref": {"run_id": "r1", "session_id": "s", "request_id": "rq"}, "operation": "MOVE", "target": "place:12:-9:68:-46", "receipt": {"reason": "DESTINATION_ARRIVED", "outcome": "SUCCESS", "sequence": 58}}}
+{"index": 11, "t_ns": 11000000000, "event": "continuity.event", "data": {"event_type": "RUN_ENDED", "source": "Execution", "event_id": "evt", "session_id": "s", "payload": {"run_id": "r1", "request_id": "rq", "skill_id": "MOVE", "outcome": "SUCCESS", "reason": "DESTINATION_ARRIVED", "native_evidence": {"segments": 8}, "after_sequence": 58}}}
+{"index": 12, "t_ns": 12000000000, "event": "runtime.stop_requested", "data": {}}
+{"index": 13, "t_ns": 13000000000, "event": "runtime.final_save", "data": {"generation": 6}}
+{"index": 14, "t_ns": 14000000000, "event": "runtime.finished", "data": {"status": "WINDOW_LIMIT"}}
+{"index": 15, "t_ns": 15000000000, "event": "trace.close", "data": {"complete": true, "dropped": 0}}

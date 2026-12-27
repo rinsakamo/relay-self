@@ -2,13 +2,21 @@
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import time_ns
 from typing import Protocol
 
+from .agro import AGRO_OPERATIONS, AGRO_REASONS, corroborates_agro
 from .chat import SpeechBinding
+from .creation import CREATE_OPERATIONS, CREATE_REASONS, corroborates_creation
+from .equipment import EQUIPMENT_EFFECTS, EQUIPMENT_REASONS, equipment_confirmed, equipment_effect
+from .look import LOOK_REASON, look_correlated
+from .menu import MENU_OPERATIONS, MENU_REASONS
 from .perception import Frame, State
+from .release import DROP_REASON, corroborates_drop
+from .sleep import witnessed_sleep
 from .think import ReplyInput
+from .walk import ApproachArrival
 
 
 @dataclass(frozen=True)
@@ -27,6 +35,37 @@ class Receipt:
 
 
 @dataclass(frozen=True)
+class MoveRouteRefusal(Receipt):
+    """Confirmed START refusal; never an execution or authority receipt."""
+    route_key: str | None = None
+
+
+@dataclass(frozen=True)
+class DestinationMoveReceipt(Receipt):
+    """One fixed-place MOVE after bounded, individually settled body segments."""
+
+    target: str
+    native_session: str
+    outcome: str
+    segments: int
+    cause: str | None = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True)
+class TrackedMoveReceipt(DestinationMoveReceipt):
+    arrival: ApproachArrival | None = None
+
+
+@dataclass(frozen=True)
+class FrontierMoveReceipt(DestinationMoveReceipt):
+    """Scoped movement evidence; the distance is measured, not a known destination."""
+
+    forward: float
+    horizontal_distance: float
+    pose_confirmed: bool = True  # False: raw displacement, not credited MOVE progress.
+
+
+@dataclass(frozen=True)
 class ObservedReceipt(Receipt):
     """An adapter-correlated result; sequence identifies its post-action frame."""
 
@@ -37,6 +76,7 @@ class ObservedReceipt(Receipt):
     ack_sequence: int | None
     stop_sequence: int | None
     outcome: str
+    observed_effect_sequence: int | None = None
 
     def matches(self, skill, issued):
         if not (
@@ -48,21 +88,37 @@ class ObservedReceipt(Receipt):
             and type(self.sequence) is int
             and issued < self.before_sequence < self.sequence
             and self.outcome in ("SUCCESS", "FAILED", "UNKNOWN")
+            and (self.operation == "SLEEP" or self.observed_effect_sequence is None)
         ):
             return False
+        effect_reasons = CREATE_REASONS | EQUIPMENT_REASONS | AGRO_REASONS | MENU_REASONS
+        if self.operation in effect_reasons:
+            return (
+                self.outcome == "SUCCESS" and self.reason == effect_reasons[self.operation]
+                and type(self.ack_sequence) is int
+                and self.before_sequence < self.ack_sequence < self.sequence
+                and self.stop_sequence is None
+            )
         if (self.operation, self.outcome, self.reason) not in (
+            ("SWIM", "SUCCESS", "OBSERVED_BREATHABLE_ESCAPE"),
             ("MOVE", "SUCCESS", "OBSERVED_PROGRESS"),
             ("MOVE", "SUCCESS", "OBSERVED_ARRIVAL"),
             ("MOVE", "FAILED", "NO_OBSERVED_PROGRESS"),
             ("MOVE", "UNKNOWN", "TARGET_LOST"),
+            ("MOVE", "UNKNOWN", "MOVE_POSE_UNCONFIRMED"),
             ("REST", "SUCCESS", "RESTED_RECOVERED"),
             ("REST", "SUCCESS", "RESTED_NO_RECOVERY"),
             ("REST", "FAILED", "REST_INTERRUPTED"),
             ("EAT", "SUCCESS", "OBSERVED_CONSUMPTION"),
             ("ATTACK", "SUCCESS", "OBSERVED_HIT"),
+            ("DIG", "SUCCESS", "OBSERVED_BLOCK_REMOVAL"),
+            ("ACQUIRE", "SUCCESS", "OBSERVED_PICKUP"),
+            ("SLEEP", "SUCCESS", "OBSERVED_SLEEP"),
+            ("DROP", "SUCCESS", DROP_REASON),
+            ("LOOK", "SUCCESS", LOOK_REASON),
         ):
             return False
-        if self.operation == "REST":
+        if self.operation in ("REST", "ACQUIRE"):
             return self.ack_sequence is self.stop_sequence is None
         if (
             type(self.ack_sequence) is not int
@@ -74,9 +130,38 @@ class ObservedReceipt(Receipt):
                 type(self.stop_sequence) is int
                 and self.ack_sequence < self.stop_sequence < self.sequence
             )
-        return self.operation in ("EAT", "ATTACK") and self.stop_sequence is None
+        if self.operation == "SLEEP":
+            witness = self.observed_effect_sequence
+            return (
+                type(witness) is int and self.ack_sequence < witness < self.sequence
+                and (self.stop_sequence is None or type(self.stop_sequence) is int
+                     and witness < self.stop_sequence < self.sequence)
+            )
+        return self.operation in ("EAT", "ATTACK", "DIG", "DROP", "LOOK", "SWIM") and self.stop_sequence is None
 
-    def corroborated(self, skill, before, after):
+    def corroborated(self, skill, before, after, observed=None):
+        if self.operation == "SWIM":
+            return (before is not None and after is not None and after[0] == 0 and (
+                self.target == "surface" and before[0] == before[1] == before[3] == 1
+                or self.target == "shore" and before[0] == 0 and before[1] == 1 and before[3] == 2
+                and after[1] == 0 and after[2] == 1))
+        if self.operation in MENU_OPERATIONS:
+            return before == (True, False) and after is not None and after[1] is True
+        if self.operation in AGRO_OPERATIONS:
+            return corroborates_agro(
+                self.operation, self.target, before, after, f"{self.ref.request_id}:before",
+            )
+        if self.operation == "DROP":
+            return corroborates_drop(self.target, before, after)
+        if self.operation == "SLEEP":
+            return witnessed_sleep(self.target, before, observed, after)
+        if self.operation in EQUIPMENT_EFFECTS:
+            return equipment_confirmed(
+                self.operation, self.target, before, after,
+                f"{self.ref.request_id}:{equipment_effect(self.operation, before)}",
+            )
+        if self.operation in CREATE_OPERATIONS:
+            return corroborates_creation(self.operation, before, after, self.target)
         if self.operation == "MOVE" and skill.meter == "StepOpen":
             # A negative result is still a claim about this exact target.
             if before is None or len(before) != 3 or before[1] is None:
@@ -89,6 +174,10 @@ class ObservedReceipt(Receipt):
                     or after == (int(self.reason == "OBSERVED_ARRIVAL"), source, 0)
                 )
             )
+        if self.operation == "LOOK":
+            return look_correlated(self.target, before, after, f"{self.ref.request_id}:before")
+        if self.operation in ("DIG", "ACQUIRE"):
+            return before == (True, False) and after == (False, True)
         if self.outcome != "SUCCESS" or self.operation == "MOVE":
             return True
         if self.operation == "REST" and skill.skill_id != "REST":
@@ -96,6 +185,8 @@ class ObservedReceipt(Receipt):
         if before is None or None in before:
             return False
         if self.operation == "ATTACK":
+            if skill.meter == "Mob":
+                return before == (True,)
             return len(before) == 3 and before[2] == 1 and self.target == f"{before[0]}:{before[1]}"
         if None in after or len(before) != 2 or len(after) != 2:
             return False
@@ -129,6 +220,10 @@ class BodyTransportLost(ConnectionError):
 
 class ContextOverflow(ValueError):
     """The rendered request cannot fit the backend's context."""
+
+
+class PreDispatchContextOverflow(ContextOverflow):
+    """Adapter proved the context limit before starting generation."""
 
 
 class Inference(Protocol):

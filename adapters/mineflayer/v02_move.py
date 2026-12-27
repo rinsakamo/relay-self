@@ -8,7 +8,7 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from time import monotonic_ns
 from typing import Protocol
@@ -20,9 +20,11 @@ from adapters.mineflayer.python_protocol import (
     MineflayerObservation,
     MineflayerSelfDamage,
 )
+from relay_v02 import dev_trace as trace
 from relay_v02.persistence import joined_io
 from relay_v02.plugins import Ref
 from relay_v02.storage import sync_dir
+from relay_v02.walk import ROUTE_START_REFUSALS, valid_route_key
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,103}")
 _CONTROLS = frozenset({"forward", "back", "left", "right"})
@@ -43,6 +45,94 @@ _MAX_COAST_METRES = 0.40
 
 class MoveHold(RuntimeError):
     """This journal/operation cannot safely admit another MOVE."""
+
+
+class PoseUnsettled(MoveHold):
+    """Position did not settle; this does not itself dispute control release."""
+
+
+class NotDispatched(RuntimeError):
+    """Positive local proof the physical callback was never attempted."""
+    stage = "NOT_DISPATCHED"
+
+
+class StoppedBeforeDispatch(NotDispatched):
+    """The local stop fence refused the operation before any START/send."""
+
+
+class StaleBeforeDispatch(NotDispatched):
+    """A current, definite prerequisite loss before invoking the send callback."""
+
+
+class NativeNotApplied(StaleBeforeDispatch):
+    """A correlated Native response positively proves no mutation was attempted."""
+    stage = "NOT_APPLIED"
+
+    def __init__(self, message, *, route_reason=None, route_key=None):
+        super().__init__(message)
+        self.route_reason = route_reason if route_reason in ROUTE_START_REFUSALS else None
+        self.route_key = route_key if valid_route_key(route_key) else None
+
+
+class CancelledBeforeDispatch(asyncio.CancelledError):
+    """Cancellation with the exact unissued reservation durably removed."""
+
+
+async def _fenced_io(io, fn, *args, **kwargs):
+    """Wait for the actual durable writer even across repeated cancellation."""
+    task = asyncio.create_task(io(fn, *args, **kwargs))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    # A cancelled/failed writer does not establish commit or absence.
+    if task.cancelled():
+        raise MoveHold("physical journal writer completion unknown")
+    return task.result(), cancelled
+
+
+async def discard_before_dispatch(io, discard, *args, **kwargs):
+    _, cancelled = await _fenced_io(io, discard, *args, **kwargs)
+    if cancelled:
+        raise CancelledBeforeDispatch
+
+
+async def reserve_before_dispatch(io, reserve, discard, *args, **kwargs):
+    _, cancelled = await _fenced_io(io, reserve, *args, **kwargs)
+    if cancelled:
+        # No callback can be reached by this coroutine until the joined
+        # writer has positively returned and the exact row is removed.
+        await discard_before_dispatch(io, discard, *args, **kwargs)
+        raise CancelledBeforeDispatch
+
+
+async def settle_confirmed(io, confirm, settle, *args, **kwargs):
+    """Commit already observed effects even if the caller is now cancelled.
+
+    Only callers with a complete matching observation use this boundary.
+    A failed write or missing readback is still unresolved, never a success.
+    """
+    _, cancelled = await _fenced_io(io, settle, *args, **kwargs)
+    if cancelled:
+        ready, _ = await _fenced_io(io, confirm)
+        if ready is not True:
+            raise MoveHold("confirmed settlement could not be read back")
+    return cancelled
+
+
+def definitely_not_applied(receipt, native, request, effect, sequence):
+    return (
+        isinstance(receipt, MineflayerEffectResult)
+        and receipt.session_id == native and receipt.action_id == request
+        and receipt.effect == effect and receipt.seq > sequence
+        and receipt.result == "rejected" and receipt.dispatch == "NOT_APPLIED"
+    )
+
+
+def dispatch_phase(ref, operation, phase, **detail):
+    trace.emit("world.dispatch_phase", ref=ref, operation=operation, phase=phase, **detail)
 
 
 class MoveTransport(Protocol):
@@ -118,6 +208,8 @@ class MoveEvidence:
     after: tuple[MineflayerObservation, ...]
     observed_ns: tuple[int, ...]
     stop_ack_ns: int
+    cancelled_after_settlement: bool = field(default=False, compare=False)
+    released_without_pose: bool = field(default=False, compare=False)
 
     @property
     def displacement(self):
@@ -163,8 +255,141 @@ class MoveJournal:
                 raise MoveHold("foreign MOVE journal")
             yield db
 
+    @staticmethod
+    def _operation_tables(db):
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return ("moves", "effects") if "effects" in names else ("moves",)
+
+    def _archive(self, db, table, row, reason, proof):
+        # Additive migration: old journals need no table rewrite, and old
+        # outcomes keep their historical CHECK and evidence semantics.
+        db.execute("""CREATE TABLE IF NOT EXISTS retired_operations (
+            request_id TEXT PRIMARY KEY, table_name TEXT NOT NULL
+            CHECK(table_name IN ('moves','effects')), original_json TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK(outcome='UNKNOWN'), reason TEXT NOT NULL,
+            proof_json TEXT NOT NULL)""")
+        for name in self._operation_tables(db):
+            db.execute(f"""CREATE TRIGGER IF NOT EXISTS guard_retired_{name}
+                        BEFORE INSERT ON {name}
+                        WHEN EXISTS(SELECT 1 FROM retired_operations WHERE request_id=NEW.request_id)
+                        BEGIN SELECT RAISE(ABORT,'retired request'); END""")
+        encoded = json.dumps(tuple(row), allow_nan=False)
+        receipt = json.dumps(proof, allow_nan=False)
+        expected = (row[0], table, encoded, "UNKNOWN", reason, receipt)
+        db.execute("INSERT INTO retired_operations VALUES (?,?,?,?,?,?)", expected)
+        if db.execute(f"DELETE FROM {table} WHERE request_id=? AND state='PREPARED_UNRESOLVED'",
+                      (row[0],)).rowcount != 1:
+            raise MoveHold("retirement did not own unresolved row")
+        return expected
+
+    def _retired_readback(self, expected):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM retired_operations WHERE request_id=?", (expected[0],)).fetchone()
+            return row == expected and all(
+                db.execute(f"SELECT 1 FROM {t} WHERE request_id=?", (expected[0],)).fetchone() is None
+                for t in self._operation_tables(db)
+            )
+
+    def retire_move_after_stop(self, ref, native_session, control, before, start, stop, release_probe):
+        from .python_protocol import MineflayerControlRelease
+
+        if ref.self_id != self.self_id or control not in _CONTROLS:
+            raise MoveHold("foreign control retirement")
+        _probe(before, native_session, _id(ref, "before"), -1)
+        _ack(start, native_session, _id(ref, "start"), "set_control", before.seq)
+        _ack(stop, native_session, _id(ref, "stop"), "clear_controls", start.seq)
+        request = release_probe.request_id if isinstance(release_probe, MineflayerObservation) else None
+        prefix = _id(ref, "after") + ":"
+        if not isinstance(request, str) or not request.startswith(prefix) or not request[len(prefix):].isdigit():
+            raise MoveHold("unmatched control release probe")
+        _probe(release_probe, native_session, request, stop.seq)
+        release = release_probe.snapshot.control_release
+        actor = before.snapshot.actor
+        if (
+            actor is None or release_probe.snapshot.actor != actor
+            or type(release) is not MineflayerControlRelease
+            or release.actor != actor or release.action_id != _id(ref, "stop")
+        ):
+            raise MoveHold("control release not independently proven")
+        binding = _binding(ref, native_session, control, before)
+        if binding is None:
+            raise MoveHold("missing original MOVE binding")
+        with self._db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT * FROM moves WHERE request_id=? AND runtime_session=?
+                AND native_session=? AND run_id=? AND direction=?
+                AND state='PREPARED_UNRESOLVED' AND evidence IS ?""",
+                (ref.request_id, ref.session_id, native_session, ref.run_id, control, binding)).fetchone()
+            if row is None:
+                raise MoveHold("control release does not match old reservation")
+            proof = dict(before=before.seq, start=start.seq, stop=stop.seq, probe=release_probe.seq,
+                         probe_id=request, release=asdict(release))
+            expected = self._archive(db, "moves", row, "CONTROL_RELEASED", proof)
+        if not self._retired_readback(expected) or not self.ready():
+            raise MoveHold("unknown MOVE retirement not confirmed")
+        return True
+
+    def retire_body(self, runtime_session, native_session, old_actor, death_seq, fresh_spawn, *, expected_ref=None):
+        from .python_protocol import MineflayerActor, MineflayerRetiredBody
+
+        if (
+            type(old_actor) is not MineflayerActor or type(death_seq) is not int
+            or not isinstance(fresh_spawn, MineflayerObservation)
+            or fresh_spawn.kind != "spawn" or fresh_spawn.session_id != native_session
+            or fresh_spawn.snapshot.health <= 0
+            or fresh_spawn.snapshot.actor != MineflayerActor(old_actor.entity_id, fresh_spawn.seq)
+            or not old_actor.spawn_seq < death_seq < fresh_spawn.seq
+        ):
+            raise MoveHold("unverified replacement body")
+        receipt = fresh_spawn.snapshot.retired_body
+        if type(receipt) is not MineflayerRetiredBody or (
+            receipt.entity_id, receipt.spawn_seq, receipt.death_seq
+        ) != (old_actor.entity_id, old_actor.spawn_seq, death_seq):
+            raise MoveHold("missing old-body retirement receipt")
+        with self._db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = [(table, row) for table in self._operation_tables(db)
+                    for row in db.execute(f"SELECT * FROM {table} WHERE state='PREPARED_UNRESOLVED'")]
+            if not rows:
+                return False
+            if len(rows) != 1:
+                raise MoveHold("ambiguous unresolved physical operation")
+            table, row = rows[0]
+            if row[1:3] != (runtime_session, native_session):
+                raise MoveHold("unresolved operation belongs to another session")
+            if expected_ref is not None and (
+                type(expected_ref) is not Ref or expected_ref.self_id != self.self_id
+                or expected_ref.session_id != runtime_session or expected_ref.run_id != row[3]
+                or row[0] not in ((expected_ref.request_id, expected_ref.request_id + ":part:0")
+                                   if table == "moves" else (expected_ref.request_id,))
+            ):
+                raise MoveHold("retirement does not own expected run")
+            if table == "moves":
+                binding = json.loads(row[6]) if row[6] is not None else None
+                if type(binding) is not dict or binding.get("actor") != asdict(old_actor):
+                    raise MoveHold("old MOVE actor not bound")
+                before_seq = binding.get("seq")
+            else:
+                # Effects already pin before_seq to the native stream. The
+                # verified old actor's epoch wholly contains this sequence.
+                before_seq = row[6]
+            if type(before_seq) is not int or not old_actor.spawn_seq < before_seq < death_seq:
+                raise MoveHold("reservation not from retired body")
+            expected = self._archive(db, table, row, "BODY_RETIRED", dict(
+                retired_body=asdict(receipt), replacement=asdict(fresh_spawn.snapshot.actor),
+                before_seq=before_seq, spawn_sequence=fresh_spawn.seq,
+            ))
+        if not self._retired_readback(expected) or not self.ready():
+            raise MoveHold("unknown body retirement not confirmed")
+        return True
+
     def ready(self):
         with self._db() as db:
+            archive = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_operations'").fetchone()
+            if archive and any(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", ("guard_retired_" + table,)
+            ).fetchone() is None for table in self._operation_tables(db)):
+                return False
             return db.execute(
                 "SELECT 1 FROM moves WHERE state != 'NATIVE_MOVE_SETTLED' OR evidence IS NULL LIMIT 1"
             ).fetchone() is None
@@ -182,8 +407,40 @@ class MoveJournal:
             except sqlite3.IntegrityError as exc:
                 raise MoveHold("unresolved or repeated MOVE") from exc
 
+    def discard_unissued(self, ref: Ref, native_session: str, control: str, *, step=None):
+        """Release only the exact speculative reservation that never reached send.
+
+        No native motion or settlement is claimed. The caller must establish
+        the pre-dispatch stop refusal; an attempted or uncertain send is HOLD.
+        """
+        with self._db() as db, db:
+            if ref.self_id != self.self_id or db.execute(
+                """DELETE FROM moves WHERE request_id=? AND runtime_session=? AND native_session=?
+                   AND run_id=? AND direction=? AND state='PREPARED_UNRESOLVED'
+                   AND evidence IS ?""",
+                (ref.request_id, ref.session_id, native_session, ref.run_id, control,
+                 _binding(ref, native_session, control, step)),
+            ).rowcount != 1:
+                raise MoveHold("unissued MOVE did not match the reserved operation")
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM moves WHERE request_id=?", (ref.request_id,)).fetchone():
+                raise MoveHold("unissued MOVE disposal could not be read back")
+        if not self.ready():
+            raise MoveHold("another unresolved physical reservation remains")
+
+    def confirmed_move(self, ref, native_session, control):
+        with self._db() as db:
+            row = db.execute(
+                """SELECT state,evidence FROM moves WHERE request_id=? AND runtime_session=?
+                   AND native_session=? AND run_id=? AND direction=?""",
+                (ref.request_id, ref.session_id, native_session, ref.run_id, control),
+            ).fetchone()
+        return ref.self_id == self.self_id and row is not None and row[0] == "NATIVE_MOVE_SETTLED" and (
+            row[1] is not None and self.ready()
+        )
+
     def settle(self, ref: Ref, native_session: str, control: str, proof: MoveEvidence):
-        windows = _validate_evidence(ref, native_session, proof)
+        windows = _validate_evidence(ref, native_session, proof, control)
         step = proof.before if proof.before.snapshot.footing is not None else None
         evidence = json.dumps(
             {
@@ -228,7 +485,8 @@ def _binding(ref, native, control, step):
         return None
     _probe(step, native, _id(ref, "before"), -1)
     site = step.snapshot.footing
-    if control != "forward" or site is None or site.issued or site.source_seq >= step.seq:
+    if site is None or (control != site.control and not (site.walk and any(
+        d.control == control for d in site.walk.frontiers))) or site.issued or site.source_seq >= step.seq:
         raise MoveHold("unbound adjacent MOVE")
     return json.dumps(_record(step), allow_nan=False)
 
@@ -241,7 +499,49 @@ def _record(observation):
         "position": _position(observation),
     }
     if observation.snapshot.footing is not None:
-        data["footing"] = asdict(observation.snapshot.footing)
+        data["footing"] = {
+            key: value for key, value in asdict(observation.snapshot.footing).items()
+            if value is not None
+        }
+        walk = data["footing"].get("walk")
+        if walk is not None:
+            if not walk.get("route_only"):
+                walk.pop("route_only", None)  # Preserve the earlier WAL representation.
+            checked = walk.pop("frontiers_checked", False)
+            if not walk.get("frontiers") and not checked:
+                walk.pop("frontiers", None)
+            else:
+                walk["frontiers"] = [{"control": d["control"], "dx": d["direction_xz"][0],
+                                       "dz": d["direction_xz"][1]} for d in walk["frontiers"]]
+            if not walk.get("approaches"):
+                walk.pop("approaches", None)
+            if not walk.get("fixed_destinations"):
+                walk.pop("fixed_destinations", None)
+            else:
+                for fixed in walk["fixed_destinations"]:
+                    fixed.pop("subject", None)
+                    if fixed.get("drop_height") is None:
+                        fixed.pop("drop_height", None)
+                    if fixed.get("route_key") is None:
+                        fixed.pop("route_key", None)
+                    fixed.pop("tracked_identity", None)
+            dest = walk.get("destination")
+            if dest is None:
+                walk.pop("destination", None)
+            else:
+                if dest.get("subject") is None:
+                    dest.pop("subject", None)  # Keep the previous WAL representation.
+                if dest.get("drop_height") is None:
+                    dest.pop("drop_height", None)
+                if dest.get("route_key") is None:
+                    dest.pop("route_key", None)
+                dest.pop("tracked_identity", None)
+            for approach in walk.get("approaches", ()):
+                if approach.get("drop_height") is None:
+                    approach.pop("drop_height", None)
+                if approach.get("route_key") is None:
+                    approach.pop("route_key", None)
+                approach.pop("tracked_identity", None)  # Derived from the wire list, not a wire field.
         data["actor"] = asdict(observation.snapshot.actor)
     return data
 
@@ -307,11 +607,11 @@ class _Settling:
         if elapsed <= _COAST_NS:
             self.coast += delta
             if self.coast > _MAX_COAST_METRES:
-                raise MoveHold(f"MOVE coast exceeded at seq {probe.seq}: {self.coast:.6g} blocks")
+                raise PoseUnsettled(f"MOVE coast exceeded at seq {probe.seq}: {self.coast:.6g} blocks")
         else:
             self.late += delta
             if self.late > _DRIFT_METRES:
-                raise MoveHold(f"MOVE settling drift at seq {probe.seq}: {self.late:.6g} blocks")
+                raise PoseUnsettled(f"MOVE settling drift at seq {probe.seq}: {self.late:.6g} blocks")
         # No movement, even sub-threshold creep, earns quiet time. Any change
         # starts both windows over, without replenishing either global budget.
         if self.anchor is None or delta:
@@ -325,7 +625,22 @@ class _Settling:
         return False
 
 
-def _validate_evidence(ref, native, evidence):
+def _issued_footings(site, control):
+    if site.walk is None:
+        return (replace(site, issued=True),)
+    base = replace(site, issued=True, walk=replace(site.walk, frontiers=(), frontiers_checked=False))
+    allowed = [base] if control == site.control else []
+    for direction in site.walk.frontiers:
+        if direction.control == control:
+            dx, dz = direction.direction_xz
+            allowed.append(replace(base, dx=dx, dz=dz, walk=replace(
+                base.walk, control=control, observed=None, destination=None,
+                route_only=False, approaches=(),
+            )))
+    return tuple(allowed)
+
+
+def _validate_evidence(ref, native, evidence, control=None):
     _probe(evidence.before, native, _id(ref, "before"), -1)
     _ack(evidence.start, native, _id(ref, "start"), "set_control", evidence.before.seq)
     _ack(evidence.stop, native, _id(ref, "stop"), "clear_controls", evidence.start.seq)
@@ -339,7 +654,7 @@ def _validate_evidence(ref, native, evidence):
         start = evidence.before.snapshot
         if start.footing is not None and (
             probe.snapshot.actor != start.actor
-            or probe.snapshot.footing not in (None, replace(start.footing, issued=True))
+            or probe.snapshot.footing not in (None, *_issued_footings(start.footing, control or start.footing.control))
         ):
             raise MoveHold("adjacent target or actor changed")
         if windows.add(probe, times[index]):
@@ -368,6 +683,7 @@ async def issue_move_dev(
     native_session: str,
     control: str,
     release_ms: int = _PULSE_MS,
+    wait_for_release=None,
 ) -> MoveEvidence:
     if (
         ref.self_id != journal.self_id
@@ -380,26 +696,90 @@ async def issue_move_dev(
         or not native_session
     ):
         raise MoveHold("MOVE request is outside the current attachment")
-    before = await _bounded(transport.probe, _id(ref, "before"))
+    try:
+        before = await _bounded(transport.probe, _id(ref, "before"))
+    except asyncio.CancelledError:
+        raise CancelledBeforeDispatch
     _probe(before, native_session, _id(ref, "before"), -1)
     _tick(before)
     scope = {"step": before} if before.snapshot.footing is not None else {}
-    await joined_io(journal.reserve, ref, native_session, control, **scope)
+    dispatch_phase(ref, "MOVE", "RESERVING", observed=before.seq)
+    await reserve_before_dispatch(joined_io, journal.reserve, journal.discard_unissued,
+                                  ref, native_session, control, **scope)
+    dispatch_phase(ref, "MOVE", "RESERVED", observed=before.seq)
     # Attempt STOP once even if START was dispatched but its ACK was lost.
     # An exception/cancellation leaves the durable reservation unresolved.
+    unissued = False
+    watch_error = None
     try:
-        started = await _bounded(transport.pulse, _id(ref, "start"), control, _PULSE_MS)
+        try:
+            started = await _bounded(transport.pulse, _id(ref, "start"), control, _PULSE_MS)
+            dispatch_phase(ref, "MOVE", "START_REPLY", action_id=_id(ref, "start"),
+                           seq=started.seq, result=started.result,
+                           certainty=started.dispatch, native_reason=(started.error if started.error and
+                               re.fullmatch(r"move_start_[A-Z_]{1,64}", started.error) else
+                               "UNKNOWN" if started.result == "rejected" else None),
+                           before_seq=before.seq)
+            # A rejection without the typed positive proof is still uncertain.
+            if definitely_not_applied(started, native_session, _id(ref, "start"), "set_control", before.seq):
+                # Only a validated same-request NOT_APPLIED reply may carry
+                # the reason; keep exact before-probe proof, not a later frame.
+                reason = started.error.removeprefix("move_start_") if (
+                    isinstance(started.error, str) and started.error.startswith("move_start_")) else None
+                walk = before.snapshot.footing.walk if before.snapshot.footing is not None else None
+                destination = getattr(transport, "destination", None)
+                binding = next((d for d in (*walk.approaches, walk.destination) if d is not None
+                                and d.target == destination), None) if walk is not None else None
+                raise NativeNotApplied("native START refused before mutation", route_reason=reason,
+                                       route_key=binding.route_key if binding is not None else None)
+        except NotDispatched as error:
+            unissued = True
+            dispatch_phase(ref, "MOVE", error.stage, reason=str(error)[:200])
+            await discard_before_dispatch(joined_io, journal.discard_unissued,
+                                           ref, native_session, control, **scope)
+            raise
         _ack(started, native_session, _id(ref, "start"), "set_control", before.seq)
-        # START acknowledges admission, not an elapsed movement opportunity.
-        # The child watchdog is separate; cancellation skips this wait to STOP.
-        # Approach may release earlier, but never extend the native watchdog.
-        await asyncio.sleep(release_ms / 1000)
+        # START acknowledges admission. A continuous destination has its own
+        # bounded Native watchdog; waiting for its result never substitutes for STOP.
+        if wait_for_release is None:
+            await asyncio.sleep(release_ms / 1000)
+        else:
+            try:
+                await wait_for_release()
+            except (TimeoutError, MoveHold) as error:
+                # A drive result is missing, not necessarily the STOP proof.
+                # Continue only through the ordinary exact STOP/readback
+                # path. Transport failure and cancellation still fail closed.
+                watch_error = error
     finally:
-        stopped = await _bounded(transport.stop, _id(ref, "stop"))
+        if not unissued:
+            dispatch_phase(ref, "MOVE", "STOP_REQUEST", action_id=_id(ref, "stop"))
+            stopped = await _bounded(transport.stop, _id(ref, "stop"))
+            dispatch_phase(ref, "MOVE", "STOP_REPLY", action_id=_id(ref, "stop"),
+                           seq=stopped.seq, result=stopped.result,
+                           certainty=stopped.dispatch)
     _ack(stopped, native_session, _id(ref, "stop"), "clear_controls", started.seq)
     stop_ack_ns = monotonic_ns()
     windows = _Settling(before, stop_ack_ns)
     proofs, observed_ns = [], []
+
+    async def retire_unknown(probe, error):
+        release = probe.snapshot.control_release
+        if (release is None or release.action_id != _id(ref, "stop")
+                or release.actor != before.snapshot.actor or probe.snapshot.actor != release.actor):
+            raise error
+        retired, cancelled = await _fenced_io(
+            joined_io, journal.retire_move_after_stop, ref, native_session,
+            control, before, started, stopped, probe,
+        )
+        if retired is not True:
+            raise MoveHold("released MOVE could not be durably retired") from error
+        dispatch_phase(ref, "MOVE", "CONTROL_RELEASED_POSE_UNKNOWN", seq=probe.seq,
+                       reason=str(error)[:200], cancelled=cancelled)
+        return MoveEvidence(before, started, stopped, tuple(proofs), tuple(observed_ns),
+                            stop_ack_ns, cancelled_after_settlement=cancelled,
+                            released_without_pose=True)
+
     async with asyncio.timeout(_SETTLING_NS / 1e9):
         for index in range(_MAX_PROBES):
             probe = await _bounded(transport.probe, _id(ref, f"after:{index}"))
@@ -411,12 +791,27 @@ async def issue_move_dev(
             )
             proofs.append(probe)
             observed_ns.append(monotonic_ns())
-            if windows.add(probe, observed_ns[-1]):
+            if watch_error is not None:
+                return await retire_unknown(probe, watch_error)
+            try:
+                settled = windows.add(probe, observed_ns[-1])
+            except PoseUnsettled as error:
+                # The separate fresh Native control-release observation,
+                # not a STOP ACK alone, can retire this unknown outcome.
+                return await retire_unknown(probe, error)
+            if settled:
                 break
             if index + 1 < _MAX_PROBES:
                 await asyncio.sleep(0.05)
         else:
-            raise MoveHold("MOVE settling observation windows incomplete")
+            # All bounded probes were read but no settled position emerged.
+            # Only the latest correlated positive release is sufficient.
+            if not proofs:
+                raise MoveHold("MOVE settling observation windows incomplete")
+            return await retire_unknown(proofs[-1], MoveHold("MOVE settling observation windows incomplete"))
     proof = MoveEvidence(before, started, stopped, tuple(proofs), tuple(observed_ns), stop_ack_ns)
-    await joined_io(journal.settle, ref, native_session, control, proof)
-    return proof
+    cancelled = await settle_confirmed(joined_io,
+                                       lambda: journal.confirmed_move(ref, native_session, control),
+                                       journal.settle, ref, native_session, control, proof)
+    dispatch_phase(ref, "MOVE", "SETTLED", seq=proof.after[-1].seq, cancelled=cancelled)
+    return replace(proof, cancelled_after_settlement=cancelled)

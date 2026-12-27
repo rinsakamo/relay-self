@@ -77,9 +77,13 @@ class FakeStdin:
     def __init__(self) -> None:
         self.writes: list[bytes] = []
         self.drain_count = 0
+        self.closed = False
 
     def write(self, value: bytes) -> None:
         self.writes.append(value)
+
+    def close(self) -> None:
+        self.closed = True
 
     async def drain(self) -> None:
         self.drain_count += 1
@@ -112,6 +116,59 @@ class FakeProcess:
     def terminate(self) -> None:
         self.terminated = True
         self.returncode = -15
+
+
+def shutdown_ack(seq):
+    return (json.dumps({"type": "shutdown_ack", "seq": seq, "session_id": "session-1"}) + "\n").encode()
+
+
+def terminal_connection_end(seq):
+    return (json.dumps({"type": "connection_end", "seq": seq, "session_id": "session-1",
+                        "reason": "fixture"}) + "\n").encode()
+
+
+class ShutdownProcess(FakeProcess):
+    """The child ACKs only after the request, and reaches EOF only after stdin closes."""
+
+    def __init__(self, lines, ack_seq, *, queued_line=None):
+        super().__init__(lines)
+        initial_read = self.stdout.readline
+        requested = asyncio.Event()
+        write = self.stdin.write
+        ended = False
+
+        def stdin_write(data):
+            write(data)
+            assert [json.loads(row) for row in self.stdin.writes] == [{"type": "shutdown"}]
+            requested.set()
+
+        async def read():
+            nonlocal ended
+            if self.stdout.lines:
+                return await initial_read()
+            if ended:
+                return b""
+            await requested.wait()
+            if queued_line is not None:
+                self.stdout.lines.append(queued_line)
+            self.stdout.lines.append(shutdown_ack(ack_seq))
+            # The terminal row will not be exposed before stdin is closed.
+            return await initial_read()
+
+        self.stdin.write = stdin_write
+
+        async def read_terminal():
+            nonlocal ended
+            if self.stdout.lines:
+                return await initial_read()
+            if self.stdin.closed:
+                if ended:
+                    return b""
+                ended = True
+                return terminal_connection_end(ack_seq + 1)
+            return await read()
+
+        self.stdout.readline = read_terminal
 
 
 def test_launch_uses_target_local_bridge_and_consumes_started_message(
@@ -353,7 +410,7 @@ def test_clean_shutdown_sends_one_shutdown_and_waits(
 ) -> None:
     bridge = tmp_path / "bridge.mjs"
     bridge.write_text("// fixture", encoding="utf-8")
-    process = FakeProcess([started_line()])
+    process = ShutdownProcess([started_line()], 2, queued_line=observation_line())
 
     async def fake_create(*_args, **_kwargs):
         return process
@@ -371,6 +428,7 @@ def test_clean_shutdown_sends_one_shutdown_and_waits(
         assert [json.loads(value) for value in process.stdin.writes] == [
             {"type": "shutdown"}
         ]
+        assert process.stdin.closed
         assert process.wait_count == 1
         assert process.terminated is False
 

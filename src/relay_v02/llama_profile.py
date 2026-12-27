@@ -78,7 +78,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = f"llama-profile-b-only-v3:{THINK_DEV_TOKENS}:{configuration.settings_sha256}"
+    signature = f"llama-profile-b-only-v4:{THINK_DEV_TOKENS}:{configuration.settings_sha256}"
     configuration = replace(configuration, settings_sha256=sha256(signature.encode()).hexdigest())
 
     async def identify(_):

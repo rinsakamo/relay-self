@@ -86,10 +86,11 @@ def test_reader_binding_fault_closes_live_counter_and_never_finishes_save(
             assert not history(session.individual.continuity, "SELECTED", "Execution")
             ends = history(session.individual.continuity, "RUN_ENDED")
             assert [(x["outcome"], x["reason"]) for x in ends] == [
+                (None, "STOPPING_BEFORE_START") if gate == ":before" else
                 ("UNKNOWN", "CANCELLED_AFTER_DISPATCH")
             ]
             assert not session.reflex.running and not listening(session)
-            assert child.process_returncode == 0 and asyncio.all_tasks() == before_tasks
+            assert child.process_returncode == -15 and asyncio.all_tasks() == before_tasks
             with exclusive(root):
                 saved = restore(root)
                 assert saved.generation == 1 and not saved.continuity.history

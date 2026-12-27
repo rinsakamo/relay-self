@@ -73,7 +73,10 @@ def _long_replies(context):
 
 def _case(index, soul, question):
     # No database is opened. Never read an individual's classifications.
-    food = SimpleNamespace(classify=INNATE["mock"].get)
+    food = SimpleNamespace(
+        classify=INNATE["mock"].get,
+        classified=lambda category: tuple(k for k, v in INNATE["mock"].items() if v == category),
+    )
     p = Perception(_id(1), _id(2))
     cap = Capability(p, food)
     cap.operations = frozenset(("EAT", "REST", "MOVE", "CHAT"))

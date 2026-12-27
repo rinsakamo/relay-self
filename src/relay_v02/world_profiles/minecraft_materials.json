@@ -1,0 +1,234 @@
+{
+  "logs": [
+    "oak_log",
+    "spruce_log",
+    "birch_log",
+    "jungle_log",
+    "acacia_log",
+    "dark_oak_log",
+    "mangrove_log",
+    "cherry_log",
+    "pale_oak_log"
+  ],
+  "collectibles": [
+    "wheat",
+    "wheat_seeds",
+    "beetroot_seeds",
+    "stick",
+    "crafting_table",
+    "chest"
+  ],
+  "fixture_products": {
+    "crafting_table": {
+      "menu_kind": "table",
+      "menu_operations": [
+        "TABLE_CRAFT"
+      ]
+    }
+  },
+  "recipes": {
+    "oak_planks": {
+      "material": "oak_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "spruce_planks": {
+      "material": "spruce_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "birch_planks": {
+      "material": "birch_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "jungle_planks": {
+      "material": "jungle_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "acacia_planks": {
+      "material": "acacia_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "dark_oak_planks": {
+      "material": "dark_oak_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "mangrove_planks": {
+      "material": "mangrove_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "cherry_planks": {
+      "material": "cherry_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "pale_oak_planks": {
+      "material": "pale_oak_log",
+      "consumed": 1,
+      "produced": 4
+    },
+    "crafting_table#oak_planks": {
+      "material": "oak_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#oak_planks": {
+      "material": "oak_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#spruce_planks": {
+      "material": "spruce_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#spruce_planks": {
+      "material": "spruce_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#birch_planks": {
+      "material": "birch_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#birch_planks": {
+      "material": "birch_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#jungle_planks": {
+      "material": "jungle_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#jungle_planks": {
+      "material": "jungle_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#acacia_planks": {
+      "material": "acacia_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#acacia_planks": {
+      "material": "acacia_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#dark_oak_planks": {
+      "material": "dark_oak_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#dark_oak_planks": {
+      "material": "dark_oak_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#mangrove_planks": {
+      "material": "mangrove_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#mangrove_planks": {
+      "material": "mangrove_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#cherry_planks": {
+      "material": "cherry_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#cherry_planks": {
+      "material": "cherry_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    },
+    "crafting_table#pale_oak_planks": {
+      "material": "pale_oak_planks",
+      "product": "crafting_table",
+      "consumed": 4,
+      "produced": 1
+    },
+    "stick#pale_oak_planks": {
+      "material": "pale_oak_planks",
+      "product": "stick",
+      "consumed": 2,
+      "produced": 4
+    }
+  },
+  "crops": {
+    "wheat": {
+      "block": "wheat",
+      "seed": "wheat_seeds",
+      "product": "wheat",
+      "maturity": 7
+    },
+    "carrot": {
+      "block": "carrots",
+      "seed": "carrot",
+      "product": "carrot",
+      "maturity": 7
+    },
+    "potato": {
+      "block": "potatoes",
+      "seed": "potato",
+      "product": "potato",
+      "maturity": 7
+    },
+    "beetroot": {
+      "block": "beetroots",
+      "seed": "beetroot_seeds",
+      "product": "beetroot",
+      "maturity": 3
+    }
+  },
+  "hoes": [
+    "wooden_hoe",
+    "stone_hoe",
+    "iron_hoe",
+    "golden_hoe",
+    "diamond_hoe",
+    "netherite_hoe"
+  ],
+  "seed_plants": {
+    "short_grass": "wheat_seeds"
+  },
+  "placements": [
+    "crafting_table",
+    "chest",
+    "oak_planks",
+    "spruce_planks",
+    "birch_planks",
+    "jungle_planks",
+    "acacia_planks",
+    "dark_oak_planks",
+    "mangrove_planks",
+    "cherry_planks",
+    "pale_oak_planks"
+  ]
+}

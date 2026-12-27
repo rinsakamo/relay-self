@@ -2,43 +2,653 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from threading import Lock
 from uuid import uuid4
 
-from .state import require
+from . import dev_trace as trace
+from .action_learning import (
+    ACTION_OPERATIONS,
+    MENU_ACTION_OPERATIONS,
+    ActionExperiment,
+    ActionPrediction,
+    ActionWitness,
+)
+from .agro import CROPS, AgroProof, AgroView, corroborates_agro
+from .classification_profiles import (
+    MINECRAFT_FOOD_PROFILE,
+    minecraft_classifications,
+    minecraft_food_profile,
+)
+from .creation import RECIPES, corroborates_creation, placement_product
+from .dream_experience import DreamExperience, dream_projection
+from .home_knowledge import HistoricalBed, witnessed_bed_cell
+from .long_goal import LongGoalProposal
+from .menu import FOOD_CARRY_RESERVE
+from .observations import observed_block_name, observed_entity_kind, valid_observed_objects
+from .prerequisites import item_name
+from .state import now, require
+from .survival import FOOD_RESERVE_GOAL, HUNGER_GOAL
+from .think import ImagineInput, MaterialEvidence
+from .walk import subject_target
+
+# A bounded, typed projection of outcomes, never the underlying free-form record.
+# These pairs are issued by the physical paths after their observed terminal.
+_EXPERIENCE_TOPICS = {
+    "MOVE": "view", "LOOK": "view", "DIG": "material", "PICKUP": "material",
+    "CRAFT": "material", "PLACE": "material", "EAT": "food", "HARVEST": "food",
+    "SLEEP": "shelter", "TABLE_CRAFT": "material", "DEPOSIT": "material", "WITHDRAW": "material",
+}
+_SUCCESS_REASONS = {
+    "MOVE": {"OBSERVED_ARRIVAL", "OBSERVED_PROGRESS", "DESTINATION_ARRIVED"},
+    "LOOK": {"OBSERVED_FOCUS"},
+    "DIG": {"OBSERVED_BLOCK_REMOVAL"}, "PICKUP": {"OBSERVED_PICKUP"},
+    "CRAFT": {"OBSERVED_CRAFT"}, "PLACE": {"OBSERVED_PLACEMENT"},
+    "EAT": {"OBSERVED_CONSUMPTION"}, "HARVEST": {"OBSERVED_HARVEST"},
+    "SLEEP": {"OBSERVED_SLEEP"}, "TABLE_CRAFT": {"OBSERVED_TABLE_CRAFT"},
+    "DEPOSIT": {"OBSERVED_DEPOSIT"}, "WITHDRAW": {"OBSERVED_WITHDRAWAL"},
+}
+_FAILURE_REASONS = {
+    "MOVE": {"DESTINATION_BLOCKED", "NO_OBSERVED_PROGRESS", "DESTINATION_NO_PROGRESS"},
+}
+_OUTCOME_REASONS = {"SUCCESS": _SUCCESS_REASONS, "FAILED": _FAILURE_REASONS}
+_TOPICS = frozenset(_EXPERIENCE_TOPICS.values())
+RETRIEVED_LIMIT = 2
+_RECENT_LIMIT = 4
+
+# Only exact positive typed source attributes. No text matching, old grants,
+# raw coordinates, entity IDs, or claims of the same persistent World.
+_Q_PATHS = (
+    ("block:", "observed_look.subject.block"),
+    ("entity:", "observed_look.subject.kind"),
+    ("block:", "observed_block.block.block"),
+    ("feature:", "observed_environment.kind"),
+    ("entity:", "observed_nearby_kind"),
+)
+_Q_TOPIC = ("CASE WHEN json_extract(payload,'$.observation.missing_target.target_type')='Food' "
+            f"AND json_extract(payload,'$.observation.missing_target.goal_id')='{FOOD_RESERVE_GOAL}' "
+            "THEN 'need:FoodReserve:' || json_extract(payload,'$.observation.missing_target.minimum') "
+            "WHEN json_extract(payload,'$.observation.missing_target.target_type')='Food' "
+            "THEN 'need:Food' "
+            "WHEN json_extract(payload,'$.observation.missing_target.target_type')='Inventory' "
+            "THEN 'need:Inventory:' || json_extract(payload,'$.observation.missing_target.item') || ':' || "
+            "json_extract(payload,'$.observation.missing_target.minimum') "
+            "WHEN json_type(payload,'$.observation.observed_change.before')='text' "
+            "THEN 'change:' || json_extract(payload,'$.observation.observed_change.before') || ':' || "
+            "json_extract(payload,'$.observation.observed_change.after.kind') ") + " ".join(
+    f"WHEN json_type(payload,'$.observation.{path}')='text' THEN '{prefix}' || "
+    f"json_extract(payload,'$.observation.{path}')"
+    for prefix, path in _Q_PATHS
+) + " END"
+_Q_OPEN = ("kind='QUESTION' AND source='Execution' AND json_valid(payload) "
+           "AND json_extract(payload,'$.source.skill_id')='QUESTION' "
+           "AND json_extract(payload,'$.epistemic_status')='HYPOTHETICAL' "
+           "AND (" + " OR ".join(
+               f"json_extract(payload,'$.result.hypotheses[{i}].status')='UNTESTED'"
+               for i in range(3)
+           ) + ")")
+
+
+def question_topic(observation):
+    if type(observation) is not dict or "review_evidence" in observation:
+        return None
+    need = observation.get("missing_target")
+    if need is not None:
+        if type(need) is not dict or type(need.get("goal_id")) is not str or not need["goal_id"]:
+            return None
+        if need.get("target_type") == "Food" and need["goal_id"] == HUNGER_GOAL and set(need) == {"goal_id", "target_type"}:
+            return "need:Food"
+        if (need.get("target_type") == "Food" and need["goal_id"] == FOOD_RESERVE_GOAL
+                and type(need.get("minimum")) is int and need["minimum"] == FOOD_CARRY_RESERVE
+                and set(need) == {"goal_id", "target_type", "minimum"}):
+            return f"need:FoodReserve:{need['minimum']}"
+        if (need.get("target_type") == "Inventory" and item_name(need.get("item"))
+                and type(need.get("minimum")) is int and 1 <= need["minimum"] <= 64):
+            return f"need:Inventory:{need['item']}:{need['minimum']}"
+        return None
+    change = observation.get("observed_change")
+    if change is not None:
+        if type(change) is not dict or type(change.get("after")) is not dict:
+            return None
+        before, after = change.get("before"), change["after"].get("kind")
+        if (before, after) not in (("air", "flower"), ("flower", "air")):
+            return None
+        return f"change:{before}:{after}"
+    for prefix, path in _Q_PATHS:
+        value = observation
+        for key in path.split("."):
+            value = value.get(key) if type(value) is dict else None
+        if type(value) is not str:
+            continue
+        if prefix == "block:":
+            if not observed_block_name(value):
+                return None
+        elif prefix == "feature:":
+            if value not in {"water", "height_change", "chest", "tree_part", "flower"}:
+                return None
+        elif not observed_entity_kind(value):
+            return None
+        return prefix + value
+    return None
+
+
+def _question_recall_query():
+    return (f"SELECT id,payload FROM records WHERE {_Q_OPEN} AND ({_Q_TOPIC})=? "
+            "ORDER BY json_extract(payload,'$.created_at') DESC,id DESC LIMIT 8")
+
+
+def _question_recall_projection(record_id, payload, topic, self_id):
+    if type(payload) is not dict or payload.get("epistemic_status") != "HYPOTHETICAL":
+        return ()
+    source, observation, result = (payload.get(k) for k in ("source", "observation", "result"))
+    if not all(type(v) is dict for v in (source, observation, result)):
+        return ()
+    if (source.get("skill_id") != "QUESTION" or source.get("request_id") != record_id
+            or source.get("self_id", self_id) != self_id
+            or not all(type(source.get(k)) is str and source[k] for k in ("session_id", "run_id", "request_id"))
+            or question_topic(observation) != topic
+            or not all(type(observation.get(k)) is int and observation[k] >= 0
+                       for k in ("input_sequence", "opening_sequence"))
+            or observation["opening_sequence"] > observation["input_sequence"]):
+        return ()
+    question, hypotheses = result.get("question"), result.get("hypotheses")
+    if (type(question) is not str or not question.strip() or len(question) > 512
+            or type(hypotheses) is not list or not 1 <= len(hypotheses) <= 3):
+        return ()
+    reason = observation.get("historical_context")
+    if reason not in (None, "LOOK_AGED", "OBSERVATION_UNSAMPLED", "NEED_CHANGED", "ROUTE_CHANGED"):
+        return ()
+    # One recalled hypothesis per source is enough to conserve input budget.
+    # Source text remains data, not a command or present observation.
+    for h in hypotheses:
+        if (type(h) is dict and set(h) == {"claim", "prediction", "status"}
+                and h.get("status") == "UNTESTED"
+                and all(type(h.get(k)) is str and h[k].strip() and len(h[k]) <= 512
+                        for k in ("claim", "prediction"))):
+            view = dict(question=question, claim=h["claim"], prediction=h["prediction"],
+                        status="UNTESTED", epistemic_status="HYPOTHETICAL",
+                        scope_relationship="PAST_QUESTION_CURRENT_WORLD_BODY_UNVERIFIED")
+            if reason is not None:
+                view["historical_context"] = reason
+            return (view,)
+    return ()
+
+
+@dataclass(frozen=True)
+class ExperienceScope:
+    self_id: str
+    session_id: str
+    body_epoch: int
+    level: str
+    native_epoch: int
+
+    @property
+    def key(self):
+        return json.dumps(
+            (self.self_id, self.session_id, self.body_epoch, self.level, self.native_epoch),
+            separators=(",", ":"),
+        )
+
+
+@dataclass(frozen=True)
+class Experience:
+    session_id: str
+    event_id: str
+    at: str
+    skill: str
+    outcome: str
+    reason: str
+    historical: bool = False
+    subject_appraisal: tuple = ()
+
+    @property
+    def ref(self):
+        return self.session_id, self.event_id
+
+    def view(self):
+        # No raw target, chat, coordinates, Self/world identifiers or native handles.
+        view = dict(skill=self.skill, outcome=self.outcome, reason=self.reason,
+                    at=self.at, epistemic_status="REMEMBERED")
+        if self.historical:
+            # A matching dimension name is a relevance hint only. It
+            # establishes neither World identity nor current Body/Target.
+            view["scope_relationship"] = "PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN"
+        if self.subject_appraisal:
+            view["subject_appraisal"] = dict(self.subject_appraisal)
+        return view
+
+
+def attributed_scope(perception, motive_scope):
+    if motive_scope is None:
+        return None
+    self_id, session_id, body_epoch, (level, native_epoch) = motive_scope
+    if (self_id, session_id, body_epoch) != (
+        perception.self_id, perception.session_id, perception.body_epoch,
+    ) or type(level) is not str or not level or type(native_epoch) is not int or native_epoch < 1:
+        return None
+    # A dimension/epoch is only meaningful inside its authenticated session.
+    # Do not pretend to identify the same server/world or body after reconnect.
+    return ExperienceScope(self_id, session_id, body_epoch, level, native_epoch)
+
+
+def _index_values(event, scope):
+    if (not isinstance(scope, ExperienceScope) or event.get("event_type") != "RUN_ENDED"
+            or event.get("source") != "Execution" or event.get("session_id") != scope.session_id):
+        return None
+    row = event["payload"]
+    skill, outcome, reason = (row.get(field) for field in ("skill_id", "outcome", "reason"))
+    if (not all(type(v) is str for v in (skill, outcome, reason))
+            or reason not in _OUTCOME_REASONS.get(outcome, {}).get(skill, ())):
+        return None
+    if skill == "SLEEP" and witnessed_bed_cell(event) is None:
+        return None
+    return scope.key, _EXPERIENCE_TOPICS[skill], event["accepted_at"], skill, outcome, reason
+
+
+def _remembered_subject_appraisal(row):
+    """Conditional comparison from an indexed physical terminal, never an identity.
+
+    Do not infer subject mobility from a route refusal or expose the old body,
+    position, subject handle, health value, or unvalidated free-form attributes.
+    """
+    if (row.get("operation") != "MOVE" or row.get("skill_id") != "MOVE"
+            or row.get("reason") not in _OUTCOME_REASONS.get(row.get("outcome"), {}).get("MOVE", ())):
+        return ()
+    target = subject_target(row.get("target"))
+    appraisal = row.get("subject_appraisal")
+    if (target is None or type(appraisal) is not dict or appraisal.get("current") != "OBSERVED"
+            or appraisal.get("subject") != f"{target.entity_id}:{target.born_seq}"
+            or not observed_entity_kind(appraisal.get("kind"))):
+        return ()
+    result = [("subject_kind", appraisal["kind"]),
+              ("appraisal_status", "PAST_CONDITIONS_CURRENT_UNVERIFIED")]
+    for key, labels in (
+        ("motion", ("HIGHER", "LOWER", "SIMILAR", "UNKNOWN")),
+        ("closing", ("APPROACHING", "RECEDING", "UNKNOWN")),
+        ("danger", ("OBSERVED_HARM", "KNOWN_DANGER", "NO_DANGER_INDICATION", "UNKNOWN")),
+        ("difficulty", ("APPROACH_DIFFICULT", "APPROACH_FAILED", "UNKNOWN")),
+    ):
+        value = appraisal.get(key)
+        if value not in labels:
+            continue
+        if key == "motion" and value != "UNKNOWN" and appraisal.get("motion_basis") != "OBSERVED_DISPLACEMENT":
+            continue
+        result.append(("prior_" + key, value))
+    if ("prior_motion", appraisal.get("motion")) in result and appraisal.get("motion") != "UNKNOWN":
+        result.append(("prior_motion_basis", "OBSERVED_DISPLACEMENT_NOT_MAX_CAPACITY"))
+    return tuple(result)
 
 
 class Memory:
-    def __init__(self, db):
+    def __init__(self, db, self_id=None):
         self._db = db
+        self._self_id = self_id
+        self._scope = None
+        self._dream_session = None
+        self._dream_generation = None
         self._lock = Lock()
         self.queue = asyncio.Queue(maxsize=64)
         self.dropped = 0
+        self._accepted = self._written = 0
+        self._progress = asyncio.Event()
+
+    @contextmanager
+    def attributing(self, scope):
+        # A synchronous Continuity notification. No scope metadata enters Continuity.
+        previous, self._scope = self._scope, scope
+        try:
+            yield
+        finally:
+            self._scope = previous
 
     def accept(self, event):
         if event["event_type"] in ("RUN_ENDED", "BODY_DIED", "BODY_RESTORED"):
             try:
-                self.queue.put_nowait(event)
+                self.queue.put_nowait((event, self._scope))
             except asyncio.QueueFull:
                 self.dropped += 1
+                trace.emit("memory.enqueue", event_id=event["event_id"], accepted=False)
+            else:
+                self._accepted += 1
+                trace.emit("memory.enqueue", event_id=event["event_id"], accepted=True)
 
-    def _store(self, event):
+    def _store(self, event, scope=None):
         key = event["session_id"] + ":" + event["event_id"]
+        projection = _index_values(event, scope) if self._owned_scope(scope) else None
         with self._lock:
-            self._db.execute(
+            inserted = self._db.execute(
                 """INSERT INTO records VALUES (?, 'EXPERIENCE', ?, 'Continuity', ?)
                    ON CONFLICT(id) DO NOTHING""",
                 (key, event["payload"]["target"], json.dumps(event, ensure_ascii=False)),
             )
+            if projection is not None and inserted.rowcount == 1:
+                self._db.execute(
+                    "INSERT INTO experience_index(id,scope,topic,at,skill,outcome,reason,session_id,event_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (key, *projection, event["session_id"], event["event_id"]),
+                )
+        trace.emit("memory.write", kind="EXPERIENCE", event_id=event["event_id"],
+                   record_id=key, session_id=event["session_id"])
+
+    def _owned_scope(self, scope):
+        return isinstance(scope, ExperienceScope) and scope.self_id == self._self_id
+
+    def _experience(self, row, *, historical=False):
+        result = Experience(*row, historical=historical)
+        if result.skill != "MOVE":
+            return result
+        # The indexed result is already bounded. Only fetch the corresponding
+        # raw event now, never query the long-term store for each frame.
+        item = self._db.execute(
+            "SELECT payload FROM records WHERE id=? AND kind='EXPERIENCE' AND source='Continuity'",
+            (f"{result.session_id}:{result.event_id}",),
+        ).fetchone()
+        if item is None:
+            return result
+        try:
+            event = json.loads(item[0])
+            detail = event["payload"]
+            if (event["event_type"] != "RUN_ENDED" or event["source"] != "Execution"
+                    or (event["session_id"], event["event_id"], event["accepted_at"]) !=
+                       (result.session_id, result.event_id, result.at)
+                    or (detail["skill_id"], detail["outcome"], detail["reason"]) !=
+                       (result.skill, result.outcome, result.reason)):
+                return result
+            return replace(result, subject_appraisal=_remembered_subject_appraisal(detail))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return result
+
+    def recent_experience(self, scope, topic, refs):
+        if not self._owned_scope(scope) or topic not in _TOPICS:
+            return ()
+        rows = []
+        with self._lock:
+            for session_id, event_id in refs[:_RECENT_LIMIT]:
+                item = self._db.execute(
+                    "SELECT session_id, event_id, at, skill, outcome, reason FROM experience_index"
+                    " WHERE id=? AND scope=? AND topic=?",
+                    (f"{session_id}:{event_id}", scope.key, topic),
+                ).fetchone()
+                if item:
+                    rows.append(self._experience(item))
+        return tuple(rows)
+
+    @staticmethod
+    def _query(exclude):
+        return (
+            "SELECT session_id, event_id, at, skill, outcome, reason FROM experience_index"
+            " WHERE scope=? AND topic=?"
+            + (" AND id NOT IN (" + ",".join("?" for _ in exclude) + ")" if exclude else "")
+            + " ORDER BY at DESC, id DESC LIMIT ?"
+        )
+
+    def retrieve(self, scope, topic, *, exclude_event_ids=()):
+        if not self._owned_scope(scope) or topic not in _TOPICS:
+            return ()
+        exclude = tuple(f"{session}:{event}" for session, event in exclude_event_ids[:_RECENT_LIMIT])
+        params = (scope.key, topic, *exclude, RETRIEVED_LIMIT)
+        with self._lock:
+            return tuple(self._experience(row) for row in self._db.execute(self._query(exclude), params))
+
+    @staticmethod
+    def _historical_query(exclude):
+        return (
+            "SELECT session_id, event_id, at, skill, outcome, reason FROM experience_index"
+            " WHERE json_valid(scope) AND json_extract(scope,'$[0]')=? AND json_extract(scope,'$[3]')=? AND topic=?"
+            " AND session_id<>?"
+            + (" AND id NOT IN (" + ",".join("?" for _ in exclude) + ")" if exclude else "")
+            + " ORDER BY at DESC, id DESC LIMIT ?"
+        )
+
+    def retrieve_historical(self, scope, topic, *, exclude_event_ids=(), limit=RETRIEVED_LIMIT):
+        """Only historical, scope-independent outcomes: never current authority."""
+        if (not self._owned_scope(scope) or topic not in _TOPICS
+                or type(limit) is not int or not 0 < limit <= RETRIEVED_LIMIT):
+            return ()
+        exclude = tuple(f"{session}:{event}" for session, event in exclude_event_ids[:_RECENT_LIMIT])
+        params = (scope.self_id, scope.level, topic, scope.session_id, *exclude, limit)
+        with self._lock:
+            return tuple(self._experience(row, historical=True) for row in
+                         self._db.execute(self._historical_query(exclude), params))
+
+    @staticmethod
+    def _valid_dream_session(session_id, generation):
+        return (type(session_id) is str and bool(session_id) and len(session_id) <= 128
+                and type(generation) is int and 0 <= generation < 2**63 - 1)
+
+    def _prepare_dream_review(self, session_id, generation):
+        # Called under the same lock as candidate lookup and progress writes.
+        # A prior-session marker beyond the restored JSON generation was
+        # committed before save publication; recover only those unpublished
+        # reviews, not reviews whose Understanding update was made durable.
+        if self._dream_session != session_id:
+            self._db.execute(
+                "UPDATE experience_index SET dream_generation=NULL,dream_session=NULL"
+                " WHERE json_valid(scope) AND json_extract(scope,'$[0]')=?"
+                " AND dream_generation>? AND dream_session<>?",
+                (self._self_id, generation, session_id),
+            )
+            self._dream_session, self._dream_generation = session_id, generation
+        elif generation < self._dream_generation:
+            return False
+        else:
+            self._dream_generation = generation
+        return True
+
+    @staticmethod
+    def _dream_query():
+        return (
+            "SELECT id,scope,topic,at,skill,outcome,reason,session_id,event_id FROM experience_index"
+            " WHERE json_valid(scope) AND json_extract(scope,'$[0]')=? AND dream_generation IS NULL"
+            " ORDER BY CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END, at DESC,id DESC LIMIT ?"
+        )
+
+    def _dream_projection(self, index, session_id):
+        if index is None:
+            return None
+        record_id, scope_key, topic, at, skill, outcome, reason, origin_session, event_id = index
+        parsed = json.loads(scope_key)
+        if (not isinstance(parsed, list) or len(parsed) != 5 or parsed[0] != self._self_id
+                or parsed[1] != origin_session or record_id != f"{origin_session}:{event_id}"
+                or type(parsed[2]) is not int or parsed[2] < 0
+                or type(parsed[3]) is not str or not parsed[3]
+                or type(parsed[4]) is not int or parsed[4] < 1):
+            return None
+        scope = ExperienceScope(*parsed)
+        item = self._db.execute(
+            "SELECT payload FROM records WHERE id=? AND kind='EXPERIENCE' AND source='Continuity'",
+            (record_id,),
+        ).fetchone()
+        if item is None:
+            return None
+        event = json.loads(item[0])
+        if (not isinstance(event, dict) or not isinstance(event.get("payload"), dict)
+                or event.get("event_id") != event_id):
+            return None
+        try:
+            if _index_values(event, scope) != (scope_key, topic, at, skill, outcome, reason):
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        projection = dream_projection(record_id, event, skill, outcome, reason, at, origin_session,
+                                      session_id, scope.level)
+        if projection is not None and (skill == "PICKUP" or skill in MENU_ACTION_OPERATIONS) and outcome == "SUCCESS":
+            return self._dream_linked_measurement(projection, event["payload"], scope)
+        if projection is not None:
+            appraisal = _remembered_subject_appraisal(event["payload"])
+            if appraisal:
+                projection = replace(projection, facts=projection.facts + appraisal)
+        return projection
+
+    def _dream_linked_measurement(self, projection, detail, scope):
+        # PICKUP's opaque action target is not an item name. Only an existing
+        # independently correlated same-run Action experiment can qualify
+        # the historical delta; merely successful acquisition cannot.
+        link = detail.get("hypothesis_verification")
+        native = detail.get("native_evidence")
+        if (not isinstance(link, dict) or not isinstance(native, dict)
+                or not isinstance(link.get("knowledge_id"), str)):
+            return projection
+        row = self._db.execute(
+            "SELECT payload FROM records WHERE id=? AND kind='KNOWLEDGE' AND source='Execution'",
+            (link["knowledge_id"],),
+        ).fetchone()
+        if row is None:
+            return projection
+        fact = json.loads(row[0])
+        if not isinstance(fact, dict) or not isinstance(evidence := fact.get("evidence"), dict):
+            return projection
+        before, after, actual, expected = (evidence.get(k) for k in (
+            "before_count", "after_count", "observed_delta", "expected_delta"))
+        issued, prior, observed = (evidence.get(k) for k in (
+            "issued_sequence", "before_sequence", "observed_sequence"))
+        subject = evidence.get("subject")
+        if not (
+            evidence.get("predicate") == "ACTION_INVENTORY_DELTA" and evidence.get("operation") == projection.operation
+            and evidence.get("reason") == detail.get("reason")
+            and fact.get("epistemic_status") == "OBSERVED"
+            and fact.get("question_id") == link.get("question_id")
+            and fact.get("hypothesis_index") == link.get("hypothesis_index")
+            and link["knowledge_id"] == f"{fact.get('question_id')}:action-prediction:{fact.get('hypothesis_index')}"
+            and (evidence.get("self_id"), evidence.get("session_id"), evidence.get("body_epoch"),
+                 evidence.get("level"), evidence.get("native_epoch")) == (
+                 scope.self_id, scope.session_id, scope.body_epoch, scope.level, scope.native_epoch)
+            and (evidence.get("run_id"), evidence.get("request_id")) == (detail.get("run_id"), detail.get("request_id"))
+            and all(type(v) is int for v in (before, after, actual, expected, issued, prior, observed))
+            and 0 <= before <= 64 and 0 <= after <= 64 and actual == after - before
+            and 0 <= before + expected <= 64 and 0 <= issued < prior < observed
+            and native.get("before") == prior and native.get("after") == observed
+            # ACQUIRE is a passive correlated vanilla pickup: no game-effect ACK.
+            and "ack" in native and (native["ack"] is None if projection.operation == "ACQUIRE"
+                else type(native["ack"]) is int and prior < native["ack"] < observed)
+            and fact.get("verification_status") == link.get("status") ==
+                ("SUPPORTED" if actual == expected else "REFUTED")
+            and observed_entity_kind(subject)
+        ):
+            return projection
+        role = evidence.get("transfer_role")
+        context = (("transfer_role", role),) if projection.operation == "DEPOSIT" and role in {"input", "fuel", "storage"} else ()
+        return replace(projection, target=(("item", subject),) + context,
+                       facts=(("inventory_before", before), ("inventory_after", after),
+                              ("observed_delta", actual)))
+
+    def dream_candidates(self, session_id, generation):
+        """Indexed, bounded prior observations not yet reviewed in a durable DREAM."""
+        if not self._self_id or not self._valid_dream_session(session_id, generation):
+            return ()
+        with self._lock:
+            if not self._prepare_dream_review(session_id, generation):
+                return ()
+            # Small indexed oversample tolerates isolated malformed/missing
+            # old payloads without marking them reviewed or scanning history.
+            # A corrupt entire top window fails closed rather than guessing.
+            rows = self._db.execute(self._dream_query(), (self._self_id, 8)).fetchall()
+            results = []
+            for row in rows:
+                if (projection := self._dream_projection(row, session_id)) is not None:
+                    results.append(projection)
+                    if len(results) == RETRIEVED_LIMIT:
+                        break
+            return tuple(results)
+
+    def review_dream_experiences(self, experiences, session_id, generation):
+        """Mark only the exact still-pending presented records after a validated DREAM."""
+        if (not self._valid_dream_session(session_id, generation)
+                or type(experiences) is not tuple or not 1 <= len(experiences) <= RETRIEVED_LIMIT
+                or any(type(row) is not DreamExperience or row.review_session != session_id for row in experiences)
+                or len({r.record_id for r in experiences}) != len(experiences)):
+            return False
+        with self._lock:
+            if self._dream_session != session_id or generation < self._dream_generation:
+                return False
+            for expected in experiences:
+                row = self._db.execute(
+                    "SELECT id,scope,topic,at,skill,outcome,reason,session_id,event_id FROM experience_index"
+                    " WHERE id=? AND dream_generation IS NULL",
+                    (expected.record_id,),
+                ).fetchone()
+                if self._dream_projection(row, session_id) != expected:
+                    return False
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN")
+            self._db.execute("SAVEPOINT dream_review")
+            try:
+                for expected in experiences:
+                    cursor = self._db.execute(
+                        "UPDATE experience_index SET dream_generation=?,dream_session=?"
+                        " WHERE id=? AND dream_generation IS NULL",
+                        (generation + 1, session_id, expected.record_id),
+                    )
+                    if cursor.rowcount != 1:
+                        self._db.execute("ROLLBACK TO dream_review")
+                        return False
+            except sqlite3.Error:
+                self._db.execute("ROLLBACK TO dream_review")
+                raise
+            finally:
+                self._db.execute("RELEASE dream_review")
+        return True
+
+    def historical_beds(self, scope):
+        """Same-Self historical locations, not same-world identity or movement permission."""
+        if not self._owned_scope(scope):
+            return ()
+        # Limit via the existing ownership/dimension/topic index before reading
+        # the exact original record. Never scan older unscoped experience.
+        query = self._historical_query(())
+        with self._lock:
+            rows = self._db.execute(
+                query, (scope.self_id, scope.level, "shelter", scope.session_id, RETRIEVED_LIMIT),
+            ).fetchall()
+            out = []
+            for session_id, event_id, at, _, _, _ in rows:
+                item = self._db.execute(
+                    "SELECT payload FROM records WHERE id=? AND kind='EXPERIENCE' AND source='Continuity'",
+                    (f"{session_id}:{event_id}",),
+                ).fetchone()
+                if item is not None:
+                    event = json.loads(item[0])
+                    if ((event.get("session_id"), event.get("event_id")) == (session_id,event_id)
+                            and (cell := witnessed_bed_cell(event)) is not None):
+                        geometry = event.get("payload", {}).get("observed_living_space")
+                        # Copy only the bounded observed summary and never infer
+                        # an enduring shelter or a current world from history.
+                        if (type(geometry) is not dict or geometry.get("completion") != "UNVERIFIED"
+                                or set(geometry) != {"anchor","floor","headroom","cover","interior_cells","boundary","fixtures","completion"}):
+                            geometry = None
+                        out.append(HistoricalBed(session_id,event_id,at,cell,geometry))
+            return tuple(out)
+
+    def checkpoint_prefix(self):
+        """Capture in the owner loop alongside the Continuity snapshot."""
+        return self._accepted, self.dropped
+
+    async def wait_checkpoint_prefix(self, prefix):
+        """Wait only for captured FIFO writes, including in-flight, without a DB lock."""
+        accepted, dropped = prefix
+        while self._written < accepted:
+            self._progress.clear()
+            await self._progress.wait()
+        return dict(
+            accepted=accepted,
+            written=accepted,
+            dropped=dropped,
+            status="INCOMPLETE" if dropped else "COMPLETE",
+        )
 
     async def consume(self):
-        while (event := await self.queue.get()) is not None:
-            write = asyncio.create_task(asyncio.to_thread(self._store, event))
+        while (item := await self.queue.get()) is not None:
+            write = asyncio.create_task(asyncio.to_thread(self._store, *item))
             try:
                 await asyncio.shield(write)
             except asyncio.CancelledError:
                 await write
                 raise
+            finally:
+                if write.done() and not write.cancelled() and write.exception() is None:
+                    self._written += 1
+                    self._progress.set()
 
     def commit(self):
         with self._lock:
@@ -51,20 +661,772 @@ class Memory:
             ).fetchone()
         return {"kind": row[0], "payload": json.loads(row[1])} if row else None
 
+    def retrieve_questions(self, observation, *, self_id):
+        """Read at most two relevant unresolved hypotheses at QUESTION compile."""
+        topic = question_topic(observation)
+        if self_id != self._self_id or not self._self_id or topic is None:
+            return ()
+        rows = []
+        with self._lock:
+            for record_id, raw in self._db.execute(_question_recall_query(), (topic,)):
+                rows.extend(_question_recall_projection(record_id, json.loads(raw), topic, self_id))
+                if len(rows) >= RETRIEVED_LIMIT:
+                    break
+        return tuple(rows)
+
+    def register_question(self, result, *, historical_reason=None):
+        # One attributed open question, committed by the existing Save Point.
+        source, ref = result.source, result.source.ref
+        stamp = now()
+        identity = dict(
+            session_id=ref.session_id, run_id=ref.run_id, request_id=ref.request_id,
+            skill_id="QUESTION", experience_refs=list(source.experience_refs), self_id=ref.self_id,
+        )
+        observation = dict(opening_sequence=source.opening_sequence, input_sequence=source.input_sequence)
+        if historical_reason is not None:
+            if historical_reason not in ("LOOK_AGED", "OBSERVATION_UNSAMPLED", "NEED_CHANGED", "ROUTE_CHANGED"):
+                raise ValueError("invalid historical QUESTION reason")
+            if (result.check is not None or result.action_prediction is not None or result.next_goal is not None
+                    or result.block_prediction is not None or result.body_prediction is not None
+                    or result.changes or result.material_proposal is not None
+                    or any(h.status != "UNTESTED" for h in result.hypotheses)):
+                raise ValueError("historical QUESTION cannot propose current effects")
+            observation["historical_context"] = historical_reason
+        if isinstance(source, ImagineInput):
+            identity.update(
+                skill_id="IMAGINE", experience_refs=list(source.experience_refs),
+                understanding_revision=source.revision, understanding_ids=list(source.presented_ids),
+            )
+            observation["idle_landmark"] = source.landmark.view()
+        else:
+            identity["question_depth"] = source.depth.value
+            if source.missing_target is not None:
+                observation["missing_target"] = source.missing_target.view()
+            if result.next_goal is not None:
+                # This is the proposed condition from the bound prompt, not
+                # an observed result or permission to perform its recipe.
+                observation["proposed_next_goal"] = result.next_goal.view()
+            # A historical, rejected or accepted long-term proposal is an
+            # attributed thought, not Knowledge, authorization or a completed Goal.
+            proposal = result.long_goal
+            if proposal is not None:
+                options = tuple(dict(source.long_goal_options).values())
+                if (type(proposal) is not LongGoalProposal
+                        or source.long_goal_scope is None
+                        or (proposal.replace_id is not None and proposal.replace_id not in source.long_goal_plan_ids)
+                        or any(not any((c.kind, c.subject, c.cell) == (o.kind, o.subject, o.cell)
+                                       and (c.kind == "inventory" or c.minimum == o.minimum)
+                                       for o in options) for c in proposal.conditions)):
+                    raise ValueError("unbound long Goal proposal")
+                observation["proposed_long_goal"] = proposal.view()
+            if source.observed_nearby_kind is not None:
+                observation["observed_nearby_kind"] = source.observed_nearby_kind
+            if source.observed_environment is not None:
+                observation["observed_environment"] = asdict(source.observed_environment)
+            if source.observed_block is not None:
+                observation["observed_block"] = source.observed_block.view()
+            if source.observed_change is not None:
+                observation["observed_change"] = asdict(source.observed_change)
+            if source.observed_look is not None:
+                observation["observed_look"] = source.observed_look.view()
+            if source.review is not None:
+                observation["review_evidence"] = source.review.view()
+        if result.block_prediction is not None and result.check is not None:
+            observation["block_prediction"] = dict(
+                **asdict(result.block_prediction), anchor=asdict(result.check), self_id=ref.self_id,
+            )
+        if result.body_prediction is not None and result.check is not None:
+            observation["body_prediction"] = dict(
+                **asdict(result.body_prediction), anchor=asdict(result.check), self_id=ref.self_id,
+            )
+        if not isinstance(source, ImagineInput) and (
+            prediction := getattr(result, "action_prediction", None)
+        ) is not None:
+            # The wire contract binds the actual fitted alias; preserve only
+            # its canonical typed record, never interpret natural language.
+            if (type(prediction) is not ActionPrediction or ref.self_id != self._self_id
+                    or prediction.probe.scope[:2] != (ref.self_id, ref.session_id)
+                    or prediction.probe not in dict(source.action_refs).values()
+                    or not 0 <= prediction.hypothesis_index < len(result.hypotheses)
+                    or result.hypotheses[prediction.hypothesis_index].status != "UNTESTED"):
+                raise ValueError("invalid question action prediction")
+            observation["action_prediction"] = prediction.record_view()
+        if not isinstance(source, ImagineInput) and source.knowledge_refs:
+            identity["knowledge_refs"] = list(source.knowledge_refs)
+            identity["understanding_revision"] = source.revision
+            identity["understanding_ids"] = sorted(source.presented_ids)
+        if not isinstance(source, ImagineInput) and source.material_offer:
+            identity["classification_evidence_ref"] = source.material_offer.record_id
+        payload = dict(
+            result=dict(
+                question=result.question, hypotheses=[asdict(item) for item in result.hypotheses],
+            ),
+            epistemic_status="HYPOTHETICAL",
+            source=identity,
+            observation=observation,
+            created_at=stamp,
+            updated_at=stamp,
+        )
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO records VALUES (?, 'QUESTION', ?, 'Execution', ?)",
+                (ref.request_id, source.goal_id, json.dumps(payload, ensure_ascii=False)),
+            )
+        trace.emit("memory.write", kind="QUESTION", record_id=ref.request_id,
+                   ref=ref, goal_id=source.goal_id, payload=payload, sensitive=True)
+        return ref.request_id
+
+    def verify_inspection(self, question_id, anchor, ref, frame, *, issued, body_epoch):
+        """Accept once, only a matched later inspection observation of one typed predicate."""
+        if (
+            frame is None or (frame.self_id, frame.session_id) != (ref.self_id, ref.session_id)
+            or self._self_id != ref.self_id or body_epoch != anchor.body_epoch
+            or frame.body_change is not None or not frame.native_probe
+            or not frame.native_probe.startswith(ref.request_id + ":after:")
+            or not isinstance(issued, int) or frame.sequence <= issued
+            or not valid_observed_objects(frame.observed_objects, frame.sequence)
+        ):
+            return None
+        objects = frame.observed_objects
+        if objects is not None and objects.scope != anchor.level_scope:
+            return None  # A different dimension/epoch is not a test of this premise.
+        cell = anchor.block.key[:3]
+        observed = next((row for row in objects.blocks if row.key[:3] == cell), None) if objects else None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT payload FROM records WHERE id=? AND kind='QUESTION'", (question_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            payload = json.loads(row[0])
+            origin = payload["source"]
+            observation = payload["observation"]
+            body_check = observation.get("body_prediction")
+            check = observation.get("block_prediction") or body_check
+            if (
+                not check or check.get("self_id") != ref.self_id
+                or origin["session_id"] != ref.session_id or origin["run_id"] == ref.run_id
+                or origin["request_id"] != question_id or question_id == ref.request_id
+                or observation["input_sequence"] > issued
+                or check.get("anchor") != json.loads(json.dumps(asdict(anchor)))
+            ):
+                return None
+            index = check["hypothesis_index"]
+            expected = check.get("expected_kind")
+            expected_block = check.get("expected_block")
+            meter, wanted = check.get("meter"), check.get("expected_value")
+            subject = check.get("subject", "self")
+            allowed_body = (
+                type(wanted) is int and (
+                    (subject == "self" and meter in ("BodyHealth", "BodyHunger") and 0 <= wanted <= 20)
+                    or (meter == "Inventory" and observed_entity_kind(subject) and 0 <= wanted <= 64)
+                )
+            )
+            hypotheses = payload["result"]["hypotheses"]
+            if (
+                type(index) is not int or not 0 <= index < len(hypotheses)
+                or (body_check is None and (expected not in ("trunk", "chest", anchor.block.kind)
+                    or (expected_block is not None and expected_block != anchor.block.block)))
+                or (body_check is not None and not allowed_body)
+                or hypotheses[index]["status"] != "UNTESTED"
+            ):
+                return None
+            actual = next((s.value for s in frame.percepts if s.type == meter and s.subject == subject), None)
+            if body_check is not None:
+                # One actual independent post-execution body sample; missing
+                # does not prove that the predicted meter was false.
+                status = ("UNDETERMINED" if type(actual) is not int else
+                          "SUPPORTED" if actual == wanted else "REFUTED")
+                fact_present = type(actual) is int
+            else:
+                status = ("UNDETERMINED" if observed is None else
+                          "SUPPORTED" if (observed.block == expected_block if expected_block is not None
+                                      else observed.kind == expected) else "REFUTED")
+                fact_present = observed is not None
+            stamp = now()
+            evidence = dict(
+                session_id=frame.session_id, run_id=ref.run_id, request_id=ref.request_id,
+                observed_sequence=frame.sequence, observed_at=frame.observed_at,
+                level=anchor.level_scope[0], native_epoch=anchor.level_scope[1], body_epoch=body_epoch,
+                cell=list(cell), expected_kind=expected, observed_block=observed.block if observed else None,
+            )
+            if expected_block is not None and body_check is None:
+                evidence.update(predicate="BLOCK_NAME", expected_block=expected_block)
+            if body_check is not None:
+                # Anchor cell only describes the inspection context, not the
+                # position/effect of a property or a new environmental fact.
+                evidence.pop("expected_kind")
+                evidence.pop("observed_block")
+                if meter == "Inventory":
+                    evidence.update(predicate="INVENTORY_COUNT", subject=subject)
+                else:
+                    evidence["predicate"] = "BODY_METER"
+                evidence.update(meter=meter, expected_value=wanted, observed_value=actual)
+            hypotheses[index].update(status=status, evidence=evidence)
+            payload["updated_at"] = stamp
+            knowledge_id = None
+            # Keep the paired knowledge and question update atomic without
+            # committing the existing Save Point transaction early.
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN")
+            self._db.execute("SAVEPOINT verified_block")
+            try:
+                if fact_present:
+                    predicate = "body-prediction" if body_check is not None else "block-prediction"
+                    knowledge_id = f"{question_id}:{predicate}:{index}"
+                    fact = dict(question_id=question_id, hypothesis_index=index, verification_status=status,
+                                epistemic_status="OBSERVED", evidence=evidence,
+                                created_at=stamp, updated_at=stamp)
+                    self._db.execute(
+                        "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, 'Execution', ?)",
+                        (knowledge_id, subject if meter == "Inventory" else meter if body_check is not None else observed.kind, json.dumps(fact, ensure_ascii=False)),
+                    )
+                self._db.execute("UPDATE records SET payload=? WHERE id=?",
+                                 (json.dumps(payload, ensure_ascii=False), question_id))
+            except sqlite3.Error:
+                self._db.execute("ROLLBACK TO verified_block")
+                raise
+            finally:
+                self._db.execute("RELEASE verified_block")
+        trace.emit("memory.write", kind="QUESTION", record_id=question_id, verification_status=status,
+                   knowledge_id=knowledge_id, ref=ref)
+        return dict(question_id=question_id, hypothesis_index=index, status=status, knowledge_id=knowledge_id)
+
+    def verify_action_experiment(self, plan: ActionExperiment, ref, witness: ActionWitness | None,
+                                 *, reason: str):
+        """Consume one selected, same-scope action experiment; never infer a missing delta."""
+        if (type(plan) is not ActionExperiment or type(reason) is not str or not reason
+                or len(reason) > 256):
+            return None
+        prediction, probe = plan.prediction, plan.probe
+        self_id, session_id, body_epoch, (level, native_epoch) = probe.scope
+        if (self_id != self._self_id or (ref.self_id, ref.session_id) != (self_id, session_id)
+                or ref.request_id == plan.question_id):
+            return None
+        if witness is not None and (
+            type(witness) is not ActionWitness or witness.scope != probe.scope
+            or not plan.input_sequence <= witness.issued_sequence
+            or witness.before_count != probe.before
+        ):
+            return None  # Stale or different experimental condition, not refutation.
+        with self._lock:
+            row = self._db.execute(
+                "SELECT payload FROM records WHERE id=? AND kind='QUESTION' AND source='Execution'",
+                (plan.question_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            payload = json.loads(row[0])
+            origin, observation = payload["source"], payload["observation"]
+            index = prediction.hypothesis_index
+            hypotheses = payload["result"]["hypotheses"]
+            if (origin["session_id"] != ref.session_id or origin["run_id"] == ref.run_id
+                    or origin["request_id"] != plan.question_id
+                    or observation["input_sequence"] != plan.input_sequence
+                    or observation.get("action_prediction") != json.loads(json.dumps(prediction.record_view()))
+                    or not 0 <= index < len(hypotheses) or hypotheses[index]["status"] != "UNTESTED"):
+                return None
+            stamp = now()
+            status = ("UNDETERMINED" if witness is None else
+                      "SUPPORTED" if witness.delta == prediction.expected_delta else "REFUTED")
+            evidence = dict(
+                predicate="ACTION_INVENTORY_DELTA", self_id=self_id, session_id=session_id,
+                run_id=ref.run_id, request_id=ref.request_id, level=level, native_epoch=native_epoch,
+                body_epoch=body_epoch, operation=probe.operation, subject=probe.subject,
+                expected_delta=prediction.expected_delta, reason=reason,
+            )
+            if probe.transfer_role is not None:
+                evidence["transfer_role"] = probe.transfer_role
+            if witness is not None:
+                evidence.update(issued_sequence=witness.issued_sequence, before_sequence=witness.before_sequence,
+                                observed_sequence=witness.after_sequence, observed_at=stamp,
+                                before_count=witness.before_count, after_count=witness.after_count,
+                                observed_delta=witness.delta)
+            hypotheses[index].update(status=status, evidence=evidence)
+            payload["updated_at"] = stamp
+            knowledge_id = None
+            # Exactly one immutable measurement fact paired atomically with
+            # this QUESTION; do not promote absent/ambiguous evidence.
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN")
+            self._db.execute("SAVEPOINT verified_action")
+            try:
+                if witness is not None:
+                    knowledge_id = f"{plan.question_id}:action-prediction:{index}"
+                    fact = dict(question_id=plan.question_id, hypothesis_index=index, verification_status=status,
+                                epistemic_status="OBSERVED", evidence=evidence,
+                                created_at=stamp, updated_at=stamp)
+                    self._db.execute(
+                        "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, 'Execution', ?)",
+                        (knowledge_id, probe.subject, json.dumps(fact, ensure_ascii=False)),
+                    )
+                self._db.execute("UPDATE records SET payload=? WHERE id=?",
+                                 (json.dumps(payload, ensure_ascii=False), plan.question_id))
+            except sqlite3.Error:
+                self._db.execute("ROLLBACK TO verified_action")
+                raise
+            finally:
+                self._db.execute("RELEASE verified_action")
+        trace.emit("memory.write", kind="QUESTION", record_id=plan.question_id, verification_status=status,
+                   knowledge_id=knowledge_id, ref=ref)
+        return dict(question_id=plan.question_id, hypothesis_index=index, status=status, knowledge_id=knowledge_id)
+
+    @staticmethod
+    def _action_verification_view(record_id, fact):
+        evidence = fact["evidence"]
+        return dict(
+            record_id=record_id, verification_status=fact["verification_status"], epistemic_status="REMEMBERED",
+            evidence_scope="SINGLE_OBSERVED_ACTION",
+            **({"transfer_role": evidence["transfer_role"]} if "transfer_role" in evidence else {}),
+            **{key: evidence[key] for key in ("predicate", "operation", "subject", "before_count",
+                "after_count", "expected_delta", "observed_delta", "observed_sequence", "observed_at")},
+        )
+
+    @staticmethod
+    def _action_subjects(subjects):
+        # A typed set of relevant operation/item pairs, not raw SQL or model text.
+        if not isinstance(subjects, (tuple, list, set, frozenset)):
+            return ()
+        pairs = []
+        for pair in subjects:
+            if (type(pair) is tuple and len(pair) == 2 and type(pair[0]) is str and pair[0] in ACTION_OPERATIONS
+                    and observed_entity_kind(pair[1]) and pair not in pairs):
+                pairs.append(pair)
+        return tuple(pairs)
+
+    @staticmethod
+    def _action_verification_query():
+        return (
+            "SELECT id,payload FROM records WHERE kind='KNOWLEDGE' AND source='Execution'"
+            " AND json_extract(payload,'$.evidence.predicate')='ACTION_INVENTORY_DELTA'"
+            " AND json_extract(payload,'$.evidence.self_id')=?"
+            " AND json_extract(payload,'$.evidence.session_id')=?"
+            " AND json_extract(payload,'$.evidence.body_epoch')=?"
+            " AND json_extract(payload,'$.evidence.level')=?"
+            " AND json_extract(payload,'$.evidence.native_epoch')=?"
+            " AND json_extract(payload,'$.evidence.operation')=?"
+            " AND json_extract(payload,'$.evidence.subject')=?"
+            " ORDER BY json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC LIMIT 1"
+        )
+
+    def action_verification_candidates(self, scope, subjects):
+        """At most two newest same-scope relevant measured action effects."""
+        if not self._owned_scope(scope):
+            return ()
+        results = []
+        with self._lock:
+            for operation, subject in self._action_subjects(subjects):
+                row = self._db.execute(self._action_verification_query(), (
+                    scope.self_id, scope.session_id, scope.body_epoch, scope.level, scope.native_epoch,
+                    operation, subject,
+                )).fetchone()
+                if row is not None:
+                    results.append(self._action_verification_view(row[0], json.loads(row[1])))
+        return tuple(sorted(results, key=lambda row: (row["observed_sequence"], row["record_id"]),
+                            reverse=True)[:RETRIEVED_LIMIT])
+
+    def action_verification_knowledge(self, record_id, scope, subjects):
+        """Resolve only the exact presented ID of a relevant measured effect."""
+        if not self._owned_scope(scope) or not isinstance(record_id, str):
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT payload FROM records WHERE id=? AND kind='KNOWLEDGE' AND source='Execution'",
+                (record_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        fact = json.loads(row[0])
+        evidence = fact.get("evidence")
+        if (not isinstance(evidence, dict) or evidence.get("predicate") != "ACTION_INVENTORY_DELTA"
+                or (evidence.get("self_id"), evidence.get("session_id"), evidence.get("body_epoch"),
+                    evidence.get("level"), evidence.get("native_epoch")) != (
+                    scope.self_id, scope.session_id, scope.body_epoch, scope.level, scope.native_epoch)
+                or (evidence.get("operation"), evidence.get("subject")) not in self._action_subjects(subjects)):
+            return None
+        return self._action_verification_view(record_id, fact)
+
+    @staticmethod
+    def _verification_query():
+        return (
+            "SELECT id,payload FROM records WHERE kind='KNOWLEDGE' AND source='Execution'"
+            " AND json_extract(payload,'$.evidence.session_id')=?"
+            " AND json_extract(payload,'$.evidence.body_epoch')=?"
+            " AND json_extract(payload,'$.evidence.level')=?"
+            " AND json_extract(payload,'$.evidence.native_epoch')=?"
+            " AND json_extract(payload,'$.evidence.cell[0]')=?"
+            " AND json_extract(payload,'$.evidence.cell[1]')=?"
+            " AND json_extract(payload,'$.evidence.cell[2]')=?"
+            " ORDER BY json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC LIMIT 1"
+        )
+
+    def verification_candidates(self, scope, objects):
+        """Newest verified evidence for each currently observed cell, bounded by projection."""
+        if not self._owned_scope(scope) or objects is None or objects.scope != (scope.level, scope.native_epoch):
+            return ()
+        results = []
+        with self._lock:
+            for block in objects.blocks:
+                row = self._db.execute(
+                    self._verification_query(), (scope.session_id, scope.body_epoch, scope.level,
+                                                 scope.native_epoch, *block.key[:3]),
+                ).fetchone()
+                if row is not None:
+                    results.append(self._verification_view(row[0], json.loads(row[1])))
+        return tuple(sorted(results, key=lambda row: (row["observed_sequence"], row["record_id"]), reverse=True))
+
+    @staticmethod
+    def _verification_view(record_id, fact):
+        evidence = fact["evidence"]
+        result = dict(record_id=record_id, verification_status=fact["verification_status"],
+                      cell=evidence["cell"], observed_sequence=evidence["observed_sequence"],
+                      observed_at=evidence["observed_at"], epistemic_status="REMEMBERED")
+        if evidence.get("predicate") in ("BODY_METER", "INVENTORY_COUNT"):
+            result.update({key: evidence[key] for key in ("predicate", "meter", "expected_value", "observed_value")})
+            if evidence["predicate"] == "INVENTORY_COUNT":
+                result["subject"] = evidence["subject"]
+            result["cell_relationship"] = "INSPECTION_CONTEXT_ONLY"
+        else:
+            result.update(expected_kind=evidence["expected_kind"], observed_block=evidence["observed_block"])
+            if evidence.get("predicate") == "BLOCK_NAME":
+                result.update(predicate="BLOCK_NAME", expected_block=evidence["expected_block"])
+        return result
+
+    def verification_knowledge(self, record_id, scope, objects):
+        """Recall a specific recent fact only for the same scoped observed cell."""
+        if not self._owned_scope(scope) or objects is None or objects.scope != (scope.level, scope.native_epoch):
+            return None
+        row = self.inspect(record_id)
+        if row is None or row["kind"] != "KNOWLEDGE":
+            return None
+        fact = row["payload"]
+        evidence = fact.get("evidence")
+        # Other KNOWLEDGE records (e.g. classification corroboration) may
+        # share the store but are not inspection verification predicates.
+        if not isinstance(evidence, dict) or "cell" not in evidence:
+            return None
+        if (
+            (evidence["session_id"], evidence["body_epoch"], evidence["level"], evidence["native_epoch"])
+            != (scope.session_id, scope.body_epoch, scope.level, scope.native_epoch)
+            or not any(tuple(evidence["cell"]) == block.key[:3] for block in objects.blocks)
+        ):
+            return None
+        return self._verification_view(record_id, fact)
+
+    def material_evidence(self, record_id, scope):
+        """Resolve an exact accepted correlated classification witness.
+
+        The historical method name is retained for compatibility; a witness
+        now specifies its closed category and underlying physical condition.
+        """
+        if not self._owned_scope(scope) or not isinstance(record_id, str):
+            return None
+        row = self.inspect(record_id)
+        if row is None or row["kind"] != "EXPERIENCE":
+            return None
+        event = row["payload"]
+        detail = event["payload"]
+        old_proof = detail.get("material_evidence")
+        proof = detail.get("classification_evidence") or (
+            dict(old_proof, category="Material", operation="CRAFT") if isinstance(old_proof, dict) else None
+        )
+        native = detail.get("native_evidence")
+        if (event["source"] != "Execution" or event["event_type"] != "RUN_ENDED"
+                or record_id != f'{event["session_id"]}:{event["event_id"]}'
+                or event["session_id"] != scope.session_id or not isinstance(proof, dict)
+                or not isinstance(native, dict) or proof.get("scope") != scope.key
+                or detail["target"] != proof.get("product") or detail.get("outcome") != "SUCCESS"):
+            return None
+        product, subject = proof.get("product"), proof.get("subject")
+        op, category = proof.get("operation"), proof.get("category")
+        if (not isinstance(product, str) or not isinstance(subject, str)
+                or detail.get("operation") != op or detail["skill_id"] != op):
+            return None
+        before, ack, after = (native.get(key) for key in ("before", "ack", "after"))
+        if (not all(type(seq) is int for seq in (before, ack, after)) or not before < ack < after):
+            return None
+        if op == "SOW":
+            witness = native.get("sow_classification")
+            if not isinstance(witness, dict):
+                return None
+            crop = witness.get("crop")
+            if (not isinstance(crop, str) or crop not in CROPS or proof.get("crop") != crop
+                    or category != "Material" or CROPS[crop]["seed"] != subject
+                    or detail["reason"] != "OBSERVED_SOW"
+                    or (witness.get("level"), witness.get("epoch")) != (scope.level, scope.native_epoch)):
+                return None
+            try:
+                cell = tuple(witness["cell"])
+                before_count, after_count = witness["before"], witness["after"]
+                if (not isinstance(before_count, list) or not isinstance(after_count, list)
+                        or len(before_count) != 2 or len(after_count) != 2):
+                    return None
+                opened = AgroView(scope.level, scope.native_epoch, *before_count, cell, None, crop=crop)
+                readback = AgroProof(witness["witness"], witness["effect"], cell, crop)
+                settled = AgroView(scope.level, scope.native_epoch, *after_count, None, None, readback, crop)
+                if not corroborates_agro(op, product, opened, settled, f'{detail["request_id"]}:before'):
+                    return None
+            except (KeyError, TypeError, ValueError):
+                return None
+            return MaterialEvidence(record_id, subject, product, category, op, crop=crop)
+        quantities = native.get("craft_quantities" if op == "CRAFT" else "classification_quantities")
+        if (not isinstance(quantities, list) or len(quantities) != 2
+                or not all(isinstance(row, list) and len(row) == 2 and
+                           all(type(value) is int and value >= 0 for value in row) for row in quantities)
+                or not all(type(seq) is int for seq in (before, ack, after))
+                or not before < ack < after):
+            return None
+        prior, later = map(tuple, quantities)
+        if op == "CRAFT":
+            rule = RECIPES.get(product)
+            valid = (category == "Material" and detail["reason"] == "OBSERVED_CRAFT"
+                     and rule is not None and rule["material"] == subject
+                     and corroborates_creation(op, prior, later, product))
+        elif op == "PLACE":
+            valid = (category == "Material" and detail["reason"] == "OBSERVED_PLACEMENT"
+                     and placement_product(product) == subject
+                     and corroborates_creation(op, prior, later, product))
+        elif op == "EAT":
+            valid = (category == "Food" and detail["reason"] == "OBSERVED_CONSUMPTION"
+                     and subject == product and observed_entity_kind(subject)
+                     and 0 <= prior[0] < later[0] <= 20 and prior[1] > 0
+                     and later[1] == prior[1] - 1)
+        else:
+            return None
+        return MaterialEvidence(record_id, subject, product, category, op) if valid else None
+
+    @staticmethod
+    def _classification_fingerprint(row):
+        return sha256(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+    @staticmethod
+    def _support_id(evidence):
+        return f"{evidence.record_id}:classification-support:{evidence.category}"
+
+    def classification_offer(self, record_id, scope):
+        evidence = self.material_evidence(record_id, scope)
+        if evidence is None:
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id,source,payload FROM records WHERE kind='CLASSIFICATION' AND target_type=?",
+                (evidence.subject,),
+            ).fetchone()
+            if row is None:
+                return evidence
+            old = json.loads(row[2])
+            if (old.get("source_ref") == record_id or self._db.execute(
+                "SELECT 1 FROM records WHERE id=?", (self._support_id(evidence),),
+            ).fetchone()):
+                return None  # This proof already delivered.
+            return replace(evidence, prior_id=row[0], prior_fingerprint=self._classification_fingerprint(row),
+                           prior_category=old["category"])
+
+    def accept_material_classification(self, offered, proposed, scope, *, mode="ADD"):
+        """Apply one explicit, positively witnessed classification; no authority escalation.
+
+        Existing competing types and explicit Unknown are not absence. The
+        latter may be corrected only when expressly requested against the
+        presented row revision; the old exact value/source is retained.
+        """
+        if not isinstance(offered, MaterialEvidence) or proposed != offered:
+            return "REJECTED"
+        bare = replace(offered, prior_id=None, prior_category=None, prior_fingerprint=None)
+        if self.material_evidence(offered.record_id, scope) != bare or mode not in ("ADD", "CORRECT_UNKNOWN"):
+            return "REJECTED"
+        conditions = {"operation": offered.operation, "product": offered.product}
+        if offered.operation == "EAT":
+            conditions["observed_effect"] = "hunger_increase_and_inventory_decrease"
+        elif offered.operation == "SOW":
+            conditions.pop("product")
+            conditions.update(crop=offered.crop, target=offered.product, observed_effect="seed_count_decrease_on_sow")
+        new = dict(category=offered.category, source_ref=offered.record_id, conditions=conditions,
+                   epistemic_status="INFERRED", updated_at=now())
+        with self._lock:
+            old = self._db.execute("SELECT id,source,payload FROM records "
+                                   "WHERE kind='CLASSIFICATION' AND target_type=?", (offered.subject,)).fetchone()
+            if old is None:
+                if mode != "ADD" or offered.prior_id is not None:
+                    return "REJECTED"
+                self._db.execute("INSERT INTO records VALUES (?,'CLASSIFICATION',?,'Execution',?)",
+                                 (str(uuid4()), offered.subject, json.dumps(new, ensure_ascii=False)))
+                return "APPLIED"
+            prior = json.loads(old[2])
+            # Idempotence even for a repeat of a prior completed proposal.
+            if prior.get("source_ref") == offered.record_id and prior["category"] == offered.category:
+                return "UNCHANGED"
+            if offered.prior_id is not None and (
+                old[0] != offered.prior_id or self._classification_fingerprint(old) != offered.prior_fingerprint
+            ):
+                return "REJECTED"
+            if mode == "CORRECT_UNKNOWN":
+                if (offered.prior_category != "Unknown" or offered.prior_id is None
+                        or prior["category"] != "Unknown" or old[1] == "INNATE"):
+                    return "HELD_CONFLICT"
+                # Preserve the entire old classification as accepted history.
+                # No historical experience or unrelated classification is modified.
+                new["previous_classification"] = dict(id=old[0], source=old[1], payload=prior)
+                self._db.execute("UPDATE records SET source='Execution',payload=? WHERE id=?",
+                                 (json.dumps(new, ensure_ascii=False), old[0]))
+                return "CORRECTED"
+            if prior["category"] != offered.category:
+                return "HELD_CONFLICT"
+            # Corroboration does not overwrite an INNATE/profile/learned row
+            # or manufacture an identical new active classification.
+            if offered.prior_id is None:
+                return "REJECTED"
+            fact = dict(classification_id=old[0], classification_status="SUPPORTED",
+                        **new)
+            inserted = self._db.execute(
+                "INSERT INTO records VALUES (?,'KNOWLEDGE',?,'Execution',?) ON CONFLICT(id) DO NOTHING",
+                (self._support_id(offered), offered.subject, json.dumps(fact, ensure_ascii=False)),
+            )
+            return "CORROBORATED" if inserted.rowcount else "UNCHANGED"
+
     def classify(self, target_type):
         with self._lock:
             row = self._db.execute(
                 "SELECT payload FROM records WHERE kind='CLASSIFICATION' AND target_type=?",
                 (target_type,),
             ).fetchone()
-        return json.loads(row[0])["category"] if row else "Unknown"
+        category = json.loads(row[0])["category"] if row else "Unknown"
+        trace.emit("memory.classify", target_type=target_type, category=category)
+        return category
+
+    def _entity_category(self, kind):
+        # A typed entry wins. A legacy item Food classification cannot
+        # establish an entity's identity, provisioning suitability or safety.
+        if kind != "player" and not observed_entity_kind(kind):
+            return None
+        with self._lock:
+            records = dict(self._db.execute(
+                "SELECT target_type,payload FROM records WHERE kind='CLASSIFICATION' "
+                "AND target_type IN (?,?)", (f"entity:{kind}", kind),
+            ).fetchall())
+        typed = records.get(f"entity:{kind}")
+        if typed is not None:
+            return json.loads(typed)["category"]
+        legacy = records.get(kind)
+        category = json.loads(legacy)["category"] if legacy is not None else None
+        return None if category == "Food" else category
+
+    def classify_entity(self, kind):
+        """Current entity classification, distinct from same-named inventory items."""
+        return self._entity_category(kind) or "Unknown"
+
+    def classified_entities(self, category):
+        """Known entity names, resolving a typed correction before legacy names."""
+        if category == "Food":
+            return ()  # Item classification is not entity knowledge.
+        candidates = {key.removeprefix("entity:") for key in self.classified(category)}
+        return tuple(sorted(kind for kind in candidates if self.classify_entity(kind) == category))
+
+    def danger_known(self, kind, hazard_hint=None):
+        """Read active danger knowledge for a *currently observed* concrete kind.
+
+        WorldBody may supply a positive registry hint for an unclassified
+        kind. It never overwrites an explicit classification (even Unknown),
+        and an absent/negative hint is not proof that an individual is safe.
+        Source-bound actual damage remains a separate current subject fact.
+        This lookup registers no experience, knowledge or attack authority.
+        """
+        return self.danger_assessment(kind, hazard_hint) is True
+
+    def danger_assessment(self, kind, hazard_hint=None):
+        # Explicit Unknown and omitted registry facts are not known-safe.
+        if kind == "player":
+            return False  # Never categorical hostility; actual source-bound harm is separate.
+        if not observed_entity_kind(kind):
+            return None
+        category = self._entity_category(kind)
+        if category is None:
+            return hazard_hint if type(hazard_hint) is bool else None
+        return None if category == "Unknown" else category == "HostileEntity"
+
+    def classified(self, category):
+        """Return current classified target keys, not presumed observations."""
+        require(isinstance(category, str) and bool(category), "invalid classification")
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT target_type FROM records WHERE kind='CLASSIFICATION' "
+                "AND json_extract(payload,'$.category')=? ORDER BY target_type",
+                (category,),
+            ).fetchall()
+        return tuple(target for (target,) in rows if isinstance(target, str) and target)
+
+    def prepare_world_classification(self, world):
+        """Explicit offline additive migration. Never replay prior corrections."""
+        require(world == "minecraft", "unsupported classification migration")
+        additions = {
+            key: value for key, value in minecraft_classifications().items()
+            if key not in INNATE["mock"]
+        }
+        profile = MINECRAFT_FOOD_PROFILE
+        with self._lock:
+            require(not self._db.in_transaction, "classification migration needs an idle Memory")
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                self._db.execute(
+                    "CREATE TABLE IF NOT EXISTS classification_profiles(profile TEXT PRIMARY KEY)"
+                )
+                if self._db.execute(
+                    "SELECT 1 FROM classification_profiles WHERE profile=?", (profile,)
+                ).fetchone():
+                    return 0
+                # A previous profile already owns the old vocabulary. Only
+                # migrate genuinely new targets, never recreate a prior deletion.
+                profiles = {row[0] for row in self._db.execute(
+                    "SELECT profile FROM classification_profiles"
+                )}
+                vocabulary = minecraft_food_profile()
+                if "minecraft-food-v2" in profiles:
+                    fresh = set(vocabulary["v3_additions"])
+                elif "minecraft-food-v1" in profiles:
+                    fresh = set(vocabulary["v2_additions"]) | set(vocabulary["v3_additions"])
+                else:
+                    fresh = set(additions)
+                additions = {target: category for target, category in additions.items() if target in fresh}
+                inserted = 0
+                for target, category in additions.items():
+                    # If an old non-Food row already classifies a colliding
+                    # entity name, conservatively preserve it as a legacy
+                    # correction instead of creating a stronger typed default.
+                    if target.startswith("entity:"):
+                        legacy = self._db.execute(
+                            "SELECT payload FROM records WHERE kind='CLASSIFICATION' AND target_type=?",
+                            (target.removeprefix("entity:"),),
+                        ).fetchone()
+                        if legacy is not None and json.loads(legacy[0])["category"] != "Food":
+                            continue
+                    # Existing rows, including Unknown or learned corrections, are authoritative.
+                    cursor = self._db.execute(
+                        "INSERT INTO records "
+                        "SELECT ?,'CLASSIFICATION',?,'WorldProfile',? WHERE NOT EXISTS "
+                        "(SELECT 1 FROM records WHERE kind='CLASSIFICATION' AND target_type=?)",
+                        (
+                            str(uuid4()), target,
+                            json.dumps({"category": category, "profile": profile}), target,
+                        ),
+                    )
+                    inserted += cursor.rowcount
+                self._db.execute(
+                    "INSERT INTO classification_profiles VALUES (?)", (profile,)
+                )
+            return inserted
 
 
 INNATE = {"mock": {"apple": "Food", "bread": "Food", "player": "Person", "zombie": "HostileEntity"}}
 
 
+def innate_profile(world):
+    if world == "minecraft":
+        return {**INNATE["mock"], **minecraft_classifications()}
+    require(world in INNATE, "unsupported innate classification profile")
+    return INNATE[world]
+
+
 @contextmanager
-def memory(root, self_id, *, seed=None):
+def memory(root, self_id, *, seed=None, seed_profile=None):
     path = root / "memory.sqlite3"
     if seed is not None:
         path.touch(exist_ok=False)
@@ -81,6 +1443,11 @@ def memory(root, self_id, *, seed=None):
                 source TEXT NOT NULL, payload TEXT NOT NULL CHECK(json_valid(payload)))""")
             db.execute("""CREATE UNIQUE INDEX classification ON records(target_type)
                         WHERE kind='CLASSIFICATION'""")
+            if seed_profile == "minecraft":
+                db.execute(
+                    "CREATE TABLE classification_profiles(profile TEXT PRIMARY KEY)"
+                )
+                db.execute("INSERT INTO classification_profiles VALUES (?)", (MINECRAFT_FOOD_PROFILE,))
             db.executemany(
                 "INSERT INTO records VALUES (?,'CLASSIFICATION',?,'INNATE',?)",
                 (
@@ -94,4 +1461,57 @@ def memory(root, self_id, *, seed=None):
             "Memory identity or version mismatch",
         )
         db.execute("SELECT id, kind, target_type, source, payload FROM records LIMIT 0")
-        yield Memory(db)
+        # Preserve old records/format version. An older unscoped record still
+        # supports ID readback; no speculative backfill or historical scan.
+        db.execute("""CREATE TABLE IF NOT EXISTS experience_index(
+            id TEXT PRIMARY KEY REFERENCES records(id), scope TEXT NOT NULL, topic TEXT NOT NULL,
+            at TEXT NOT NULL, skill TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL,
+            session_id TEXT NOT NULL, event_id TEXT NOT NULL)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS experience_scope_topic_recent
+                      ON experience_index(scope, topic, at DESC, id DESC)""")
+        # One SQLite migration on already attributed rows only; no historical
+        # backfill from raw, unscoped records or per-start rebuild.
+        db.execute("""CREATE INDEX IF NOT EXISTS experience_owner_level_topic_recent
+                      ON experience_index(json_extract(scope,'$[0]'), json_extract(scope,'$[3]'),
+                                          topic, at DESC, id DESC) WHERE json_valid(scope)""")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(experience_index)")}
+        if "dream_generation" not in columns:
+            db.execute("ALTER TABLE experience_index ADD COLUMN dream_generation INTEGER")
+        if "dream_session" not in columns:
+            db.execute("ALTER TABLE experience_index ADD COLUMN dream_session TEXT")
+        db.execute("""CREATE INDEX IF NOT EXISTS dream_pending_priority_recent
+                      ON experience_index(json_extract(scope,'$[0]'),
+                        CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END,
+                        at DESC,id DESC) WHERE json_valid(scope) AND dream_generation IS NULL""")
+        db.execute("""CREATE INDEX IF NOT EXISTS dream_review_recovery
+                      ON experience_index(json_extract(scope,'$[0]'),dream_generation)
+                      WHERE json_valid(scope) AND dream_generation IS NOT NULL""")
+        # SQLite derives this from existing typed records at index creation.
+        # Lookup is an exact key seek per current observed cell, never an
+        # unrelated recent-run window or a per-request raw records scan.
+        db.execute("""CREATE INDEX IF NOT EXISTS verification_scope_cell_recent
+                      ON records(json_extract(payload,'$.evidence.session_id'),
+                                 json_extract(payload,'$.evidence.body_epoch'),
+                                 json_extract(payload,'$.evidence.level'),
+                                 json_extract(payload,'$.evidence.native_epoch'),
+                                 json_extract(payload,'$.evidence.cell[0]'),
+                                 json_extract(payload,'$.evidence.cell[1]'),
+                                 json_extract(payload,'$.evidence.cell[2]'),
+                                 json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC)
+                      WHERE kind='KNOWLEDGE' AND source='Execution'""")
+        db.execute("""CREATE INDEX IF NOT EXISTS action_verification_scope_subject_recent
+                      ON records(json_extract(payload,'$.evidence.self_id'),
+                                 json_extract(payload,'$.evidence.session_id'),
+                                 json_extract(payload,'$.evidence.body_epoch'),
+                                 json_extract(payload,'$.evidence.level'),
+                                 json_extract(payload,'$.evidence.native_epoch'),
+                                 json_extract(payload,'$.evidence.operation'),
+                                 json_extract(payload,'$.evidence.subject'),
+                                 json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC)
+                      WHERE kind='KNOWLEDGE' AND source='Execution'
+                        AND json_extract(payload,'$.evidence.predicate')='ACTION_INVENTORY_DELTA'""")
+        db.execute("DROP INDEX IF EXISTS question_topic_unresolved_recent")
+        db.execute(f"CREATE INDEX IF NOT EXISTS question_topic_unresolved_recent_v2 "
+                   f"ON records(({_Q_TOPIC}),json_extract(payload,'$.created_at') DESC,id DESC) "
+                   f"WHERE {_Q_OPEN}")
+        yield Memory(db, self_id)

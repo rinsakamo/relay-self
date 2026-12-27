@@ -8,9 +8,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "test:locked": "node --test v02_plugins.test.mjs",
-    "test": "node --test protocol.test.mjs bridge_hooks.test.mjs v02_chat.test.mjs v02_route.test.mjs",
-    "check": "node --check protocol.mjs && node --check bridge_hooks.mjs && node --check v02_chat.mjs && node --check v02_route.mjs && node --check bridge.mjs && node --test protocol.test.mjs bridge_hooks.test.mjs v02_chat.test.mjs v02_route.test.mjs"
+    "test:locked": "node --test v02_plugins.test.mjs v02_bed_locked.test.mjs v02_sleep_locked.test.mjs v02_environment.test.mjs v02_objects.test.mjs v02_look_locked.test.mjs v02_walking_clearance.test.mjs v02_navigation.test.mjs v02_adaptive_move.test.mjs v02_swim.test.mjs v02_placed_chest.test.mjs v02_menu_physical.test.mjs",
+    "test": "node --test",
+    "check": "node --check protocol.mjs && node --check bridge_hooks.mjs && node --check v02_chat.mjs && node --check v02_route.mjs && node --check v02_flora.mjs && node --check v02_walk.mjs && node --check v02_navigation.mjs && node --check v02_paper_home.mjs && node --check v02_bed.mjs && node --check v02_sleep.mjs && node --check v02_environment.mjs && node --check v02_objects.mjs && node --check v02_look.mjs && node --check v02_creation.mjs && node --check v02_equipment.mjs && node --check v02_player_window.mjs && node --check v02_home_corridor.mjs && node --check v02_gather.mjs && node --check v02_release.mjs && node --check v02_agro.mjs && node --check bridge.mjs && node --test"
   },
   "dependencies": {
     "mineflayer": "4.39.0"

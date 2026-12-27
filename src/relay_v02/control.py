@@ -7,6 +7,7 @@ import stat
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from .memory import attributed_scope
 from .persistence import joined_io
 
 REQUEST_LIMIT = 4096
@@ -20,6 +21,7 @@ INSPECTIONS = {
     "runtime",
     "soul",
     "memory",
+    "home_history",
 }
 
 
@@ -162,6 +164,13 @@ def inspect(session, target, options):
         return summary
     if target == "perception":
         pvals = execution.capability.current()
+        shelter = p.get("AtShelter")
+        pvals["at_shelter"] = (
+            shelter.state.value
+            if p.body_available and shelter.frame is not None
+            and shelter.frame.sequence == p.body_sequence
+            else None
+        )
         return dict(sequence=p.sequence, current=pvals)
     if target == "cognition":
         if options.get("prompt"):
@@ -265,6 +274,15 @@ async def runtime_window(session, stop):
                 )
             except ValueError:
                 return {"status": "REJECTED"}
+            if target == "home_history":
+                cap = session.execution.capability
+                scope = attributed_scope(session.perception, cap.motive_scope())
+                if scope is None:
+                    return dict(meta, status="UNAVAILABLE", data=None)
+                rows = await joined_io(session.memory.historical_beds, scope)
+                if scope != attributed_scope(session.perception, cap.motive_scope()):
+                    return dict(meta, status="UNAVAILABLE", data=None)
+                return dict(meta, status="OK", data=[row.view() for row in rows])
             if target == "memory":
                 obj = await joined_io(session.memory.inspect, options["ref"])
                 return dict(meta, status="OK" if obj is not None else "REFERENCE_MISSING", data=obj)

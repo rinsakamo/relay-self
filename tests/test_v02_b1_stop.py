@@ -44,11 +44,13 @@ class ControlledBackend(MockBackend):
         return request
 
 
-async def started(root, backend, body, *, inference=5, confirmation=1, **runtime_options):
+async def started(root, backend, body, *, inference=None, confirmation=1, **runtime_options):
     stop, ready = asyncio.Event(), asyncio.get_running_loop().create_future()
 
     def active(session):
-        session.execution.cognition.inference_timeout = inference
+        if inference is not None:
+            session.execution.cognition.inference_timeout = inference
+            session.execution.cognition.question_inference_timeout = inference
         session.execution.cognition.stop_timeout = confirmation
         ready.set_result(session)
 

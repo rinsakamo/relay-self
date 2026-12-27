@@ -23,8 +23,9 @@ def scene(tmp_path):
     p = Perception(state.self_id, "00000000-0000-4000-8100-000000000002")
     with memory(root, p.self_id) as db:
         cap = Capability(p, db)
-        schema = Schema(cap.replace)
+        cap.exploration = schema = Schema(cap.replace)
         p.subscribe(schema.rules, schema.observe)
+        p.subscribe_frames(schema.observe_surroundings)
         ctx = Context(state, cap)
         notices = []
         dispose = ctx.subscribe(lambda: notices.append(p.sequence))
@@ -148,8 +149,10 @@ def test_regrant_obeys_same_fallback_as_select_and_withdrawn_body_never_dispatch
     feed(3, None)
     rejected(cap, selected)
     feed(4, 1)
-    assert ctx.compile(4096)[1]["A"].skill.operation == "REST"
-    assert notices == [2]  # New EAT is hidden by a usable option on the first page.
+    options = ctx.compile(4096)[1]
+    assert [c.skill.operation for c in options.values() if c] == ["EAT", "REST"]
+    # A usable second Goal can rearm; the unbound return Goal no longer takes a seat.
+    assert notices == [2, 4]
 
 
 @pytest.mark.parametrize("unknown_or_present", [None, 1])

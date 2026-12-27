@@ -9,6 +9,7 @@ import pytest
 
 from adapters.mineflayer.v02_observe import MineflayerObservationBody
 from relay_v02.chat import Speech
+from relay_v02.classification_profiles import minecraft_food_profile
 from relay_v02.control import inspect
 from relay_v02.perception import Frame, Perception, State
 from relay_v02.plugins import MockBackend, SurvivalWorld
@@ -151,6 +152,7 @@ def test_mineflayer_receives_death_and_only_fresh_synced_spawn(monkeypatch, tmp_
         line(4, "respawn"),
         line(5, "inventory"),
         line(6, "spawn", health=19, inventory=[]),
+        ack_seq=7,
     )
 
     async def case():
@@ -163,7 +165,10 @@ def test_mineflayer_receives_death_and_only_fresh_synced_spawn(monkeypatch, tmp_
         assert death.sequence == 2 and death.body_change == "DIED"
         assert death.percepts == (State("BodyHealth", 0),)
         assert fresh.sequence == 6 and fresh.body_change == "RESTORED"
-        assert [m.value for m in fresh.percepts] == [19, 7, 0, 0]
+        assert [m.value for m in fresh.percepts[:3]] == [19, 7, 20]
+        assert {m.subject: m.value for m in fresh.percepts[3:]} == {
+            name: 0 for name in minecraft_food_profile()["edible"]
+        }
         assert not proc.stdin.writes
         await body.close()
 
@@ -171,15 +176,7 @@ def test_mineflayer_receives_death_and_only_fresh_synced_spawn(monkeypatch, tmp_
 
 
 def test_missing_respawn_is_bounded(monkeypatch, tmp_path):
-    original, proc = setup(monkeypatch, tmp_path, line(1, "spawn"), line(2, "death", health=0))
-    readline = proc.stdout.readline
-
-    async def block():
-        if not proc.stdout.lines:
-            await asyncio.Event().wait()
-        return await readline()
-
-    monkeypatch.setattr(proc.stdout, "readline", block)
+    original, _ = setup(monkeypatch, tmp_path, line(1, "spawn"), line(2, "death", health=0), ack_seq=3)
 
     async def case():
         body = MineflayerObservationBody(

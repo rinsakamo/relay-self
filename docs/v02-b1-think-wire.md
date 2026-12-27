@@ -58,7 +58,7 @@ A canceled preparation does not start any further HTTP calls; the one
 in-flight metadata or tokenization request can still finish. No completion
 is dispatched and no calibration profile is saved after incomplete probes.
 
-The B-only calibration key includes `llama-profile-b-only-v3`, the output
+The B-only calibration key includes `llama-profile-b-only-v4`, the output
 reservation used by the probe and the effective settings digest. The earlier
 probe revisions, including the separate experience-aware v3, never grant
 reuse. They are not deleted or silently rewritten. Misses issue three

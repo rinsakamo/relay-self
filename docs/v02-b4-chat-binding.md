@@ -56,3 +56,11 @@ SENT. No echo, actor loss or ambiguous receipt yields UNKNOWN, with no
 resend. Identical output text and more than 128 distinct answers in a
 native session are conservatively refused: a plain echo has no request ID.
 These DEV limits are not proof of audience safety or unrestricted dialogue.
+
+An ordinary reply whose required THINK input is locally known to exceed the
+active budget does not occupy a SELECT slot. If the selected input becomes
+too large before Backend.begin, no inference or chat is sent. Keep the
+original speech Goal, and admit a different currently fitting ordinary
+choice once. The same speech may qualify again on a real change. This does
+not retry input after uncertainty, a model response, or a chat dispatch
+whose outcome is not confirmed.

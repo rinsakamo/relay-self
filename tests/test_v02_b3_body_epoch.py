@@ -147,5 +147,6 @@ def test_rejected_actor_clears_the_live_channel_before_close(monkeypatch):
             assert not child.probes and not child.sent
         finally:
             await body.close()
+        assert child.process_returncode == -15
 
     asyncio.run(case())

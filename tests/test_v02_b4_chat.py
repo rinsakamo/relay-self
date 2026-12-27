@@ -270,6 +270,14 @@ def test_invalid_think_output_is_not_dispatched(root):
             await until(lambda: len(events(session, "RUN_ENDED")) == 1)
             assert not body.sent
             assert events(session, "RUN_ENDED")[0]["reason"] == "NO_CHAT_REPLY"
+            assert not events(session, "RUN_ENDED")[0]["chat_delivery_started"]
+            assert not session.execution.pending.is_set()
+            backend.answer = "聞こえているよ。"
+            session.execution.pending.set()
+            await until(lambda: len(events(session, "RUN_ENDED")) == 2)
+            assert events(session, "RUN_ENDED")[1]["chat_delivery_started"]
+            assert events(session, "RUN_ENDED")[1]["reason"] == "CHAT_SENT"
+            assert len(body.sent) == 1
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)

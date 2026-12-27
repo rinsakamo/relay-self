@@ -1,9 +1,31 @@
 """Explicit, session-fixed DEV bounds from observed SELECT and THINK samples."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from math import isfinite
+from typing import TYPE_CHECKING
 
-from .profile import Measurements
+if TYPE_CHECKING:
+    from .profile import Measurements
+
+
+class ThinkInputBudget(ValueError):
+    """A live L2 input cannot fit its local character ceiling."""
+
+
+class QuestionDepth(StrEnum):
+    LOW = "low"
+    MID = "mid"
+    HIGH = "high"
+
+    @property
+    def limits(self):
+        # Provisional DEV ceilings: hypotheses, generated tokens, total inference seconds.
+        return {self.LOW: (1, 256, 12), self.MID: (2, 256, 12), self.HIGH: (3, 256, 20)}[self]
+
+    @property
+    def max_hypotheses(self):
+        return self.limits[0]
 
 
 @dataclass(frozen=True)
@@ -23,6 +45,13 @@ class RequestBudget:
             or self.max_inference_time <= 0
         ):
             raise ValueError("invalid request budget")
+
+    def for_question(self, depth: QuestionDepth) -> "RequestBudget":
+        _, tokens, seconds = depth.limits
+        return RequestBudget(
+            self.max_input_chars, min(tokens, self.max_output_tokens),
+            min(seconds, self.max_inference_time),
+        )
 
 
 @dataclass(frozen=True)
@@ -50,7 +79,7 @@ class BudgetTargets:
         except (OverflowError, ValueError) as exc:
             raise ValueError("invalid llama_cpp.budget targets") from exc
 
-    def resolve(self, measured: Measurements) -> CognitionBudgets:
+    def resolve(self, measured: "Measurements") -> CognitionBudgets:
         return derive_observed_budgets(
             measured,
             select_seconds=self.select_seconds,
@@ -80,7 +109,7 @@ def _observed_mode(measured, kind, *, seconds, output_tokens):
 
 
 def derive_observed_budgets(
-    measured: Measurements, *, select_seconds: float, think_seconds: float, think_output: int
+    measured: "Measurements", *, select_seconds: float, think_seconds: float, think_output: int
 ) -> CognitionBudgets:
     """Use explicit caller targets and only cutoffs supported by recorded probes."""
     return CognitionBudgets(

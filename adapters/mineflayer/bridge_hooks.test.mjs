@@ -7,8 +7,10 @@ import {
   attachHealthSynchronizedSpawnListeners,
   attachInventoryUpdateListenerAfterInjection,
   entityHurtPayload,
+  queueBridgeCommands,
   resolveAttackEntity
 } from './bridge_hooks.mjs'
+import { parseArgs, parseCommand } from './protocol.mjs'
 
 test('inventory listener waits for Mineflayer plugin injection', () => {
   const bot = new EventEmitter()
@@ -420,4 +422,189 @@ test('hurt observation binds the actor and target generations from the exact pro
   bot.entity = self
   self.id = 5
   assert.equal(hurt().witness, undefined)
+})
+
+test('validated shutdown stops queued MOVE DIG and SLEEP, without manufacturing a receipt', async () => {
+  const trace = []
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  const decode = line => {
+    try {
+      return parseCommand(JSON.parse(line), 'observed_steps', 'both')
+    } catch {
+      return { type: 'command_error' }
+    }
+  }
+  const push = queueBridgeCommands(decode, async command => {
+    trace.push(command.effect || command.type)
+    if (command.effect === 'craft_oak_planks') {
+      await held
+      trace.push('existing request resumed for cleanup')
+    }
+  }, () => true, () => { trace.push('shutdown') }, assert.fail, () => trace.push('cancel'))
+  const submit = command => push(JSON.stringify(command))
+  submit({ type: 'shutdown', extra: 'not authorized' })
+  submit({ type: 'effect', effect: 'craft_oak_planks', action_id: 'c:craft_oak_planks', witness: 'c:before' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(trace, ['command_error', 'craft_oak_planks'])
+  submit({ type: 'effect', effect: 'set_control', action_id: 'm:start', witness: 'm:before',
+    control: 'forward', state: true, pulse_ms: 200, step_seq: 2, remaining: 1 })
+  submit({ type: 'effect', effect: 'dig_block', action_id: 'd:dig_block', witness: 'd:before', cell: [1, 65, 3] })
+  submit({ type: 'effect', effect: 'sleep_at_bed', action_id: 's:sleep_at_bed', witness: 's:before', bed: [0, 64, 3] })
+  submit({ type: 'shutdown' })
+  submit({ type: 'cancel_dig', action_id: 'd:dig_block', witness: 'd:before' })
+  submit({ type: 'shutdown' })
+  assert.deepEqual(trace, ['command_error', 'craft_oak_planks', 'shutdown'])
+  release()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(trace, ['command_error', 'craft_oak_planks', 'shutdown', 'existing request resumed for cleanup'])
+})
+
+test('one witnessed DIG cancel can interrupt the in-flight DIG without reordering other work', async () => {
+  const trace = []
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  const push = queueBridgeCommands(line => parseCommand(JSON.parse(line)), async command => {
+    trace.push(command.effect || command.type)
+    if (command.effect === 'dig_block') {
+      await held
+      trace.push('dig ended')
+    }
+  }, () => true, assert.fail, assert.fail, command => {
+    assert.equal(command.witness, 'd:before')
+    assert.equal(command.action_id, 'd:dig_block')
+    trace.push('cancel')
+    release()
+  })
+  push(JSON.stringify({ type: 'effect', effect: 'dig_block', action_id: 'd:dig_block',
+    witness: 'd:before', cell: [1, 65, 3] }))
+  await new Promise(resolve => setImmediate(resolve))
+  push(JSON.stringify({ type: 'observe', request_id: 'q:before' }))
+  assert.deepEqual(trace, ['dig_block'])
+  push(JSON.stringify({ type: 'cancel_dig', action_id: 'd:dig_block', witness: 'd:before' }))
+  assert.deepEqual(trace, ['dig_block', 'cancel'])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(trace, ['dig_block', 'cancel', 'dig ended', 'observe'])
+})
+
+test('one isolated native attachment negotiates all four C capability modes', () => {
+  const flags = ['--port', '25579', '--version', '1.21.8', '--move', 'observed_steps',
+    '--gather', 'both', '--creation', 'both', '--sleep', 'observed', '--life-view', 'v1']
+  const options = parseArgs(flags)
+  assert.deepEqual([options.move, options.gather, options.creation, options.sleep, options.life_view],
+    ['observed_steps', 'both', 'both', true, 'v1'])
+  assert.throws(() => parseArgs([...flags.slice(0, -2), '--life-view', 'paper_home_return_v1']))
+  assert.throws(() => parseArgs([...flags, '--host', 'remote.invalid']))
+  assert.deepEqual(parseCommand({ type: 'observe', request_id: 'm:next', settled_step: 2 },
+    options.move, options.creation), { type: 'observe', request_id: 'm:next', settled_step: 2 })
+})
+
+test('steerable pulse changes direction and pauses under its unchanged watchdog', () => {
+  const writes = []
+  const deadlines = []
+  const canceled = []
+  const bot = {
+    jumpQueued: false,
+    setControlState (key, on) {
+      writes.push([key, on])
+      if (key === 'jump' && on) this.jumpQueued = true
+    }
+  }
+  const pulse = createControlPulse(bot, assert.fail, (fn, ms) => {
+    deadlines.push({ fn, ms })
+    return deadlines.length
+  }, id => canceled.push(id))
+  assert.ok(pulse.start('forward', 15000, 1, true))
+  // No transient key assertion (not even before the first tick).
+  assert.deepEqual(writes, [])
+  assert.ok(pulse.steer('left', true))
+  assert.ok(pulse.steer('left', true))
+  assert.equal(bot.jumpQueued, true)
+  assert.ok(pulse.steer('left'))
+  assert.equal(bot.jumpQueued, false)
+  assert.ok(pulse.steer(null))
+  assert.equal(pulse.active(), true)
+  assert.ok(pulse.steer('right', true))
+  assert.equal(pulse.start('forward', 15000, 1, true), false)
+  assert.equal(deadlines.length, 1)
+  assert.equal(deadlines[0].ms, 15000)
+  deadlines[0].fn()
+  assert.equal(pulse.active(), false)
+  assert.equal(pulse.steer('forward'), false)
+  assert.equal(bot.jumpQueued, false)
+  assert.deepEqual(canceled, [1])
+  assert.deepEqual(writes, [
+    ['left', true], ['jump', true],
+    ['jump', false], ['left', false], ['right', true], ['jump', true],
+    ['right', false], ['jump', false]
+  ])
+  assert.ok(pulse.start('back', 200))
+  deadlines[0].fn()
+  assert.equal(pulse.steer('forward'), false)
+  assert.equal(pulse.active(), true)
+  pulse.stop()
+})
+
+test('steering write failure releases other controls and cancels queued jump', () => {
+  const active = new Set()
+  const errors = []
+  const bot = {
+    jumpQueued: false,
+    setControlState (key, on) {
+      if (on) active.add(key)
+      else active.delete(key)
+      if (key === 'jump' && on) {
+        this.jumpQueued = true
+        throw new Error('jump write changed state')
+      }
+      if (key === 'left' && !on) throw new Error('release changed state')
+    }
+  }
+  let canceled = 0
+  const pulse = createControlPulse(bot, e => errors.push(e.message), () => 1, () => { canceled++ })
+  assert.ok(pulse.start('forward', 15000, 1, true))
+  assert.equal(pulse.steer('left', true), false)
+  assert.equal(pulse.active(), false)
+  assert.equal(bot.jumpQueued, false)
+  assert.deepEqual([...active], [])
+  assert.deepEqual(errors, ['release changed state', 'jump write changed state'])
+  assert.equal(canceled, 1)
+})
+
+test('parent loss with a paused or jumping pulse releases owned controls', async () => {
+  const { onParentLoss } = await import('./bridge_hooks.mjs')
+  const active = new Set()
+  const bot = {
+    jumpQueued: false,
+    setControlState (key, on) {
+      if (on) active.add(key)
+      else active.delete(key)
+      if (key === 'jump' && on) this.jumpQueued = true
+    },
+    clearControlStates () { assert.equal(active.size, 0); assert.equal(this.jumpQueued, false) },
+    quit () {}
+  }
+  for (const jump of [false, true]) {
+    const pulse = createControlPulse(bot, assert.fail, () => 1, () => {})
+    assert.ok(pulse.start('forward', 15000, 1, true))
+    assert.ok(jump ? pulse.steer('forward', true) : pulse.steer(null))
+    onParentLoss(bot, pulse, () => {})()
+    assert.equal(active.size, 0)
+    assert.equal(pulse.active(), false)
+  }
+})
+
+test('neutral destination start expires without writing any input', () => {
+  const writes = []
+  let expire, removed = 0
+  const pulse = createControlPulse({ setControlState: (...row) => writes.push(row) },
+    assert.fail, (fn, ms) => { assert.equal(ms, 15000); expire = fn; return 1 },
+    () => { removed++ })
+  assert.ok(pulse.start('forward', 15000, 0.5, true))
+  assert.equal(pulse.active(), true)
+  expire()
+  assert.equal(pulse.active(), false)
+  assert.equal(pulse.steer('forward'), false)
+  assert.equal(removed, 1)
+  assert.deepEqual(writes, [])
 })

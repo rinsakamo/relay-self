@@ -58,12 +58,16 @@ def test_reflex_attack_does_not_write_after_stopping(tmp_path, monkeypatch, stop
             stop.set()
             await asyncio.wait_for(worker, 2)
         (ended,) = history(session.individual.continuity, "RUN_ENDED")
-        assert ended["outcome"] == "UNKNOWN"
-        assert [row[2] for row in records(body.journal)] == ["PREPARED_UNRESOLVED"]
-        assert not body.journal.ready() and not body.restart_safe
         if stop_edge == "prepared":
-            assert not writes and ended["reason"] == "HOLD"
+            # The actual stdin writer was never reached, so there is no
+            # physical operation to settle. Release only its exact reservation.
+            assert not writes and ended["reason"] == "STOPPING_BEFORE_START"
+            assert ended["outcome"] is None and not records(body.journal)
+            assert body.journal.ready() and body.restart_safe
         else:
+            assert ended["outcome"] == "UNKNOWN"
+            assert [row[2] for row in records(body.journal)] == ["PREPARED_UNRESOLVED"]
+            assert not body.journal.ready() and not body.restart_safe
             ((stopping, payload),) = writes
             assert not stopping and (payload["type"], payload["effect"]) == ("effect", "attack_entity")
             request = ended["request_id"]
