@@ -9,7 +9,11 @@ import math
 from pathlib import Path
 from time import time_ns
 
-from adapters.mineflayer.process_session import MineflayerProcessEnded, MineflayerProcessSession
+from adapters.mineflayer.process_session import (
+    MineflayerProcessEnded,
+    MineflayerProcessError,
+    MineflayerProcessSession,
+)
 from adapters.mineflayer.python_protocol import (
     MineflayerAdapterErrorMessage,
     MineflayerChatInput,
@@ -20,12 +24,14 @@ from adapters.mineflayer.python_protocol import (
     MineflayerSelfDamage,
 )
 from adapters.mineflayer.v02_body_epoch import BodyObservationFence, BodyPhase
+from adapters.mineflayer.v02_return import known_daylight
+from relay_v02.classification_profiles import minecraft_food_profile
 from relay_v02.observations import LIMITS
 from relay_v02.perception import Frame, State
 from relay_v02.plugins import BodyTransportLost, PaperUnavailable, Receipt, Ref
 
-# Keep the projection at the scope of currently registered v0.2 food candidates.
-_FOODS = ("bread", "apple")
+# Physical edible vocabulary, independent of the Self’s learned food knowledge.
+_FOODS = tuple(minecraft_food_profile()["edible"])
 
 
 def _meters(snapshot):
@@ -37,6 +43,15 @@ def _meters(snapshot):
     )
     yield State("BodyHealth", health)
     yield State("BodyHunger", food)
+    water = snapshot.water_state
+    if water is not None or snapshot.oxygen_level is not None:
+        oxygen = snapshot.oxygen_level
+        yield State("BodyOxygen", math.floor(oxygen) if oxygen is not None and 0 <= oxygen <= 20 else None)
+    if water is not None:
+        yield State("BodySubmerged", None if water.submerged is None else int(water.submerged))
+        yield State("BodyInWater", None if water.in_water is None else int(water.in_water))
+        yield State("WaterGrounded", None if water.grounded is None else int(water.grounded))
+        yield State("WaterEscape", {"surface": 1, "shore": 2}.get(water.escape))
     slots = {item.slot for item in snapshot.inventory}
     for name in _FOODS:
         if len(slots) != len(snapshot.inventory):
@@ -74,6 +89,7 @@ class MineflayerObservationBody:
         self._identity = None
         self._first = None
         self._reading = False
+        self._clock_current = False
         self._connected = False
         self._closed = False
         self.restart_safe = True  # No native attachment has been attempted.
@@ -156,6 +172,7 @@ class MineflayerObservationBody:
                 if before is BodyPhase.LIVE and self._fence.phase is BodyPhase.DEAD:
                     if event.snapshot.health != 0:
                         raise ConnectionError("contradictory Mineflayer death observation")
+                    self._clock_current = False
                     return Frame(
                         *self._identity,
                         event.seq,
@@ -171,13 +188,33 @@ class MineflayerObservationBody:
                 raise ConnectionError("Mineflayer body changed; a new attachment is required")
             if spawn and event.kind != "spawn":
                 continue
+            if event.kind == "spawn":
+                self._clock_current = False
+            elif event.kind == "time":
+                self._clock_current = event.snapshot.time is not None
             return Frame(
                 *self._identity,
                 event.seq,
                 time_ns() // 1_000_000,
-                tuple(_meters(event.snapshot)),
+                tuple(_meters(event.snapshot)) + self._life(event),
                 body_change=transition,
+                observed_objects=event.snapshot.observed_objects,
             )
+
+    def _life(self, event):
+        if self.config.life_view == "off":
+            return ()
+        bound = event.snapshot.actor is not None
+        daylight = known_daylight(event.snapshot.time) if bound and self._clock_current else None
+        bed = event.bed_reachable if bound else None
+        facts = (
+            State("Daylight", None if daylight is None else int(daylight)),
+            State("BedReachable", None if bed is None else int(bed)),
+        )
+        if self.config.life_view == "paper_home_v1":
+            # Only that response row is evidence. No cached arrival or fabricated route.
+            facts += (State("AtShelter", 1 if bound and event.home_present is True else None),)
+        return facts
 
     async def observe(self) -> Frame:
         if not self._connected:
@@ -204,6 +241,7 @@ class MineflayerObservationBody:
         return Receipt(ref, None, "UNSUPPORTED")
 
     async def close(self) -> None:
+        connected = self._connected
         self._closed = True
         self._connected = False
         self._first = None
@@ -211,10 +249,14 @@ class MineflayerObservationBody:
         if session is None:
             return
         try:
-            await session.shutdown()
+            if connected:
+                await session.shutdown()
+            else:
+                # Failed attach/read already has its own error. Reap the old child
+                # without presenting fault recovery as a fresh clean shutdown.
+                await session.terminate()
             # This adapter is read-only: no outstanding physical effect to reconcile.
             self.restart_safe = session.process_returncode is not None
-        except (Exception, asyncio.CancelledError):
-            if session.process_returncode is None:
-                await session.terminate()
-            raise
+        except MineflayerProcessError as exc:
+            # ProcessSession owns bounded fallback; don't signal or wait twice.
+            raise ConnectionError(f"Mineflayer close unconfirmed: {exc}") from exc

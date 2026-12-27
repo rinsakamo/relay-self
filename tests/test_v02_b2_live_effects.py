@@ -54,7 +54,8 @@ class GameChild(ScriptedChild):
             and isinstance(item, MineflayerObservation)
             and not (item.kind == "entities" and item.snapshot.position.x == 8)
         ):
-            mob = MineflayerEntityFact(self.npc, "zombie", "hostile", 1.2, item.snapshot.position)
+            position = replace(item.snapshot.position, x=item.snapshot.position.x + 1.2)
+            mob = MineflayerEntityFact(self.npc, "zombie", "hostile", 1.2, position)
             coverage = replace(item.snapshot.nearby_entities_coverage, candidate_count=1)
             item = replace(
                 item,
@@ -165,6 +166,38 @@ def test_eat_needs_consumption_not_only_two_acks(tmp_path, monkeypatch, mode):
             await asyncio.wait_for(worker, 2)
             if mode == "eat-pipe":
                 assert body._hold and not body.restart_safe
+
+    asyncio.run(case())
+
+
+def test_normal_shutdown_during_effect_reservation_refuses_before_send(tmp_path, monkeypatch):
+    import threading
+
+    root = tmp_path / "self"
+    body, child = setup(root, monkeypatch, "eat", ["EAT"])
+    entered, release = threading.Event(), threading.Event()
+    original = body.journal.prepare_effect
+
+    def gated(*args, **kwargs):
+        original(*args, **kwargs)
+        entered.set()
+        assert release.wait(2)
+
+    monkeypatch.setattr(body.journal, "prepare_effect", gated)
+
+    async def case():
+        stop, worker, session = await started(root, MockBackend(), body)
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert not body.journal.ready() and not child.sent
+            stop.set()
+        finally:
+            release.set()
+            await asyncio.wait_for(worker, 3)
+        event, = events(session, "RUN_ENDED")
+        assert (event["outcome"], event["reason"]) == (None, "STOPPING_BEFORE_START")
+        assert not child.sent and not records(body.journal) and body.journal.ready()
+        assert body.restart_safe
 
     asyncio.run(case())
 

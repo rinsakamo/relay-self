@@ -1,0 +1,111 @@
+"""Aquatic MOVE through normal Runtime reflex, Native framing and effect WAL."""
+import asyncio
+import json
+from dataclasses import replace
+
+import pytest
+
+from adapters.mineflayer.process_session import MineflayerProcessSession
+from adapters.mineflayer.python_protocol import MineflayerEffectResult, parse_mineflayer_line
+from adapters.mineflayer.v02_effects import EffectJournal
+from adapters.mineflayer.v02_live import LiveBody
+from relay_v02.plugins import MockBackend
+from relay_v02.storage import create
+from test_mineflayer_process_session import observation_line
+from test_v02_a2 import until
+from test_v02_b1_stop import events, started
+from test_v02_b2_live_move import CONFIG, ScriptedChild
+
+SETTINGS=replace(CONFIG,move="observed_steps")
+
+
+class WaterChild(ScriptedChild):
+    def __init__(self,journal,mode):
+        self.water_mode=mode
+        self.water={"submerged":True,"in_water":True,"grounded":False,"escape":"surface"}
+        self.oxygen=None if mode=="unknown" else 4
+        self.escape_y,self.escape_z=64,0
+        if mode=="shore":
+            self.water.update(submerged=False,escape="shore")
+        if mode=="no-route":
+            self.water["escape"]=None
+        super().__init__(journal)
+        self.started.config=SETTINGS
+
+    def emit(self,kind,request_id=None):
+        self.seq+=1
+        data=json.loads(observation_line())
+        data.update(session_id="native",seq=self.seq,kind=kind)
+        if kind=="spawn":
+            self.spawn_seq=self.seq
+        data["snapshot"].update(health=20,food=20,inventory=[],footing=None,oxygen_level=self.oxygen,
+           water_state=dict(self.water),readiness=dict(hand=True,nearby=True),actor=dict(entity_id=10,spawn_seq=self.spawn_seq))
+        data["snapshot"]["position"].update(y=self.escape_y,z=self.escape_z)
+        if request_id:
+            data["request_id"]=request_id
+        self.inbox.put_nowait(parse_mineflayer_line(json.dumps(data),move="observed_steps"))
+
+    async def send_observe(self,key):
+        self.probes.append(key)
+        self.emit("probe",key)
+
+    async def send_swim(self,key,*,witness,target):
+        assert witness==self.probes[-1] and key==witness[:-7]+":swim_escape"
+        assert not self.journal.ready()
+        self.sent.append((key,target))
+        self.seq+=1
+        if self.water_mode=="unreleased":
+            self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","rejected","unknown"))
+            return
+        if self.water_mode=="no-effect":
+            self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","rejected","stale","NOT_APPLIED"))
+            return
+        if self.water_mode=="released":
+            self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","rejected","blocked",authority_released=True))
+            return
+        if self.water_mode=="shore":
+            self.water.update(submerged=False,in_water=False,grounded=True,escape=None)
+            self.escape_z=1
+        else:
+            self.water.update(submerged=False,escape=None)
+            self.escape_y=65.5
+        self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","applied",None,
+                                                   authority_released=None if self.water_mode=="applied-no-release" else True))
+
+
+@pytest.mark.parametrize("mode",["surface","shore","unknown","no-route","released","unreleased","no-effect","applied-no-release"])
+def test_water_escape_observed_actor_and_wal(tmp_path,monkeypatch,mode):
+    async def case():
+        root=tmp_path/"self"
+        journal=EffectJournal.create(root/"world.sqlite3",create(root,"安全に呼吸する。",[]))
+        child=WaterChild(journal,mode)
+        async def launch(*args,**kwargs):
+            return child
+        monkeypatch.setattr(MineflayerProcessSession,"launch",launch)
+        body=LiveBody(SETTINGS,journal=journal,operations=frozenset({"MOVE"}))
+        stop,worker,session=await started(root,MockBackend(),body)
+        try:
+            assert "SWIM" in session.supported_operations
+            assert session.perception.get("BodyOxygen").state.value==(None if mode=="unknown" else 4)
+            if mode in ("unknown","no-route"):
+                for _ in range(5):
+                    child.emit("move")
+                    await session.perception.wait_through(child.seq)
+                assert not child.sent and journal.ready()
+                return
+            await until(lambda:any(row.get("goal_id")=="reflex:breathing" for row in events(session,"RUN_ENDED")))
+            ended=[row for row in events(session,"RUN_ENDED") if row.get("goal_id")=="reflex:breathing"]
+            assert len(ended)==len(child.sent)==1
+            if mode in ("surface","shore"):
+                assert (ended[0]["outcome"],ended[0]["reason"])==("SUCCESS","OBSERVED_BREATHABLE_ESCAPE")
+                assert session.perception.get("BodySubmerged").state.value==0 and journal.ready()
+            elif mode in ("unreleased","applied-no-release"):
+                assert ended[0]["reason"]=="HOLD" and not journal.ready()
+            elif mode=="released":
+                assert ended[0]["reason"]=="EFFECT_AUTHORITY_RELEASED" and journal.ready()
+            else:
+                assert ended[0]["reason"]!="OBSERVED_BREATHABLE_ESCAPE" and journal.ready()
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker,3)
+    asyncio.run(case())

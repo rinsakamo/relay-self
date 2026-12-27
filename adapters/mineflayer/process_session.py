@@ -1,24 +1,42 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 from pathlib import Path
 
 from adapters.mineflayer.python_protocol import (
+    MineflayerAdapterErrorMessage,
     MineflayerAdapterStarted,
+    MineflayerCommandError,
+    MineflayerConnectionEnd,
     MineflayerDecodedMessage,
     MineflayerLaunchConfig,
+    MineflayerShutdownAck,
     MineflayerStreamDecoder,
     bind_witness,
+    encode_agro,
     encode_attack_entity,
+    encode_cancel_dig,
+    encode_cancel_equipment,
     encode_chat_reply,
     encode_clear_controls,
     encode_consume_held,
+    encode_creation,
+    encode_dig_block,
+    encode_drop,
     encode_equip_item,
+    encode_equipment,
     encode_look,
+    encode_menu,
     encode_observe,
+    encode_observed_look,
     encode_set_control,
     encode_shutdown,
+    encode_sleep_effect,
+    encode_swim_effect,
 )
+from relay_v02 import dev_trace as trace
 
 
 class MineflayerProcessError(RuntimeError):
@@ -48,6 +66,7 @@ class MineflayerProcessSession:
         self._process = process
         self._decoder = MineflayerStreamDecoder()
         self._started: MineflayerAdapterStarted | None = None
+        self._receiving = self._closing = self._closed_cleanly = False
 
     @classmethod
     async def launch(
@@ -122,13 +141,29 @@ class MineflayerProcessSession:
     async def receive(self) -> MineflayerDecodedMessage:
         """Read and validate exactly one target-local JSONL message."""
 
+        if self._closing or self._receiving:
+            raise MineflayerProcessIOError("native stdout already owned or closed")
+        self._receiving = True
+        try:
+            message = await self._read_message()
+            if message is None:
+                raise MineflayerProcessEnded(
+                    "Mineflayer bridge stdout ended; "
+                    f"returncode={self._process.returncode}"
+                )
+            if isinstance(message, MineflayerShutdownAck):
+                raise MineflayerProcessIOError("unsolicited Mineflayer shutdown ACK")
+            return message
+        finally:
+            self._receiving = False
+
+    async def _read_message(self) -> MineflayerDecodedMessage | None:
         assert self._process.stdout is not None
         line = await self._process.stdout.readline()
         if not line:
-            raise MineflayerProcessEnded(
-                "Mineflayer bridge stdout ended; "
-                f"returncode={self._process.returncode}"
-            )
+            return None
+        if not line.endswith(b"\n"):
+            raise MineflayerProcessIOError("incomplete Mineflayer bridge JSONL")
         try:
             text = line.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -147,9 +182,13 @@ class MineflayerProcessSession:
         witness: str | None = None,
         remaining: float | None = None,
         step_seq: int | None = None,
+        destination: str | None = None,
     ) -> None:
         line = encode_set_control(action_id, control=control, state=state, pulse_ms=pulse_ms)
-        await self._send(bind_witness(line, witness, remaining=remaining, step_seq=step_seq))
+        mode = self._started.config.move if self._started is not None else "off"
+        await self._send(bind_witness(
+            line, witness, remaining=remaining, step_seq=step_seq, move=mode, destination=destination,
+        ))
 
     async def send_clear_controls(self, action_id: str, *, witness: str | None = None) -> None:
         await self._send(bind_witness(encode_clear_controls(action_id), witness))
@@ -192,37 +231,170 @@ class MineflayerProcessSession:
         line = encode_attack_entity(action_id, entity_id=entity_id)
         await self._send(bind_witness(line, witness, seen_since=seen_since))
 
+    async def send_agro(self, action_id: str, *, witness: str, cancel: bool = False, target: str | None = None) -> None:
+        if not self.started.config.agro:
+            raise MineflayerProcessIOError("agriculture operation not enabled")
+        await self._send(encode_agro(action_id, witness=witness, cancel=cancel, target=target))
+
+    async def send_equipment(self, action_id: str, *, effect_name: str, witness: str) -> None:
+        if not self.started.config.equipment:
+            raise MineflayerProcessIOError("equipment operation not enabled")
+        await self._send(encode_equipment(action_id, effect_name, witness))
+
+
+    async def cancel_equipment(self, action_id: str, *, witness: str) -> None:
+        if not self.started.config.equipment:
+            raise MineflayerProcessIOError("equipment operation not enabled")
+        await self._send(encode_cancel_equipment(action_id, witness=witness))
+
+    async def send_swim(self, action_id, *, witness, target):
+        if self.started.config.move != "observed_steps":
+            raise MineflayerProcessIOError("aquatic MOVE not enabled")
+        await self._send(encode_swim_effect(action_id,witness,target))
+
+    async def send_observed_look(self, action_id: str, *, witness: str, direction: str = "forward") -> None:
+        if not self.started.config.look:
+            raise MineflayerProcessIOError("observed LOOK not enabled")
+        await self._send(encode_observed_look(action_id, witness, direction))
+
+    async def send_menu(self, action_id, *, effect_name, witness, target):
+        if not self.started.config.menu:
+            raise MineflayerProcessIOError("menu is disabled")
+        await self._send(encode_menu(action_id,effect_name,witness,target))
+
+    async def send_creation(self, action_id: str, *, effect_name: str, witness: str, target: str | None = None) -> None:
+        from .v02_creation import CREATION_EFFECT, CREATION_MODES
+
+        if effect_name not in {
+            CREATION_EFFECT[operation] for operation in CREATION_MODES[self.started.config.creation]
+        }:
+            raise MineflayerProcessIOError("creation effect not enabled")
+        await self._send(encode_creation(action_id, effect_name, witness, target))
+
+    async def send_dig_block(
+        self, action_id: str, *, cell: tuple[int, int, int], witness: str,
+    ) -> None:
+        if self.started.config.gather not in ("dig", "both"):
+            raise MineflayerProcessIOError("dig operation not enabled")
+        await self._send(encode_dig_block(action_id, cell=cell, witness=witness))
+
+    async def send_drop(self, action_id: str, *, witness: str, cancel: bool = False) -> None:
+        if not self.started.config.release:
+            raise MineflayerProcessIOError("DROP operation not enabled")
+        await self._send(encode_drop(action_id, witness=witness, cancel=cancel))
+
+    async def cancel_dig(self, action_id: str, *, witness: str) -> None:
+        if self.started.config.gather not in ("dig", "both"):
+            raise MineflayerProcessIOError("dig operation not enabled")
+        await self._send(encode_cancel_dig(action_id, witness=witness))
+
+    async def send_sleep_at_bed(self, action_id: str, *, witness: str, bed):
+        if not self.started.config.sleep:
+            raise MineflayerProcessIOError("sleep not enabled")
+        await self._send(encode_sleep_effect(action_id, "sleep_at_bed", witness=witness, bed=bed))
+
+    async def send_wake_self(self, action_id: str, *, witness: str):
+        if not self.started.config.sleep:
+            raise MineflayerProcessIOError("sleep not enabled")
+        await self._send(encode_sleep_effect(action_id, "wake_self", witness=witness))
+
     async def send_chat_reply(self, request_id: str, input_seq: int, text: str, expires_at: int):
         if self.started.config.chat != "reply_public":
             raise MineflayerProcessIOError("public chat send not enabled")
         await self._send(encode_chat_reply(request_id, input_seq, text, expires_at))
 
-    async def send_observe(self, request_id: str | None = None) -> None:
-        await self._send(encode_observe(request_id))
+    async def send_observe(
+        self, request_id: str | None = None, *, settled_step: int | None = None,
+        destination: str | None = None,
+    ) -> None:
+        mode = self.started.config.move if settled_step is not None else "off"
+        await self._send(encode_observe(
+            request_id, settled_step=settled_step, move=mode, destination=destination,
+        ))
 
     async def shutdown(self, *, timeout_s: float = 5.0) -> int:
-        """Request one clean bridge shutdown, with bounded termination fallback."""
+        """Use the sole reader for a terminal request after normal reads have joined."""
 
         _require_positive_timeout("timeout_s", timeout_s)
-        if self._process.returncode is not None:
-            return self._process.returncode
-
+        if self._closing:
+            if self._closed_cleanly:
+                return 0
+            raise MineflayerProcessIOError("Mineflayer shutdown already attempted")
+        self._closing = True
+        evidence = dict(
+            event="native_stop", session_id=self._decoder.session_id, status="HOLD",
+            stage="before_request", ack_seq=None, stdin_close_requested=False,
+            connection_end_seq=None, stdout_eof=False, exit_code=None, fallback_attempted=False,
+        )
         try:
+            if self._receiving:
+                raise MineflayerProcessIOError("normal Mineflayer reader has not joined")
+            if self._decoder.session_id is None or self._process.returncode is not None:
+                raise MineflayerProcessEnded("Mineflayer cannot acknowledge a new shutdown")
             async with asyncio.timeout(timeout_s):
-                await self._send(encode_shutdown())
-                return await self._process.wait()
-        except TimeoutError as exc:
-            await self.terminate()
-            raise MineflayerProcessEnded(
-                "Mineflayer bridge did not exit after shutdown request"
-            ) from exc
+                evidence["stage"] = "write"
+                await self._send(encode_shutdown(), terminal=True)
+                evidence["stage"] = "ack"
+                while (row := await self._read_message()) is not None:
+                    # Decode queued rows, but never publish observations or settle effects here.
+                    if isinstance(row, MineflayerShutdownAck):
+                        if evidence["ack_seq"] is not None:
+                            raise MineflayerProcessIOError("duplicate Mineflayer shutdown ACK")
+                        evidence["ack_seq"] = row.seq
+                        assert self._process.stdin is not None
+                        # readline.close() does not retire the Node stdin pipe. Only the
+                        # matching ACK proves it is safe not to send any more input.
+                        self._process.stdin.close()
+                        evidence["stdin_close_requested"] = True
+                        evidence["stage"] = "stdout"
+                    elif isinstance(row, MineflayerConnectionEnd):
+                        if evidence["connection_end_seq"] is not None:
+                            raise MineflayerProcessIOError("duplicate Mineflayer connection end")
+                        evidence["connection_end_seq"] = row.seq
+                        if evidence["ack_seq"] is None:
+                            raise MineflayerProcessEnded("Mineflayer disconnected before shutdown ACK")
+                    elif isinstance(row, (MineflayerAdapterErrorMessage, MineflayerCommandError)):
+                        raise MineflayerProcessIOError("Mineflayer reported a shutdown error")
+                evidence["stdout_eof"] = True
+                evidence["stage"] = "exit"
+                code = await self._process.wait()
+                if evidence["ack_seq"] is None:
+                    raise MineflayerProcessEnded("Mineflayer stdout ended without shutdown ACK")
+                if code != 0:
+                    raise MineflayerProcessEnded("Mineflayer did not exit cleanly after shutdown")
+                if evidence["connection_end_seq"] is None:
+                    raise MineflayerProcessEnded("Mineflayer connection end unconfirmed")
+                self._closed_cleanly = True
+                evidence.update(status="CLEAN", stage="complete")
+                return code
+        except (Exception, asyncio.CancelledError) as exc:
+            if self._process.returncode is None:
+                evidence["fallback_attempted"] = True
+                await self.terminate()
+            if isinstance(exc, TimeoutError):
+                raise MineflayerProcessEnded(
+                    f"Mineflayer shutdown timed out at {evidence['stage']}"
+                ) from exc
+            raise
+        finally:
+            evidence["exit_code"] = self._process.returncode
+            trace.emit("native.stop", evidence=evidence)
+            # One stderr row even in the standard CLI with default log levels.
+            # Keep evidence separate from the stdout protocol and save-point claims.
+            try:
+                print(json.dumps(evidence, separators=(",", ":")), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
 
     async def terminate(self) -> int:
         """Terminate the owned child without retrying or launching a replacement."""
 
+        self._closing = True
         return await _terminate_child(self._process)
 
-    async def _send(self, line: str) -> None:
+    async def _send(self, line: str, *, terminal: bool = False) -> None:
+        if self._closing and not terminal:
+            raise MineflayerProcessIOError("Mineflayer shutdown has started")
         if self._process.returncode is not None:
             raise MineflayerProcessEnded(
                 "cannot send to ended Mineflayer bridge; "

@@ -22,6 +22,13 @@ for this adapter.
   defaults to refusing respawn. Unknown disconnects, malformed messages and
   unconfirmed release do not grant reconnect. Shutdown addresses only the
   owned child, with bounded TERM and KILL waits.
+- For a normal stop, Runtime joins the observation reader before the
+  process session reads the terminal JSONL. It sends one shutdown command,
+  closes its input after the same stream's ACK, and checks native connection
+  end, stdout EOF and exit 0 separately. The stderr `native_stop` record
+  does not assert a Paper save or a Self save. Leave stdout to this reader;
+  do not attach a second trial-only drainer. Failed attachments are retired
+  without treating that cleanup as a normal stop.
 
 Before MOVE or another physical operation, retain the existing §8/WB11
 pre-dispatch WAL, receipt/observation correlation and STOP/release/settling.
@@ -63,13 +70,14 @@ READY requires a native spawn. Healthy activation shows an empty
 reuse of earlier frames. Unsupported settings fail instead of falling back
 to a mock world. No write-capable opcode is exposed.
 
-## Separate one-shot DEV adapter
+## Separate opt-in DEV adapter
 
 `world = "minecraft_dev"` requires exactly `[minecraft_dev]` with
 `isolated_dev = true`, a dedicated non-default `port`, a dedicated `username`,
 an explicit `operations` list, and `chat` set to `"off"`, `"receive"` or
 `"reply_public"`. The list accepts `EAT`, `ATTACK` and `REST`. To include
-`MOVE`, and only then, the section must also set `move = "adjacent_once"`.
+`MOVE`, and only then, choose `move = "observed_steps"` or the original
+`"adjacent_once"` fixture (see below).
 Empty operations require a non-off chat mode. A start additionally requires
 `--arm-isolated-dev` on the local CLI; Console cannot start/restart it,
 and transport loss never retries this grant. Configuration is not permission
@@ -93,7 +101,32 @@ to use an existing world. No server or account is provisioned here.
 - REST issues no control. It requires a stationary, clear site; the measured
   interval may complete without recovery. Movement, injury, threat, loss of
   evidence or an admitted competing operation interrupts the wait.
-- [One observed forward step](v02-b2-move-transaction.md) is the only
-  configured MOVE source. It requires a currently witnessed clear lane, a
-  normal L1 choice and a fresh probe. No home, general path or successful
-  movement is inferred from coordinates or an acknowledgment.
+- Each [observed forward step](v02-b2-move-transaction.md) requires a
+  currently witnessed clear lane, a normal L1 choice and a fresh probe. No
+  home, general path or successful movement is inferred from coordinates
+  or an acknowledgment.
+
+### Ordinary observed steps (DEV)
+
+`move = "observed_steps"` opts into repeatable forward strides on confirmed flat
+footing in the isolated World Body. `adjacent_once` still offers only one
+source for the original fixture; the prepared home routes are unchanged.
+
+Each stride is its own ordinary L1 choice (or DEFER), not a queued route or
+an automatic retry. A stride is bound to the actual observed start pose, not
+an assumed cell centre. The native checks keep the three-cell forward lane
+and, where the player's footprint spans it, the trailing support clear. A
+settled stride may progress without entering the adjoining cell; only
+confirmed entry within the endpoint tolerance counts as arrival. The
+existing 200 ms watchdog, before/START witness, durable reservation, explicit
+STOP and quiet settlement apply independently to each stride.
+
+Only after a committed settlement with at least 0.30 blocks of forward
+progress does the current Body issue one read-only correlated observation
+naming the previous, consumed step. The native owner requires its matched
+STOP, the same live actor and local world, and new quiet, safe footing. It
+allocates a different observation source, never rearms the consumed one.
+Runtime publishes that source after the prior Body operation is released.
+No fresh source, wrong correlation, or an unresolved stop does not grant
+another MOVE. This is flat local movement, not general pathfinding, mining,
+or a real-world qualification.

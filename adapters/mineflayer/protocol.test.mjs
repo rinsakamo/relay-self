@@ -289,7 +289,7 @@ test('snapshot exposes survival facts without appraisal labels', () => {
     health: 12,
     food: 7,
     food_saturation: 5,
-    oxygen_level: 20,
+    oxygen_level: null,
     position: { x: 1.5, y: 64, z: -2.25 },
     time: {
       time_of_day: 13000,
@@ -472,29 +472,22 @@ test('snapshot represents unobserved oxygen as null', () => {
   assert.equal(snapshot.oxygen_level, null)
 })
 
-test('snapshot still fails closed for malformed observed oxygen', () => {
-  assert.throws(
-    () => snapshotFromBot({
-      health: 20,
-      food: 20,
-      foodSaturation: 5,
-      oxygenLevel: Number.NaN,
-      time: {
-        timeOfDay: null,
-        day: null,
-        isDay: null
-      },
-      entity: {
-        id: 1,
-        position: { x: 0, y: 64, z: 0 }
-      },
-      inventory: {
-        items: () => []
-      },
-      entities: {}
-    }),
-    /bot\.oxygenLevel must be a finite number/
-  )
+test('snapshot uses only nonnegative scoped oxygen, never the mutable bot cache', () => {
+  const bot = {
+    health: 20, food: 20, foodSaturation: 5,
+    entity: { id: 1, position: { x: 0, y: 64, z: 0 } },
+    inventory: { items: () => [] }, entities: {}
+  }
+  for (const cache of [20, -1, Number.NaN, undefined]) {
+    bot.oxygenLevel = cache
+    assert.equal(snapshotFromBot(bot).oxygen_level, null)
+  }
+  const scope = { handKnown: () => false, currentEntity: () => false }
+  for (const [value, expected] of [[20, 20], [0, 0], [null, null], [-1, null], [Infinity, null]]) {
+    assert.equal(snapshotFromBot(bot, undefined, {
+      ...scope, oxygenLevel: () => value
+    }).oxygen_level, expected)
+  }
 })
 
 test('snapshot allows time to remain null before first time update', () => {
@@ -631,4 +624,46 @@ test('witnessed NPC binding requires a valid, scoped observation generation', ()
   }
   assert.equal(parseCommand({ ...raw, seen_since: 3 }).seen_since, 3)
   assert.throws(() => parseCommand({ type: 'effect', effect: 'consume_held', action_id: 'a', witness: 'w', seen_since: 1 }))
+})
+
+
+test('life view must be explicitly negotiated on the pinned isolated adapter', () => {
+  const opts = ['--port', '25579', '--version', '1.21.8', '--life-view', 'v1']
+  assert.equal(parseArgs(opts).life_view, 'v1')
+  assert.throws(() => parseArgs(['--life-view', 'v1']))
+  assert.throws(() => parseArgs([...opts, '--host', 'example.invalid']))
+  assert.throws(() => parseArgs([...opts, '--life-view', 'v1']))
+})
+
+test('C1 clock emits the first qualified sample and coarse boundary crossings only', () => {
+  const sample = tick => ({ day: 0, timeOfDay: tick, isDay: tick < 13000 })
+  assert.equal(shouldEmitTimeObservation(0, true, sample(11780), null), true)
+  assert.equal(shouldEmitTimeObservation(0, true, sample(11799), 11780), false)
+  assert.equal(shouldEmitTimeObservation(0, true, sample(11800), 11780), true)
+  assert.equal(shouldEmitTimeObservation(0, true, sample(11800)), false)
+  assert.equal(shouldEmitTimeObservation(0, true, sample(13000), 12999), true)
+  assert.equal(shouldEmitTimeObservation(0, false, sample(24000), 13000), false)
+})
+
+test('independent isolated permissions never arm a different optional Skill effect', () => {
+  const effects = { look: 'look_at_observed', release: 'drop_dirt', equipment: 'equip_head' }
+  const names = Object.keys(effects)
+  for (let mask = 0; mask < 8; mask++) {
+    const capabilities = Object.fromEntries(names.map((name, n) => [name, !!(mask & (1 << n))]))
+    for (const [permission, effect] of Object.entries(effects)) {
+      const row = { type: 'effect', effect, action_id: `r:${effect}`, witness: 'r:before' }
+      if (capabilities[permission]) {
+        assert.deepEqual(parseCommand(row, undefined, undefined, capabilities), row)
+      } else {
+        assert.throws(() => parseCommand(row, undefined, undefined, capabilities))
+      }
+    }
+    const cancel = { type: 'cancel_equipment', action_id: 'r:equip_head', witness: 'r:before' }
+    if (capabilities.equipment) {
+      assert.deepEqual(parseCommand(cancel, undefined, undefined, capabilities), cancel)
+    } else {
+      assert.throws(() => parseCommand(cancel, undefined, undefined, capabilities))
+    }
+    assert.throws(() => parseCommand({ ...cancel, action_id: 'r:drop_dirt' }, undefined, undefined, capabilities))
+  }
 })

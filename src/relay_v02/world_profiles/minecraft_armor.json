@@ -1,0 +1,11 @@
+{
+  "slots": [
+    {"role": "head", "slot": 5, "suffix": "helmet"},
+    {"role": "chest", "slot": 6, "suffix": "chestplate"},
+    {"role": "legs", "slot": 7, "suffix": "leggings"},
+    {"role": "feet", "slot": 8, "suffix": "boots"}
+  ],
+  "materials": [
+    "leather", "golden", "chainmail", "iron", "diamond", "netherite"
+  ]
+}

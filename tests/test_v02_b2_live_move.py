@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
 
@@ -14,8 +15,9 @@ from adapters.mineflayer.python_protocol import (
     MineflayerLaunchConfig,
     parse_mineflayer_line,
 )
-from adapters.mineflayer.v02_live import LiveBody, RouteFix
+from adapters.mineflayer.v02_live import LiveBody
 from adapters.mineflayer.v02_move import MoveHold, MoveJournal
+from adapters.mineflayer.v02_return import RouteFix, ShelterReadback, ShelterReturn, TravelEstimate
 from relay_v02.plugins import MockBackend, Ref
 from relay_v02.storage import create, restore
 from test_mineflayer_process_session import observation_line
@@ -33,6 +35,7 @@ class ScriptedChild:
         self.inbox, self.readers, self.sent = asyncio.Queue(), set(), []
         self.process_returncode = None
         self.seq = self.tick = 0
+        self.day_start = 100
         self.x = 0
         self.food = 20
         self.health = 20
@@ -55,7 +58,8 @@ class ScriptedChild:
             food=self.food,
             inventory=[dict(name="bread", slot=9, count=self.bread)] if self.bread else [],
         )
-        data["snapshot"]["time"]["time_of_day"] = 100 + self.tick
+        clock = self.day_start + self.tick
+        data["snapshot"]["time"].update(time_of_day=clock, is_day=clock < 13000)
         data["snapshot"]["position"]["x"] = self.x
         if request_id:
             data["request_id"] = request_id
@@ -71,6 +75,11 @@ class ScriptedChild:
     async def shutdown(self):
         self.process_returncode = 0
         return 0
+
+    async def terminate(self):
+        if self.process_returncode is None:
+            self.process_returncode = -15
+        return self.process_returncode
 
     def ack(self, key, kind):
         self.seq += 1
@@ -101,10 +110,22 @@ class ScriptedChild:
         self.ack(key, "clear_controls")
 
 
+def shelter_sample(row, *, site="known-home", remaining=2.0, present=False, ticks=900):
+    # These are two independent, scripted owner inputs for the accepted row.
+    return (
+        ShelterReadback(
+            "fixture-world", "overworld", row.session_id, row.seq, row.request_id,
+            row.snapshot.actor, site, True, present,
+        ),
+        TravelEstimate(site, "forward", remaining, ticks, "observed-fixture-travel"),
+    )
+
+
 def make_body(root, monkeypatch, route=None):
     self_id = create(root, "fixture", [])
     journal = MoveJournal.create(root / "world.sqlite3", self_id)
     child = ScriptedChild(journal)
+    child.emit("time")  # First qualified clock is after admission, not the spawn cache.
 
     async def launch(*a, **kw):
         return child
@@ -115,18 +136,11 @@ def make_body(root, monkeypatch, route=None):
 
     def home(row):
         remaining = 1.05 - row.snapshot.position.x
-        return RouteFix(
-            row.session_id,
-            row.seq,
-            "known-home",
-            "forward",
-            remaining,
-            20 if remaining <= 0.45 else 1,
-            "fixture-only",
-        )
+        return shelter_sample(row, remaining=remaining, present=row.snapshot.position.x > 0.8)
 
     return child, LiveBody(
-        CONFIG, journal=journal, operations=frozenset({"MOVE"}), route=route or home
+        CONFIG, journal=journal, operations=frozenset({"MOVE"}),
+        route=ShelterReturn("fixture-world", "overworld", 1100, 100, route or home),
     )
 
 
@@ -149,6 +163,9 @@ def test_two_acks_are_not_a_move_outcome_and_final_probe_reaches_context(
             trace = event["native_evidence"]
             assert trace["before"] < trace["ack"] < trace["stop"] < trace["after"]
             assert session.perception.sequence == trace["after"]
+            # 1 → 0 changed the number, not the risk or the blocked route.
+            if mode == "blocked":
+                assert session.perception.get("ReturnMargin").state.value == 0
             assert rows(body.journal.path)[0][1] == "NATIVE_MOVE_SETTLED"
             assert session.perception.get("AtShelter").state.value == int(mode == "ok")
             assert body.journal.ready() and not session.execution.runs
@@ -165,15 +182,16 @@ def test_stale_route_and_foreign_session_cannot_issue_and_unresolved_prevents_at
     tmp_path, monkeypatch
 ):
     root = tmp_path / "self"
-    child, body = make_body(
-        root,
-        monkeypatch,
-        lambda row: RouteFix(row.session_id, row.seq - 1, "known-home", "forward", 2.0, 1, "stale"),
-    )
+    def stale(row):
+        witness, route = shelter_sample(row)
+        return replace(witness, sequence=row.seq - 1), route
+
+    child, body = make_body(root, monkeypatch, stale)
     ref = Ref(body.journal.self_id, "current", "run", "request")
 
     async def case():
         await body.connect(ref.self_id, "current")
+        await body.observe()
         await body.observe()
         assert (await body.operate("MOVE", "shelter", ref)).reason == "STALE_TARGET"
         assert (
@@ -214,7 +232,7 @@ def test_cancellation_after_dispatch_stops_once_and_holds_reissue(tmp_path, monk
 
 @pytest.mark.parametrize("remaining, duration", [(2, 200), (1, 150), (0.7, 100)])
 def test_approach_releases_earlier_without_extending_watchdog(remaining, duration):
-    fix = RouteFix("native", 1, "shelter", "forward", remaining, 1, "evidence")
+    fix = RouteFix("native", 1, "shelter", "forward", remaining, 1, False)
     assert fix.release_ms == duration
 
 
@@ -223,11 +241,9 @@ def test_initial_probe_owns_route_admission_and_progress_baseline(tmp_path, monk
     def project(row):
         before = row.kind == "probe" and row.request_id.endswith(":before")
         destination = "new" if change == "destination" and before else "origin"
-        margin = 20 if change == "goal" and before else 1
+        ticks = 100 if change == "goal" and before else 900
         distance = 5 if row.kind == "spawn" else (3 if before else 3.2)
-        return RouteFix(
-            row.session_id, row.seq, destination, "forward", distance, margin, "trusted"
-        )
+        return shelter_sample(row, site=destination, remaining=distance, ticks=ticks)
 
     root = tmp_path / "self"
     child, body = make_body(root, monkeypatch, route=project)
@@ -252,8 +268,6 @@ def test_initial_probe_owns_route_admission_and_progress_baseline(tmp_path, monk
 
 
 def test_rejected_post_stop_probe_cannot_clear_move_reservation(tmp_path, monkeypatch):
-    from dataclasses import replace
-
     root = tmp_path / "self"
     child, body = make_body(root, monkeypatch)
     receive = child.receive
@@ -276,6 +290,8 @@ def test_rejected_post_stop_probe_cannot_clear_move_reservation(tmp_path, monkey
         assert not body.journal.ready()
         assert rows(body.journal.path)[0][1] == "PREPARED_UNRESOLVED"
         assert not body.restart_safe
+        assert child.process_returncode == -15
+        assert await child.terminate() == -15
 
     asyncio.run(case())
 

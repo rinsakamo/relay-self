@@ -172,7 +172,10 @@ def test_shutdown_detaches_and_cancels_before_waiting_for_inference_stop(
             # The reader must remain available for ordinary cancellation evidence.
             await asyncio.wait_for(session.perception.wait_through(enqueue(child).seq), 1)
             (ended,) = history(session.individual.continuity, "RUN_ENDED")
-            assert (ended["outcome"], ended["reason"]) == ("UNKNOWN", "CANCELLED_AFTER_DISPATCH")
+            assert (ended["outcome"], ended["reason"]) == (
+                (None, "STOPPING_BEFORE_START") if gate == ":before" else
+                ("UNKNOWN", "CANCELLED_AFTER_DISPATCH")
+            )
             assert not inspect(session, "cognition", {})["reflex_active"]
             assert not history(session.individual.continuity, "SELECTED")
         finally:
@@ -181,8 +184,8 @@ def test_shutdown_detaches_and_cancels_before_waiting_for_inference_stop(
                 if not request.proof.done():
                     request.proof.set_result(True)
             await asyncio.wait_for(worker, 2)
-        assert not body.restart_safe and child.process_returncode == 0
         issued = gate == ":after:0"
+        assert body.restart_safe == (not issued) and child.process_returncode == 0
         assert child.sent == (["attack"] if issued else [])
         assert [row[2] for row in records(body.journal)] == (
             ["PREPARED_UNRESOLVED"] if issued else []
@@ -237,6 +240,6 @@ def test_stopping_during_death_join_cannot_recancel_reflex_cleanup(tmp_path, mon
             await asyncio.wait_for(worker, 2)
         assert not child.sent and not records(body.journal)
         (ended,) = history(session.individual.continuity, "RUN_ENDED")
-        assert ended["reason"] == "CANCELLED_AFTER_DISPATCH"
+        assert (ended["outcome"], ended["reason"]) == (None, "STOPPING_BEFORE_START")
 
     asyncio.run(run())

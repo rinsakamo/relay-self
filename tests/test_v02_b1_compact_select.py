@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from relay_v02.budget import BudgetTargets
-from relay_v02.calibration import calibration_inputs
 from relay_v02.llama_profile import llama_profile_preparation
 from relay_v02.plugins import MockBackend
 from relay_v02.profile import Measurements, Sample
@@ -30,11 +29,12 @@ class Recording(MockBackend):
 
 
 def observed():
-    selects, _ = calibration_inputs()
-    # Deliberately synthetic usage and timing; no actual throughput is claimed.
+    # Deliberately synthetic historical measured lengths, usage and timing.
+    # This preserves the original 487-character narrow-profile challenge
+    # after optional choice context grows. Actual calibration has its own tests.
     samples = tuple(
-        Sample("SELECT", len(text), 100 + i * 100, ms)
-        for i, ((text, _), ms) in enumerate(zip(selects, (100, 300, 600), strict=True))
+        Sample("SELECT", length, 100 + i * 100, ms)
+        for i, (length, ms) in enumerate(zip((487, 975, 2141), (100, 300, 600), strict=True))
     )
     return Measurements(500, ("A", "B", "C"), (*samples, Sample("THINK", 532, 150, 100)))
 
@@ -117,3 +117,23 @@ def test_second_native_food_opportunity_survives_ordinary_profile_budget(
         assert restore(root).continuity.recent()[1] == first
 
     asyncio.run(case())
+
+
+def test_profile_growth_compacts_only_zero_food_in_prompt_not_inventory_evidence():
+    from relay_v02.decision import compact_select
+
+    inventory = [["carrot", 2], ["potato", None], ["beetroot", 0], ["beef", 0]]
+    current = {"health": 20, "hunger": 8, "carrot": 2, "potato": None,
+               "beetroot": 0, "beef": 0, "food_inventory": inventory}
+    body = {
+        "current": current, "recent": [], "active": [], "goals": [],
+        "understanding": [], "profile": "DECISION",
+        "options": {"A": {"skill": {"skill_id": "EAT", "target": "carrot",
+                                  "version": 1, "profile": "DIRECT"}}, "B": "DEFER"},
+    }
+    compact_select(body, 487, minimum=True)
+    assert body["current"]["food_inventory"] == [["carrot", 2], ["potato", None]]
+    assert body["current"]["observed_zero_food_count"] == 2
+    assert body["current"]["health"] == 20 and body["current"]["hunger"] == 8
+    assert body["options"]["A"]["skill"]["target"] == "carrot"
+    assert current["food_inventory"] == inventory and current["beetroot"] == 0

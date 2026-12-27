@@ -171,12 +171,17 @@ def test_no_retention_without_terminal_usage_or_actual_dispatch(tmp_path, monkey
             assert cog.inspected_input(previous)
             fixture.failure = failure
             await seen(session, body, Speech(2, "次は？", "A", "route"))
-            await until(lambda: cog.latest["decision_id"] != previous
+            # Missing usage follows a confirmed completion, but cannot
+            # supply a valid identifier: one fresh SELECT may also fail.
+            # The over-budget Context path never dispatches a request.
+            dispatches = 4 if failure == "missing" else 2
+            await until(lambda: len(pairs) >= dispatches and cog.latest["decision_id"] != previous
                         and cog.latest["status"] != "INFERENCE")
             assert not cog.inspected_input(previous)
             assert not cog.inspected_input(cog.latest["decision_id"])
             assert cog.inspected_input(cog.latest_think["decision_id"])["messages"] == pairs[1]
-            assert len(pairs) == 2 + (failure == "missing")
+            assert len(pairs) == dispatches
+            assert len(events(session, "RUN_ENDED")) == 1
         finally:
             stop.set()
             await asyncio.wait_for(worker, 2)

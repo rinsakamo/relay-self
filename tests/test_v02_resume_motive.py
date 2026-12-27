@@ -1,0 +1,44 @@
+"""Resume identity can influence SELECT, never supply an execution grant."""
+
+from dataclasses import replace
+
+import pytest
+
+from relay_v02.resume_motive import ResumeBook, ResumeTarget
+
+TARGET = ResumeTarget("self", "session", 1, ("minecraft:overworld", 1), "explore", "MOVE", (2, -60, 3))
+
+
+def test_distinct_fresh_frame_and_explicit_safety_required():
+    book = ResumeBook()
+    assert book.pause(TARGET, 12)
+    assert not book.match(TARGET, 12, True)
+    assert not book.match(TARGET, 13, False)
+    assert not book.match(TARGET, 13, None)
+    assert book.match(TARGET, 13, True)
+    book.consume()
+    assert not book.pause(TARGET, 14)
+    assert book.pending is None
+
+
+@pytest.mark.parametrize("change", [
+    {"self_id": "different"}, {"session_id": "new"}, {"body_epoch": 2},
+    {"world_scope": ("minecraft:overworld", 2)}, {"goal_id": "other"},
+    {"skill_id": "REST"}, {"cell": (2, -60, 4)},
+])
+def test_cannot_transfer_motive(change):
+    book = ResumeBook()
+    assert book.pause(TARGET, 1)
+    assert not book.match(replace(TARGET, **change), 2, True)
+
+
+def test_single_pending_and_expiry_do_not_allow_same_key_replay():
+    book = ResumeBook()
+    other = replace(TARGET, cell=(2, -60, 4))
+    assert book.pause(TARGET, 1) and book.pause(other, 2)
+    assert not book.match(TARGET, 3, True)
+    assert book.match(other, 258, True)
+    assert not book.match(other, 259, True)
+    assert book.pending is None and not book.pause(other, 260)
+    book.clear()
+    assert book.pause(other, 261)

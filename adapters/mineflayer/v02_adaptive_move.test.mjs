@@ -1,0 +1,1547 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { createRequire } from 'node:module'
+import test from 'node:test'
+import { createControlPulse } from './bridge_hooks.mjs'
+import { snapshotFromBot } from './protocol.mjs'
+import { DESTINATION_WALK_MS, observedSteps } from './v02_walk.mjs'
+
+const require = createRequire(import.meta.url)
+const pinned = createRequire(require.resolve('mineflayer/package.json'))
+const { Vec3 } = pinned('vec3')
+const { Physics, PlayerState } = pinned('prismarine-physics')
+const registry = pinned('prismarine-registry')('1.21.8')
+const Block = pinned('prismarine-block')(registry)
+const physics = Physics(registry, {})
+const xyz = p => [p.x,p.y,p.z]
+const cell = p => xyz(p).join(':')
+const key = d => ['place',d.seq,...xyz(d)].join(':')
+
+function fixture ({ chest, pig, food, foodItem='porkchop', columns, blockMap, home=()=>null, yaw=0, initial = new Vec3(.5,0,.5) } = {}) {
+  const self = { id: 1, uuid: 'Self', type: 'player', yaw, pitch: 0, onGround: true,
+    effects: {}, attributes: {}, velocity: new Vec3(0,-.0784,0), position: initial }
+  const foreign = pig ? { id: 7, uuid: 'pig original', type: registry.entitiesByName.pig.type, entityType:registry.entitiesByName.pig.id,
+    name: 'pig', position: pig, birth: { bornAt: 1 }, width: .9, height: .9 } : food && {
+    id:7, uuid:'food drop', type:'other', name:'item', entityType:registry.entitiesByName.item.id,
+    position:food, birth:{bornAt:1}, width:.25, height:.25, getDroppedItem:()=>({name:foodItem})
+  }
+  const control = Object.fromEntries(['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint'].map(k => [k, false]))
+  const writes = []
+  let clock = 0
+  const bot = Object.assign(new EventEmitter(), {
+    version: '1.21.8', entity: self, entities: { 1: self, ...(foreign ? { 7: foreign } : {}) },
+    registry, physicsEnabled: true, physics,
+    game: { gameMode: 'survival', dimension: 'overworld' },
+    time: { timeOfDay: 100, day: 0, isDay: true }, health: 20, food: 20, foodSaturation: 0,
+    inventory: { slots: [], items: () => [] }, world: {}, jumpQueued: false, jumpTicks: 0,
+    fireworkRocketDuration: 0, _client: Object.assign(new EventEmitter(), { state: 'play' }),
+    async look (yaw, pitch, force) {
+      assert.equal(force,true)
+      const sensitivity = .15 * Math.PI / 180
+      self.yaw += Math.round((yaw - self.yaw) / sensitivity) * sensitivity
+      self.pitch = pitch
+    },
+    setControlState (k,v) {
+      control[k]=v
+      if (k==='jump' && v) this.jumpQueued=true
+      writes.push({ t: clock, k, v })
+    },
+    getControlState (key) { return !!control[key] },
+    blockAt (point) {
+      const p = point.floored()
+      const name = chest && cell(p)===cell(chest) ? 'chest' :
+        blockMap?.(p) ?? (p.y===-1 ? 'grass_block' : 'air')
+      const b=Block.fromStateId(registry.blocksByName[name].defaultState,0)
+      b.position=p
+      return b
+    }
+  })
+  let foodId = 7
+  function spawnFood(position) {
+    food = position; foodId = 8
+    bot.entities[foodId] = {
+      id:foodId, uuid:'new food drop', type:'other', name:'item', entityType:registry.entitiesByName.item.id,
+      position, birth:{bornAt:n}, width:.25, height:.25, getDroppedItem:()=>({name:foodItem})
+    }
+  }
+  let n=1, actorSince=1, armCount=0, until=null
+  const pulse = createControlPulse(bot,assert.fail,
+    (_cb,ms) => { until = clock + ms; ++armCount; return armCount },
+    () => { until = null })
+  columns={ level: ()=>'overworld',epoch:()=>1,has:columns ?? (()=>true) }
+  const steps=observedSteps(bot,pulse,columns,e=>e?.birth,true,true,()=>clock,home)
+  bot.emit('inject_allowed')
+  const sample=()=>({
+    ...snapshotFromBot(bot,undefined,{ handKnown:()=>true,currentEntity:()=>true }),
+    actor: { entity_id: 1,spawn_seq: actorSince },
+    ...(chest || food ? { observed_objects: { level:'overworld',epoch:1,blocks:chest?[{ ...chest,block:'chest' }]:[],drops:food?[{entity_id:foodId,born_seq:bot.entities[foodId].birth.bornAt,item:foodItem}]:[] }} : {})
+  })
+  const project=(id,settled,destination,released=false)=>steps.project(sample(),++n,id,settled,destination,released)
+  function begin (id='move', frontier=false, subject=null) {
+    const row=project()
+    assert.ok(row,'no initial walking grant')
+    assert.ok(row.walk.destination || frontier || subject,'no initial destination')
+    const target=subject==='home' ? key(row.walk.fixed_destinations.find(d=>d.kind==='home')) : subject ?? (frontier ? ['frontier',row.source_seq,16].join(':') : key(row.walk.destination))
+    const before={ id:id+':before',footing:project(id+':before') }
+    const command={ witness:before.id, action_id:id+':start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:target }
+    assert.equal(steps.admit(sample(),before,command),true)
+    assert.equal(steps.admit(sample(),before,command),false)
+    assert.equal(pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+    assert.equal(pulse.steer(null),true)
+    return { row,target,id }
+  }
+  const trajectory = []
+  function tick () {
+    if (until !== null && clock >= until) pulse.stop()
+    physics.simulatePlayer(new PlayerState(bot,control),{ getBlock:bot.blockAt }).apply(bot)
+    clock += 50
+    bot.time.timeOfDay++
+    bot.emit('physicsTick')
+    trajectory.push(xyz(self.position))
+  }
+  function follow (run, before=null) {
+    for(let i=0;i<280 && pulse.active();i++) {
+      before?.(i)
+      tick()
+    }
+    const status = steps.driveStatus(run.id+':watch:0')
+    assert.ok(status,JSON.stringify({p:xyz(self.position), clock, recent:trajectory.slice(-5)}))
+    assert.equal(status.target,run.target)
+    assert.equal(pulse.active(),false)
+    return status
+  }
+  function finish (run, settle=true) {
+    pulse.stop()
+    steps.noteStop({ action_id:run.id+':stop',witness:run.id+':before' })
+    if (settle) for(let i=0;i<30;i++) tick()
+    assert.equal(project(run.id+':next',run.row.source_seq,run.target),null)
+    assert.equal(armCount,1)
+    assert.ok(!Object.values(control).some(Boolean),'controls remained active')
+    return steps.destinationStatus()
+  }
+  return { bot,self,foreign,begin,tick,follow,finish,trajectory,writes,pulse,steps,project,sample,spawnFood,
+    freshActor:()=>{actorSince=n+1;return {entity:self,id:self.id,uuid:self.uuid,since:actorSince}} }
+}
+
+test('diagonal fixed point: steering reaches with one START/STOP and pinned CPU physics', () => {
+  const f=fixture({chest:new Vec3(8,0,-8)})
+  const r=f.begin()
+  assert.equal(f.follow(r).status,'ARRIVED',JSON.stringify(f.trajectory.slice(-12)))
+  assert.deepEqual(f.finish(r),{target:r.target,status:'ARRIVED',next_walk:'CANDIDATE'})
+  assert.ok(f.self.position.x>5 && f.self.position.z<-5)
+})
+
+test('fixed point: bounded detour around a two-block-high wall', () => {
+  const f=fixture({chest:new Vec3(0,0,-9),blockMap:p=>
+    p.z===-3 && Math.abs(p.x)<=1 && (p.y===0 || p.y===1) ? 'stone' : undefined})
+  const r=f.begin()
+  assert.equal(f.follow(r).status,'ARRIVED',JSON.stringify(f.trajectory.slice(-12)))
+  assert.deepEqual(f.finish(r),{target:r.target,status:'ARRIVED',next_walk:'CANDIDATE'})
+  assert.ok(f.trajectory.some(([x,,z])=>Math.abs(x)>1.5 && z<-3.3))
+  assert.ok(f.writes.every(({k,v})=>k!=='jump' || !v))
+})
+
+test('fixed point: one full safe step jumps, lands, and confirms the destination height', () => {
+  const f=fixture({chest:new Vec3(0,1,-8),blockMap:p=>
+    p.z<=-3 && p.z>=-12 && Math.abs(p.x)<=3 && p.y===0 ? 'stone' : undefined})
+  const r=f.begin()
+  assert.equal(r.row.walk.destination.y,1)
+  assert.equal(f.follow(r).status,'ARRIVED',JSON.stringify(f.trajectory.slice(-12)))
+  assert.deepEqual(f.finish(r),{target:r.target,status:'ARRIVED',next_walk:'CANDIDATE'})
+  assert.equal(f.self.position.y,1)
+  assert.equal(f.writes.filter(({k,v})=>k==='jump' && v).length,1)
+  assert.ok(f.trajectory.some(([,y])=>y>1))
+})
+
+test('tracker follows the latest received same pig, not its original cell', () => {
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  const r=f.begin()
+  assert.deepEqual(r.row.walk.destination.subject,{entity_id:7,born_seq:1})
+  const stopped=f.follow(r,i=>{
+    if(i<62) f.foreign.position=f.foreign.position.offset(.115,0,-.032)
+  })
+  assert.deepEqual(stopped,{target:r.target,status:'ARRIVED'})
+  const outcome=f.finish(r)
+  assert.deepEqual(outcome,{target:r.target,status:'ARRIVED',
+    subject:{entity_id:7,born_seq:1,x:Math.floor(f.foreign.position.x),y:0,z:Math.floor(f.foreign.position.z)},next_walk:'CANDIDATE'})
+  assert.ok(Math.abs(outcome.subject.x-r.row.walk.destination.x)>2)
+})
+
+for (const mutation of ['lost','reused','changed-world','unsafe']) {
+  test('tracking cancels on '+mutation, () => {
+    const f=fixture({pig:new Vec3(.5,0,-10.5)})
+    const r=f.begin()
+    const status=f.follow(r,i=>{
+      if(i!==5) return
+      if(mutation==='lost') delete f.bot.entities[7]
+      if(mutation==='reused') f.bot.entities[7]={...f.foreign,uuid:'different pig',birth:{bornAt:2}}
+      if(mutation==='changed-world') f.bot.emit('forcedMove')
+      if(mutation==='unsafe') f.bot.health-=1
+    })
+    const expected = ['lost','reused'].includes(mutation) ? 'TARGET_LOST' : 'INTERRUPTED'
+    assert.equal(status.status,expected)
+    const final=f.finish(r)
+    if(mutation==='changed-world') {
+      assert.equal(final,null)  // cannot qualify the old-body authoritative read
+      assert.equal(f.project(),null)
+    } else {
+      assert.deepEqual(final,{target:r.target,status:expected,cause:mutation==='unsafe'?'STANCE':expected,next_walk:'CANDIDATE'})
+    }
+  })
+}
+
+test('directional exploration uses one adaptive pulse and remains bounded', () => {
+  const f=fixture()
+  const r=f.begin('frontier',true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.deepEqual(f.finish(r),{target:r.target,status:'ARRIVED',next_walk:'CANDIDATE'})
+  const dist=.5-f.self.position.z
+  assert.ok(dist>=15.35 && dist<=16,dist)
+  assert.ok(f.writes.every(({k,v})=>k==='forward' || !v))
+})
+
+test('unloading the newly entered column immediately releases the one active drive', () => {
+  const f=fixture({chest:new Vec3(0,0,26),yaw:Math.PI,initial:new Vec3(.5,0,13.5)})
+  const r=f.begin()
+  while(f.self.position.z < 16.4 && f.pulse.active()) f.tick()
+  assert.ok(f.self.position.z >=16.4)
+  assert.equal(f.pulse.active(),true)
+  f.bot.emit('chunkColumnUnload',new Vec3(0,0,16))
+  assert.equal(f.pulse.active(),false)
+  assert.equal(f.steps.driveStatus(r.id+':watch:0').status,'INTERRUPTED')
+  assert.deepEqual(f.finish(r),{target:r.target,status:'INTERRUPTED',cause:'INTERRUPTED',next_walk:'CANDIDATE'})
+})
+
+test('airborne body has no new grant after an upper-entity intrusion', () => {
+  const f=fixture({chest:new Vec3(0,1,-8),blockMap:p=>
+    p.z<=-3 && p.z>=-12 && Math.abs(p.x)<=3 && p.y===0 ? 'stone' : undefined})
+  const r=f.begin()
+  for(let n=0;n<100 && f.self.onGround && f.pulse.active();n++) f.tick()
+  assert.equal(f.self.onGround,false)
+  const entity={id:8,uuid:'upper',name:'bat',type:'ambient',position:new Vec3(.5,2.23,-2.5),width:.6,height:.6}
+  f.bot.entities[8]=entity
+  f.bot.emit('entityMoved',entity)
+  assert.equal(f.pulse.active(),false)
+  assert.equal(f.steps.driveStatus(r.id+':watch:0').status,'INTERRUPTED')
+  assert.equal(f.finish(r,false),null)
+  assert.equal(f.project(),null)
+})
+
+test('unknown registry clearance is never reported as a known physical obstacle', () => {
+  const f=fixture({chest:new Vec3(0,0,-9)})
+  const r=f.begin()
+  f.bot.entities[8]={id:99,name:'unusable',position:new Vec3(5,0,5)}
+  assert.equal(f.follow(r).status,'UNKNOWN')
+  delete f.bot.entities[8]
+  assert.deepEqual(f.finish(r), {target:r.target,status:'UNKNOWN',cause:'ENTITY_UNKNOWN',next_walk:'CANDIDATE'})
+})
+
+test('losing a target after near arrival but before linked settled read is not success', () => {
+  const f=fixture({pig:new Vec3(.5,0,-7.5)})
+  const r=f.begin()
+  assert.equal(f.follow(r).status,'ARRIVED')
+  delete f.bot.entities[7]
+  assert.deepEqual(f.finish(r), {target:r.target,status:'TARGET_LOST',cause:'TARGET_LOST',next_walk:'CANDIDATE'})
+})
+
+
+// Same physics and fixed origin; different slope distances used to fail
+// although the earliest slope happened to succeed.
+const riser = z=>p=> p.z<=z && Math.abs(p.x)<32 && p.y===0 ? 'stone' : undefined
+for (let z=-3;z>=-9;z--) {
+  for (const frontier of [false,true]) test((frontier?'frontier':'fixed')+' safe +1 starting at '+z, () => {
+    const f=fixture({...(frontier ? {} : {chest:new Vec3(0,1,-12)}),blockMap:riser(z)})
+    const r=f.begin('jump',frontier)
+    assert.equal(f.follow(r).status,'ARRIVED')
+    assert.equal(f.finish(r).status,'ARRIVED')
+    assert.equal(f.self.position.y,1)
+    assert.equal(f.writes.filter(({k,v})=>k==='jump' && v).length,1)
+    if (frontier) assert.ok(f.trajectory.every(([x,,z])=>Math.hypot(x-.5,z-.5)<=16))
+  })
+}
+
+test('frontier can detour a verified wall, then continue its original direction', () => {
+  const f=fixture({blockMap:p=>p.z===-6 && Math.abs(p.x)<=1 && (p.y===0 || p.y===1)?'stone':undefined})
+  const r=f.begin('detour',true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
+  assert.ok(f.trajectory.some(([x,,z])=>Math.abs(x)>1.5 && z<-6.3))
+  assert.ok(f.trajectory.every(([x,,z])=>Math.hypot(x-.5,z-.5)<=16))
+  assert.ok(.5-f.self.position.z>=15.35)
+})
+
+for (const [name,options,status,cause] of [
+  ['wall',{blockMap:p=>p.z===-6 && Math.abs(p.x)<=18 && (p.y===0 || p.y===1)?'stone':undefined},'BLOCKED','FOOT_CLEARANCE'],
+  ['unloaded',{columns:p=>p.z>=-6},'UNKNOWN','TERRAIN_UNKNOWN'],
+  ['missing floor',{blockMap:p=>p.z<=-8 && p.y===-1?'air':undefined},'BLOCKED','SUPPORT'],
+]) test('frontier stops before '+name+'; later independent safe direction opens', () => {
+  const f=fixture(options)
+  const r=f.begin('blocked',true)
+  const watch=f.follow(r)
+  assert.equal(watch.status,status)
+  assert.equal(watch.cause,cause)
+  assert.deepEqual(f.finish(r), {target:r.target,status,cause,next_walk:'CANDIDATE'})
+  const next=f.project('fresh')
+  assert.ok(next)
+  assert.ok(next.source_seq>r.row.source_seq)
+  assert.notEqual(next.walk.control,'forward')
+  assert.equal(f.steps.driveStatus(r.id+':watch:1'),null)
+})
+
+test('a new obstacle can make the post-stop preview and subsequent observation unavailable', () => {
+  let cage=false
+  const f=fixture({blockMap:p=>{
+    if(cage && (p.y===0 || p.y===1 || p.y===2 || p.y===3) && (Math.abs(p.x)>0 || p.z!==Math.floor(f.self.position.z))) return 'stone'
+    return p.z===-6 && Math.abs(p.x)<=18 && (p.y===0 || p.y===1)?'stone':undefined
+  }})
+  const r=f.begin('cage',true)
+  assert.equal(f.follow(r).status,'BLOCKED')
+  // The fixture supplies a changed observed world only after the body stops.
+  cage=true
+  const final=f.finish(r)
+  assert.equal(final.status,'BLOCKED')
+  assert.equal(final.next_walk,'NO_LANE')
+  assert.equal(f.project('fresh'),null)
+})
+
+for (const [name,yaw,initial,z] of [
+  ['last allowed axial jump',0,new Vec3(.5,0,.5),-14],
+  ['excluded axial jump too close to cap',0,new Vec3(.5,0,.5),-15],
+  ['excluded axial jump at cap',0,new Vec3(.5,0,.5),-16],
+  ['oblique within-bound approach',.47,new Vec3(.82,0,.13),-13],
+  ['oblique diagonal and noncentre',Math.PI/4,new Vec3(.12,0,.89),-11],
+]) test('bounded directional landing: '+name, () => {
+  const f=fixture({yaw,initial,blockMap:riser(z)})
+  const start=f.self.position.offset(0,0,0)
+  const r=f.begin('bounded',true)
+  const watch=f.follow(r)
+  const terminal=f.finish(r)
+  assert.ok(terminal)
+  assert.equal(terminal.status,watch.status)
+  if (name==='last allowed axial jump') {
+    assert.equal(terminal.status,'ARRIVED')
+    assert.equal(f.writes.filter(({k,v})=>k==='jump' && v).length,1)
+  }
+  if (name.startsWith('excluded')) assert.equal(f.writes.filter(({k,v})=>k==='jump' && v).length,0)
+  assert.ok(f.trajectory.every(([x,,z])=>Math.hypot(x-start.x,z-start.z)<=16+1e-9))
+})
+
+test('a frontier whose last linked position overshoots is never arrival', () => {
+  const f=fixture()
+  const r=f.begin('overshoot',true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  for(let n=0;n<24;n++) f.tick()
+  f.self.position = new Vec3(.5,0,-15.8)
+  const result=f.finish(r)
+  assert.equal(result.status,'UNKNOWN')
+  assert.equal(result.cause,'STANCE')
+})
+
+
+test('an uncertain entity registry at settlement is not evidence of absent walking lanes', () => {
+  const f=fixture({chest:new Vec3(0,0,-9)})
+  const r=f.begin('unknown-registry')
+  f.bot.entities[8]={id:99,name:'unusable',position:new Vec3(5,0,5)}
+  assert.equal(f.follow(r).status,'UNKNOWN')
+  assert.deepEqual(f.finish(r),{target:r.target,status:'UNKNOWN',cause:'ENTITY_UNKNOWN',next_walk:'UNKNOWN'})
+  assert.equal(f.project('fresh'),null)
+  delete f.bot.entities[8]
+  assert.ok(f.project('now-known'))
+})
+
+
+test('directional score keeps 48 flat heading/start pairs inside the real cap without axis stalls', () => {
+  for (let i=0;i<12;i++) {
+    for (const [x,z] of [[.08,.06],[.52,.52],[.94,.12],[.16,.93]]) {
+      const f=fixture({yaw:i*Math.PI/6+.073,initial:new Vec3(x,0,z)})
+      const r=f.begin('heading',true)
+      const label=JSON.stringify({i,x,z})
+      assert.equal(f.follow(r).status,'ARRIVED',label)
+      assert.equal(f.finish(r).status,'ARRIVED',label)
+      const dx=f.self.position.x-x,dz=f.self.position.z-z
+      assert.ok(dx*r.row.dx+dz*r.row.dz>=15.35,label)
+      assert.ok(f.trajectory.every(([px,,pz])=>Math.hypot(px-x,pz-z)<=16+1e-9),label)
+    }
+  }
+})
+
+
+// Width-one passage; the ordinary direct lane at x=.40/.60 uses a
+// wider off-axis envelope and cannot issue even a one-block stripe.
+const corridor = p=>p.x!==0 && p.y>=0 && p.y<=3 ? 'stone' : undefined
+const soleRise = p=>(p.x!==0 || p.z>0) && p.y>=0 && p.y<=3 ? 'stone' :
+  p.x===0 && p.z<0 && p.y===0 ? 'stone' : undefined
+
+function routeCommand(f,id='route') {
+  const row=f.project()
+  assert.ok(row)
+  assert.equal(row.walk.route_only,true)
+  const target=row.walk.destination ? key(row.walk.destination) : ['frontier',row.source_seq,16].join(':')
+  const before={id:id+':before',footing:f.project(id+':before')}
+  const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:target}
+  return {row,target,id,before,command}
+}
+
+for (const x of [.40,.60]) test('a width-one corridor at x='+x+' is an adaptive-only route, not a direct pulse', () => {
+  const f=fixture({initial:new Vec3(x,0,.5),blockMap:corridor})
+  const run=routeCommand(f)
+  const {destination,...plain}=run.command
+  assert.equal(f.steps.admit(f.sample(),run.before,plain),false)
+  // Omit/alter the new marker in a replayed before witness: not the same grant.
+  const altered={...run.before,footing:{...run.before.footing,walk:{...run.before.footing.walk}}}
+  delete altered.footing.walk.route_only
+  assert.equal(f.steps.admit(f.sample(),altered,run.command),false)
+  assert.equal(f.steps.admit(f.sample(),run.before,run.command),true)
+  assert.equal(f.steps.admit(f.sample(),run.before,run.command),false)
+  assert.equal(f.pulse.start(run.command.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  assert.equal(f.follow(run).status,'ARRIVED')
+  const final=f.finish(run)
+  assert.equal(final.status,'ARRIVED')
+  assert.equal(final.next_walk,'CANDIDATE')
+  assert.ok(f.trajectory.every(([px,,pz])=>px-.3>=0&&px+.3<=1&& Math.hypot(px-x,pz-.5)<=16))
+  const next=f.project('fresh')
+  assert.ok(next && next.source_seq>run.row.source_seq)
+})
+
+for (const x of [.5,.4]) test('the sole safe +1 exit at x='+x+' admits and executes without requiring flat travel', () => {
+  const f=fixture({initial:new Vec3(x,0,.5),blockMap:soleRise})
+  const r=f.begin('rise',true)
+  assert.equal(r.row.walk.route_only,true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
+  assert.equal(f.self.position.y,1)
+  assert.equal(f.writes.filter(({k,v})=>k==='jump' && v).length,1)
+  assert.ok(f.trajectory.every(([px,,pz])=>Math.hypot(px-x,pz-.5)<=16))
+})
+
+for (const [label,blockMap,columns] of [
+  ['ceiling',p=>p.x===0&&p.z<0&&(p.y===2||p.y===3)?'stone':soleRise(p),undefined],
+  ['unread next column',soleRise,p=>p.z>=0],
+  ['water in sole lane',p=>p.x===0&&p.z<0&&p.y===0?'water':soleRise(p),undefined],
+  ['floor beneath present pose missing',p=>p.x===0&&p.z===0&&p.y===-1?'air':soleRise(p),undefined]
+]) test('no route-only grant for '+label, () => {
+  const f=fixture({blockMap,columns})
+  assert.equal(f.project(),null)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+test('a malformed entity registry cannot be bypassed by route-only admission', () => {
+  const f=fixture({blockMap:soleRise})
+  f.bot.entities[8]={id:99,name:'unusable',position:new Vec3(9,0,9)}
+  assert.equal(f.project(),null)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+test('an old route-only first edge is superseded, never silently started after geometry changes', () => {
+  let closed=false
+  const f=fixture({blockMap:p=>closed&&p.x===0&&p.z<0&&p.y===2?'stone':soleRise(p)})
+  const r=routeCommand(f)
+  closed=true
+  assert.equal(f.steps.admit(f.sample(),r.before,r.command),false)
+  assert.equal(f.project(),null)
+  closed=false
+  assert.equal(f.steps.admit(f.sample(),r.before,r.command),false)
+  const next=f.project('fresh')
+  assert.ok(next?.walk.route_only && next.source_seq>r.row.source_seq)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+test('an admitted jump whose ceiling changes before the first owned physics tick never launches', () => {
+  let closed=false
+  const f=fixture({blockMap:p=>closed&&p.x===0&&p.z<0&&p.y===2?'stone':soleRise(p)})
+  const r=f.begin('change',true)
+  closed=true
+  assert.equal(f.follow(r).status,'BLOCKED')
+  assert.equal(f.finish(r).status,'BLOCKED')
+  assert.equal(f.writes.filter(({k,v})=>k==='jump' && v).length,0)
+  assert.equal(f.self.position.z,.5)
+  assert.equal(f.project(),null)
+})
+
+test('one direct lane labelled with a pig can independently admit a bounded frontier route', () => {
+  const f=fixture({pig:new Vec3(2.5,0,-9.5)})
+  const origin=f.self.position.clone()
+  const r=f.begin('free-direction',true)
+  assert.deepEqual(r.row.walk.destination.subject,{entity_id:7,born_seq:1})
+  assert.ok(!r.row.walk.route_only)
+  const result=f.follow(r,i=>{
+    // The ordinary direction is not a tracking commitment.
+    if(i===5) f.foreign.position=f.foreign.position.offset(10,0,-3)
+  })
+  assert.equal(result.status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.status,'ARRIVED')
+  assert.ok(!('subject' in final))
+  assert.ok(f.trajectory.every(([x,,z])=>Math.hypot(x-origin.x,z-origin.z)<=16+1e-9))
+  const dx=f.self.position.x-origin.x,dz=f.self.position.z-origin.z
+  assert.ok(dx*r.row.dx+dz*r.row.dz>=15.35)
+})
+
+test('a pig-specific route-only first leg cannot be borrowed for a frontier route', () => {
+  const f=fixture({initial:new Vec3(.4,0,.5),pig:new Vec3(.5,0,-9.5),blockMap:corridor})
+  const r=routeCommand(f,'only-target')
+  assert.deepEqual(r.row.walk.destination.subject,{entity_id:7,born_seq:1})
+  const other={...r.command,destination:['frontier',r.row.source_seq,16].join(':')}
+  assert.equal(f.steps.admit(f.sample(),r.before,other),false)
+  assert.ok(f.writes.every(w=>!w.v))
+  // Rejecting a different use does not consume the original valid route.
+  assert.equal(f.steps.admit(f.sample(),r.before,r.command),true)
+})
+
+
+test('a raised observed pig is a qualified tracked route, and arrives via the sole safe jump', () => {
+  const f=fixture({pig:new Vec3(.5,1,-9.5),blockMap:soleRise})
+  const r=f.begin('raised-pig')
+  assert.equal(r.row.walk.route_only,true)
+  assert.equal(r.row.walk.destination.y,1)
+  assert.deepEqual(r.row.walk.destination.subject,{entity_id:7,born_seq:1})
+  assert.equal(f.follow(r).status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.status,'ARRIVED')
+  assert.deepEqual(final.subject,{entity_id:7,born_seq:1,x:0,y:1,z:-10})
+  assert.equal(f.self.position.y,1)
+  assert.equal(f.writes.filter(({k,v})=>k==='jump' && v).length,1)
+})
+
+test('an observed pig one level below is reached by a checked descent without jumping', () => {
+  const f=fixture({pig:new Vec3(.5,-1,-9.5),blockMap:p=>
+    p.z<=-3 && p.y===-1 ? 'air' : p.z<=-3 && p.y===-2 ? 'grass_block' : corridor(p)})
+  const r=f.begin('lower-pig')
+  assert.equal(r.row.walk.destination.y,-1)
+  assert.deepEqual(r.row.walk.destination.subject,{entity_id:7,born_seq:1})
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
+  assert.equal(f.self.position.y,-1)
+  assert.ok(f.trajectory.every(([,y])=>y>=-1))
+  assert.ok(!f.writes.some(w=>w.k==='jump'&&w.v))
+})
+
+for (const dy of [2]) test('Native refuses an invented subject route for observed height '+dy, () => {
+  const f=fixture({pig:new Vec3(.5,dy,-9.5)})
+  const row=f.project()
+  assert.ok(row)
+  assert.equal(row.walk.destination,undefined)
+  const id='unsupported-height'
+  const before={id:id+':before',footing:f.project(id+':before')}
+  const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,
+    destination:key({seq:row.source_seq,x:0,y:dy,z:-10})}
+  assert.equal(f.steps.admit(f.sample(),before,command),false)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+test('Native food approach arrives within passive pickup distance of actual item', () => {
+  const f=fixture({food:new Vec3(.5,0,-8.5)})
+  const r=f.begin('food-drop')
+  assert.equal(r.row.walk.destination.kind,'item')
+  assert.deepEqual(r.row.walk.destination.subject,{entity_id:7,born_seq:1})
+  assert.equal(f.follow(r).status,'ARRIVED',JSON.stringify(f.trajectory.slice(-10)))
+  assert.equal(f.finish(r).status,'ARRIVED')
+  assert.ok(f.self.position.distanceTo(f.foreign.position)<=.8)
+})
+
+test('newly observed food drop is independent of unstarted pig route', () => {
+  const f = fixture({pig:new Vec3(.5,0,-8.5)})
+  const pig = f.project()
+  assert.equal(pig.walk.destination.kind,'pig')
+  f.spawnFood(new Vec3(8.5,0,.5))
+  const drop = f.project()
+  assert.equal(drop.walk.destination.kind,'pig')
+  assert.ok(drop.walk.approaches.some(d=>d.kind==='item' && d.subject.entity_id===8))
+  assert.ok(f.project().walk.approaches.some(d=>d.kind==='item' && d.subject.entity_id===8))
+  assert.equal(f.writes.length,0)
+})
+
+test('a still-observed same pig may change cell before MOVE admission and safe Body route is recomputed', () => {
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  const row=f.project()
+  assert.equal(row.walk.destination.subject.entity_id,7)
+  f.foreign.position=new Vec3(4.5,0,-8.5)
+  const before={id:'moved:before',footing:f.project('moved:before')}
+  assert.ok(before.footing.source_seq>row.source_seq)
+  assert.equal(before.footing.walk.destination.subject.entity_id,7)
+  assert.notEqual(before.footing.walk.destination.route_key,row.walk.destination.route_key)
+  assert.ok(before.footing.walk.frontiers.length)
+  const target=key(before.footing.walk.destination)
+  const cmd={witness:before.id,action_id:'moved:start',step_seq:before.footing.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:before.footing.walk.control,destination:target}
+  assert.equal(f.steps.admit(f.sample(),before,{...cmd,step_seq:row.source_seq}),false)
+  assert.equal(f.steps.admit(f.sample(),before,cmd),true)
+  assert.equal(f.pulse.start(cmd.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  const run={row:before.footing,target,id:'moved'}
+  assert.equal(f.follow(run).status,'ARRIVED')
+  assert.equal(f.finish(run).status,'ARRIVED')
+  assert.ok(f.self.position.x>1)
+})
+test('a protected or recycled subject invalidates even a fresh observation before admission', () => {
+  for(const mode of ['protected','reused']) {
+    const f=fixture({pig:new Vec3(.5,0,-9.5)})
+    const row=f.project()
+    if(mode==='protected') f.foreign.tamed=true
+    else f.bot.entities[7]={...f.foreign,uuid:'different',birth:{bornAt:2}}
+    const before={id:'invalid:before',footing:f.project('invalid:before')}
+    assert.ok(before.footing.source_seq>row.source_seq)
+    assert.ok(before.footing.walk.frontiers.length)
+    assert.ok(!before.footing.walk.approaches?.some(d=>d.subject.entity_id===7 && d.subject.born_seq===1))
+    const cmd={witness:before.id,action_id:'invalid:start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+    assert.equal(f.steps.admit(f.sample(),before,cmd),false)
+    assert.equal(f.steps.admit(f.sample(),before,{...cmd,step_seq:before.footing.source_seq}),false)
+    assert.equal(f.writes.length,0)
+  }
+})
+
+test('an adaptive subject grant never authorizes a stale direct lane when no destination is selected', () => {
+  let wet=false
+  const f=fixture({pig:new Vec3(.5,0,-9.5),blockMap:p=>
+    wet && p.x===0 && p.y===0 && p.z===-1 ? 'water' : undefined})
+  const row=f.project()
+  assert.ok(row.walk.destination.subject)
+  assert.notEqual(row.walk.route_only,true)
+  wet=true
+  const before={id:'direct:before',footing:f.project('direct:before')}
+  assert.equal(f.steps.admit(f.sample(),before,{
+    witness:before.id,action_id:'direct:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control
+  }),false)
+  assert.equal(f.writes.length,0)
+})
+
+for(const height of [1,2,3]) test('bounded frontier safely descends '+height+' and settles within sixteen blocks', () => {
+  const initial=new Vec3(.5,0,.5)
+  const f=fixture({initial:initial.clone(),yaw:Math.PI,blockMap:p=>
+    p.z<5 ? (p.y===-1?'grass_block':'air') : (p.y===-height-1?'dirt':'air')})
+  const r=f.begin('down',true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.status,'ARRIVED')
+  assert.equal(f.self.position.y,-height)
+  assert.equal(final.next_walk,'CANDIDATE')
+  assert.ok(f.trajectory.every(([x,y,z])=>y>=-height && Math.hypot(x-.5,z-.5)<=16+1e-9))
+  assert.ok(!f.writes.some(w=>w.k==='jump'&&w.v))
+})
+
+test('bounded frontier leaves old d005 five-cell canopy instead of circling its rim', () => {
+  const f=fixture({yaw:Math.PI,blockMap:p=>
+    p.x>=0&&p.x<5&&p.z>=0&&p.z<5 ? (p.y===-1?'grass_block':'air') : (p.y===-2?'dirt':'air')})
+  const r=f.begin('canopy',true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
+  assert.equal(f.self.position.y,-1)
+  assert.ok(f.self.position.z>15)
+})
+
+for(const bad of ['deep','water','unknown']) test('no descent into '+bad+' landing', () => {
+  const f=fixture({yaw:Math.PI,columns:p=>bad!=='unknown'||p.z<5,
+    blockMap:p=>p.z<5 ? (p.y===-1?'grass_block':'air') :
+      bad==='deep' ? (p.y===-5?'dirt':'air') : bad==='water' ? (p.y===-1?'water':p.y===-2?'dirt':'air') : 'air'})
+  const r=f.begin('refused',true)
+  assert.notEqual(f.follow(r).status,'ARRIVED')
+  assert.notEqual(f.finish(r).status,'ARRIVED')
+  assert.equal(f.self.position.y,0)
+  assert.ok(f.trajectory.every(([,y])=>y>=0))
+})
+
+for(const height of [2,3]) test('observed same pig safely descends '+height+' to actual lower body position', () => {
+  const f=fixture({pig:new Vec3(.5,-height,-9.5),blockMap:p=>
+    p.z>-3 ? (p.y===-1?'grass_block':'air') : (p.y===-height-1?'dirt':'air')})
+  const r=f.begin('tracked-down')
+  assert.equal(r.row.walk.destination.subject.entity_id,7)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.status,'ARRIVED')
+  assert.equal(final.subject.y,-height)
+  assert.equal(f.self.position.y,-height)
+})
+
+test('observed pig floating two blocks under current flat floor is not reached by a guessed descent', () => {
+  const f=fixture({pig:new Vec3(.5,-2,-9.5)})
+  const r=f.begin('no-landing')
+  assert.notEqual(f.follow(r).status,'ARRIVED')
+  assert.notEqual(f.finish(r).status,'ARRIVED')
+  assert.equal(f.self.position.y,0)
+})
+
+test('fixed chest location with safe descent remains a fixed destination not frontier', () => {
+  const f=fixture({chest:new Vec3(0,-1,-10),blockMap:p=>
+    p.z>-3 ? (p.y===-1?'grass_block':'air') : (p.y===-2?'dirt':'air')})
+  const r=f.begin('fixed-down')
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
+  assert.equal(f.self.position.y,-1)
+})
+
+for(const height of [1,2,3]) test('one-cell landing before deep cliff brakes and never overshoots: '+height, () => {
+  const airTicks={1:4,2:6,3:8}[height]
+  for(const stopAt of [null,...Array.from({length:airTicks},(_,i)=>i)]) {
+    const f=fixture({yaw:Math.PI,blockMap:p=>
+      p.z<5 ? (p.y===-1?'grass_block':'air') :
+        p.z===5 ? (p.y===-height-1?'dirt':'air') : (p.y===-8?'dirt':'air')})
+    const r=f.begin('narrow-drop',true)
+    if(stopAt!==null) {
+      for(let i=0;i<150 && f.self.position.y===0&&f.pulse.active();i++) f.tick()
+      for(let i=0;i<stopAt;i++) f.tick()
+      assert.ok(f.self.position.y<0 && f.self.position.y>-height)
+      f.pulse.stop()  // STOP while genuinely airborne: no more input is sent.
+    } else {
+      assert.notEqual(f.follow(r).status,'ARRIVED')
+    }
+    assert.notEqual(f.finish(r).status,'ARRIVED')
+    assert.equal(f.self.position.y,-height)
+    assert.ok(f.trajectory.every(([,,z])=>z<5.7),JSON.stringify(f.trajectory.slice(-20)))
+  }
+})
+
+for (const kind of ['pig','chest']) test('cumulative lower fixed or tracked destination is reached through three bounded edges: '+kind, () => {
+  const f=fixture({[kind]:new Vec3(kind==='pig'?.5:0,-6,kind==='pig'?-13.5:-14),
+    blockMap:p=>{
+      const height=p.z>-3?0:p.z>-6?-2:p.z>-9?-4:-6
+      return p.y===height-1?'grass_block':'air'
+    }})
+  const r=f.begin('multi-down')
+  assert.equal(r.row.walk.destination.y,-6)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.status,'ARRIVED')
+  assert.equal(f.self.position.y,-6)
+  if(kind==='pig') assert.equal(final.subject.entity_id,7)
+})
+
+test('deep lower observed target is not proof of a safe route into its cliff', () => {
+  const f=fixture({pig:new Vec3(.5,-6,-9.5),
+    blockMap:p=>p.z>-3 ? (p.y===-1?'grass_block':'air') : (p.y===-7?'dirt':'air')})
+  const r=f.begin('no-deep-drop')
+  assert.equal(r.row.walk.destination.y,-6)
+  assert.notEqual(f.follow(r).status,'ARRIVED')
+  assert.notEqual(f.finish(r).status,'ARRIVED')
+  assert.equal(f.self.position.y,0)
+})
+
+test('all observed valid subjects are offered separately from the pinned ordinary route', () => {
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  f.bot.entities[8]={id:8,uuid:'horse',name:'horse',type:registry.entitiesByName.horse.type,entityType:registry.entitiesByName.horse.id,position:new Vec3(.5,0,-4.5),birth:{bornAt:2},width:1.3965,height:1.6}
+  const row=f.project()
+  assert.equal(row.walk.destination.subject.entity_id,8)
+  assert.deepEqual(row.walk.approaches.map(d=>d.subject.entity_id),[8,7])
+  const r=f.begin('select-pig',false,'subject:7:1')
+  assert.equal(f.follow(r).status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.status,'ARRIVED')
+  assert.equal(final.target,'subject:7:1')
+  assert.equal(final.subject.entity_id,7)
+  assert.ok(f.self.position.distanceTo(f.foreign.position)<=3)
+  const next=f.project('next-independent')
+  assert.ok(next)
+  assert.ok(!next.walk.approaches?.some(d=>d.subject.entity_id===7))
+  if(next.walk.destination?.subject) assert.notEqual(next.walk.destination.subject.entity_id,7)
+})
+test('a close unrelated horse does not hide a distant observed pig',()=>{
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  f.bot.entities[8]={id:8,uuid:'horse',name:'horse',type:registry.entitiesByName.horse.type,entityType:registry.entitiesByName.horse.id,position:new Vec3(.5,0,-1.8),birth:{bornAt:2},width:1.3965,height:1.6}
+  const row=f.project()
+  assert.equal(row.walk.destination,undefined)
+  assert.deepEqual(row.walk.approaches.map(d=>d.subject.entity_id),[7])
+})
+test('same-cell valid offers have distinct subject keys and rebind one moving subject',()=>{
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  f.bot.entities[8]={id:8,uuid:'cow',name:'cow',type:registry.entitiesByName.cow.type,entityType:registry.entitiesByName.cow.id,position:new Vec3(.7,0,-9.4),birth:{bornAt:1},width:.9,height:1.4}
+  const row=f.project()
+  assert.deepEqual(row.walk.approaches.map(d=>d.subject.entity_id).sort(),[7,8])
+  f.bot.entities[8].position=new Vec3(4.5,0,-8.5)
+  const r=f.begin('select-cow',false,'subject:8:1')
+  assert.equal(f.follow(r).status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.subject.entity_id,8)
+  assert.ok(f.self.position.distanceTo(f.bot.entities[8].position)<=3)
+})
+test('new entity birth is independently offered without changing current lane anchor; old identity and unwitnessed token rejected',()=>{
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  const row=f.project()
+  f.bot.entities[8]={id:8,uuid:'cow',name:'cow',type:registry.entitiesByName.cow.type,entityType:registry.entitiesByName.cow.id,position:new Vec3(.7,0,-8.4),birth:{bornAt:3},width:.9,height:1.4}
+  const current=f.project('new')
+  assert.equal(current.source_seq,row.source_seq)
+  assert.ok(current.walk.approaches.some(d=>d.subject.entity_id===8&&d.seq>=3))
+  const before={id:'select:before',footing:f.project('select:before')}
+  const cmd={witness:before.id,action_id:'select:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:9:1'}
+  assert.equal(f.steps.admit(f.sample(),before,cmd),false)
+  f.bot.entities[8]={...f.bot.entities[8],uuid:'reused',birth:{bornAt:5}}
+  assert.equal(f.steps.admit(f.sample(),before,{...cmd,destination:'subject:8:3'}),false)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+test('classified entity geometry orders only the legacy lane; independent directional offers remain',()=>{
+  for(const name of ['creeper','skeleton','slime']) {
+    const f=fixture()
+    f.bot.entities[9]={id:9,uuid:'enemy',name,type:name==='slime'?'mob':'hostile',
+      position:new Vec3(.5,0,-2.2),width:.6,height:1.6}
+    f.bot.entities[10]={id:10,uuid:'far',name:'creeper',type:'hostile',position:new Vec3(.5,0,12.5),width:.6,height:1.6}
+    const r=f.project()
+    assert.equal(r.walk.control,'back')
+    assert.ok(r.walk.frontiers.some(d=>d.control==='back'))
+    assert.equal(r.dz,1)
+    const before={id:'retreat:before',footing:f.project('retreat:before')}
+    const cmd={witness:before.id,action_id:'retreat:start',step_seq:r.source_seq,pulse_ms:200,state:true,remaining:1,control:r.walk.control}
+    assert.ok(r.walk.frontiers.some(d=>d.control==='left' || d.control==='right'))
+    assert.equal(f.steps.admit(f.sample(),before,cmd),true)
+    assert.equal(f.pulse.start(cmd.control,200,1,false),true)
+    for(let i=0;i<8;i++)f.tick()
+    f.pulse.stop()
+    assert.ok(f.self.position.z>.8)
+  }
+})
+test('unknown species does not suppress objectively clear directions',()=>{
+  const f=fixture()
+  f.bot.entities[9]={id:9,uuid:'unknown',name:'unknown',type:'mob',position:new Vec3(.5,0,-2.2),width:.6,height:1.6}
+  const row=f.project()
+  assert.ok(row?.walk.frontiers.some(d=>d.control==='back'))
+  assert.ok(row.walk.frontiers.some(d=>d.control==='left'||d.control==='right'))
+})
+test('diagonal tracking arrival is in the same actual three-block reach: 24 cases',()=>{
+ for(const [x,z] of [[5,-5],[6,-7],[-5,-5],[3,-5],[5,-3],[8,-8]]) for(const [fx,fz] of [[.01,.01],[.99,.99],[.05,.95],[.95,.05]]) {
+  const f=fixture({pig:new Vec3(x+fx,0,z+fz),yaw:Math.atan2(-x,-z)})
+  const r=f.begin('diagonal',false)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  const final=f.finish(r)
+  assert.equal(final.status,'ARRIVED')
+  assert.ok(f.self.position.distanceTo(f.foreign.position)<=3)
+ }
+})
+test('launch centering and landing control agree on four boundary starts',()=>{
+ for(const [x,z] of [[.4,.1],[.6,.1],[.1,.9],[.9,.9]]) {
+  const f=fixture({initial:new Vec3(x,0,z),blockMap:p=>p.y===0&&p.z<=-5?'stone':undefined})
+  const r=f.begin('aligned',true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
+ }
+})
+test('exact relative narrow valley reproduction stops on genuine unknown terrain, not landing overrun',()=>{
+ const rows=['S...... S...... SSS.... SCCSSSS SCCSSSS','SSC.... SS..... SS..... SCS..SS SSCSSSS','SSS.... S...... S...... SSS..SS SSSSSSS','SSS..SS S...... S...... SSS.... SSSSSSS','SSSSSSS SSS.... SS..... S...... SSS..SS','SSSSSSS SSSSSSS S...... S...... S......','SSSSSSS SSSSSSS SSS..SS S...... SS.....','SSSSSSS SSSSSSS SSSSSSS SS..... SS.....'].map(r=>r.split(' '))
+ const known=p=>p.x>=-2&&p.x<=2&&p.z>=-1&&p.z<=6&&p.y>=-2&&p.y<=4
+ const blockMap=p=>({'.':'air',S:'stone',C:'coal_ore'}[rows[p.z+1]?.[p.x+2]?.[p.y+2]]??'air')
+ const f=fixture({yaw:Math.PI,columns:known,blockMap})
+ const r=f.begin('narrow',true)
+ assert.deepEqual(f.follow(r),{target:r.target,status:'UNKNOWN',cause:'TERRAIN_UNKNOWN'})
+ assert.deepEqual(f.finish(r),{target:r.target,status:'UNKNOWN',cause:'TERRAIN_UNKNOWN',next_walk:'CANDIDATE'})
+ assert.ok(f.trajectory.some(([,y])=>y===-1))
+ assert.ok(f.self.position.z>6)
+})
+
+test('hostile observation does not erase pinned food or mob candidate or independent directions',()=>{
+ for(const food of [false,true]){
+  const f=fixture(food?{food:new Vec3(.5,0,-8.5)}:{pig:new Vec3(.5,0,-9.5)})
+  const first=f.project()
+  assert.equal(first.walk.control,'forward')
+  assert.equal(first.walk.destination.kind,food?'item':'pig')
+  f.bot.entities[9]={id:9,uuid:'enemy',name:'creeper',type:'hostile',position:new Vec3(.5,0,-2.2),width:.6,height:1.6}
+  const changed=f.project('threat')
+  assert.equal(changed.walk.control,first.walk.control)
+  assert.equal(changed.walk.destination.kind,first.walk.destination.kind)
+  assert.ok(changed.walk.frontiers.some(d=>d.control==='back'))
+  delete f.bot.entities[9]
+  // Ordinary grant is reevaluated after the danger leaves; no teleport, old
+  // movement is not reissued. All still-observed subjects remain offered.
+  const fresh=f.project('clear')
+  assert.ok(fresh.walk.approaches?.some(d=>d.kind===(food?'item':'pig')))
+ }
+})
+test('opposite classified entities do not veto physically clear independent directions',()=>{
+ const f=fixture()
+ f.bot.entities[9]={id:9,uuid:'near',name:'creeper',type:'hostile',position:new Vec3(.5,0,-1.5),width:.6,height:1.6}
+ f.bot.entities[10]={id:10,uuid:'other',name:'skeleton',type:'hostile',position:new Vec3(.5,0,4.5),width:.6,height:1.6}
+ const r=f.project()
+ assert.ok(r.walk.frontiers.some(d=>d.control==='left'))
+ assert.ok(r.walk.frontiers.some(d=>d.control==='right'))
+})
+
+
+test('a consumed direct step retains the physical witness but never stale unrelated approach offers',()=>{
+ const f=fixture({pig:new Vec3(.5,0,-8.5)})
+ const first=f.project()
+ const before={id:'short:before',footing:f.project('short:before')}
+ assert.equal(before.footing.walk.approaches[0].z,-9)
+ const command={witness:before.id,action_id:'short:start',step_seq:first.source_seq,
+  pulse_ms:200,state:true,remaining:1,control:first.walk.control}
+ assert.equal(f.steps.admit(f.sample(),before,command),true)
+ assert.equal(f.pulse.start(command.control,200,1,false),true)
+ f.tick()
+ f.foreign.position=f.foreign.position.offset(0,0,-1.25)
+ const active=f.project()
+ assert.ok(active)
+ assert.equal(active.issued,true)
+ assert.equal(active.source_seq,before.footing.source_seq)
+ assert.equal(active.walk.control,before.footing.walk.control)
+ assert.equal(active.walk.approaches,undefined)
+ assert.equal(Math.floor(f.sample().nearby_entities.find(e=>e.id===7).position.z),-10)
+ f.pulse.stop()
+ f.steps.noteStop({action_id:'short:stop',witness:'short:before'})
+ for(let i=0;i<30;i++) f.tick()
+ f.project('short:next',first.source_seq)
+ const fresh=f.project('fresh')
+ assert.ok(fresh?.walk.approaches?.some(d=>d.subject.entity_id===7&&d.z===-10))
+})
+
+test('proven unissued rejected subject retires only its exact ordinary source without control writes',()=>{
+ const f=fixture({pig:new Vec3(.5,0,-9.5)})
+ f.bot.entities[8]={id:8,uuid:'horse',name:'horse',type:registry.entitiesByName.horse.type,entityType:registry.entitiesByName.horse.id,position:new Vec3(.5,0,-4.5),birth:{bornAt:2},width:1.3965,height:1.6}
+ const row=f.project()
+ const before={id:'retire:before',footing:f.project('retire:before')}
+ const cmd={witness:before.id,action_id:'retire:start',step_seq:row.source_seq,pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+ delete f.bot.entities[7] // old principal horse is still valid/pinned
+ assert.equal(f.steps.admit(f.sample(),before,cmd),false)
+ assert.equal(f.steps.retireUnissued(before,{...cmd,step_seq:row.source_seq+1}),false)
+ assert.equal(f.steps.retireUnissued(before,cmd),true)
+ const fresh=f.project('fresh')
+ assert.ok(fresh.source_seq>row.source_seq)
+ assert.ok(fresh.walk.approaches?.some(d=>d.subject.entity_id===8))
+ assert.ok(!fresh.walk.approaches?.some(d=>d.subject.entity_id===7))
+ assert.ok(f.writes.every(w=>!w.v))
+})
+test('already-admitted active destination cannot be retired as definitely unissued',()=>{
+ const f=fixture()
+ const r=f.begin('active-retire',true)
+ assert.equal(f.steps.retireUnissued({id:r.id+':before',footing:r.row},{witness:r.id+':before',action_id:r.id+':start',step_seq:r.row.source_seq}),false)
+ assert.equal(f.follow(r).status,'ARRIVED')
+ assert.equal(f.finish(r).status,'ARRIVED')
+})
+
+
+test('bounded remembered home is an ordinary independently selectable route by day and night',()=>{
+  let anchor={x:0,y:0,z:-6}
+  const f=fixture({home:()=>anchor})
+  assert.ok(f.project().walk.fixed_destinations.some(d=>d.kind==='home'))
+  f.bot.time.timeOfDay=11500
+  const r=f.begin('home',false,'home')
+  assert.ok(r.row.walk.fixed_destinations.some(d=>d.kind==='home'))
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
+  assert.deepEqual(xyz(f.self.position.floored()),[0,0,-6])
+  assert.ok(!f.project()?.walk.fixed_destinations?.some(d=>d.kind==='home'))
+  anchor=null
+})
+test('revoked remembered home cannot admit a stale movement witness',()=>{
+  let anchor={x:0,y:0,z:-6}
+  const f=fixture({home:()=>anchor})
+  f.bot.time.timeOfDay=11500
+  const before={id:'home:before',footing:f.project('home:before')}
+  const d=before.footing.walk.fixed_destinations.find(d=>d.kind==='home')
+  assert.equal(d.kind,'home')
+  anchor=null
+  const command={witness:before.id,action_id:'home:start',step_seq:before.footing.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:before.footing.walk.control,destination:key(d)}
+  assert.equal(f.steps.admit(f.sample(),before,command),false)
+  assert.equal(f.pulse.active(),false)
+  assert.equal(f.steps.admissionFailure(),'FIXED_NO_CURRENT_MATCH')
+})
+
+test('food and material approach remain independent of the qualified evening home',()=>{
+  const home=()=>({x:0,y:0,z:-6})
+  for (const foodItem of ['birch_log','porkchop']) {
+    const f=fixture({food:new Vec3(.5,0,5.5),foodItem,home})
+    f.bot.time.timeOfDay=11500
+    const row=f.project()
+    assert.ok(row.walk.fixed_destinations.some(d=>d.kind==='home'))
+    assert.ok(row.walk.approaches.some(d=>d.kind==='item' && d.subject.entity_id===7))
+    const again=f.project()
+    assert.ok(again.walk.fixed_destinations.some(d=>d.kind==='home'))
+    assert.ok(again.walk.approaches.some(d=>d.kind==='item'))
+  }
+})
+
+
+test('a tracked edible drop can still be selected while home is a fixed alternative',()=>{
+  const f=fixture({food:new Vec3(.5,0,5.5),home:()=>({x:0,y:0,z:-6})})
+  f.bot.time.timeOfDay=11500
+  const run=f.begin('food-at-dusk',false,'subject:7:1')
+  assert.ok(run.row.walk.fixed_destinations.some(d=>d.kind==='home'))
+  assert.equal(f.follow(run).status,'ARRIVED')
+  f.finish(run)
+})
+
+
+test('home loss during movement stops and settles the same admitted drive',()=>{
+  let anchor={x:0,y:0,z:-6}
+  const f=fixture({home:()=>anchor})
+  f.bot.time.timeOfDay=11500
+  const run=f.begin('lost-home',false,'home')
+  const stopped=f.follow(run,i=>{if(i===3) anchor=null})
+  assert.equal(stopped.status,'TARGET_LOST')
+  assert.equal(f.finish(run).status,'TARGET_LOST')
+})
+
+test('home loss between physical arrival and linked read does not certify home',()=>{
+  let anchor={x:0,y:0,z:-6}
+  const f=fixture({home:()=>anchor})
+  f.bot.time.timeOfDay=11500
+  const run=f.begin('late-home-loss',false,'home')
+  assert.equal(f.follow(run).status,'ARRIVED')
+  anchor=null
+  const terminal=f.finish(run)
+  assert.equal(terminal.status,'UNKNOWN')
+  assert.equal(terminal.cause,'TARGET_LOST')
+})
+
+
+test('a newly obstructed local home route does not certify arrival',()=>{
+  let blocked=false
+  const f=fixture({home:()=>({x:0,y:0,z:-6}),blockMap:p=>
+    blocked && p.z===-2 && (p.y===0 || p.y===1) && Math.abs(p.x)<=16 ? 'stone':undefined})
+  f.bot.time.timeOfDay=11500
+  const run=f.begin('blocked-home',false,'home')
+  const stop=f.follow(run,i=>{if(i===1) blocked=true})
+  assert.notEqual(stop.status,'ARRIVED')
+  assert.notEqual(f.finish(run).status,'ARRIVED')
+  assert.ok(f.self.position.z>-2)
+})
+
+test('independent directional frontier admits chosen nonprimary and reports same target through STOP', () => {
+  const f=fixture()
+  const row=f.project()
+  assert.equal(row.walk.frontiers.length,4)
+  assert.equal(new Set(row.walk.frontiers.map(d=>d.control)).size,4)
+  const direction=row.walk.frontiers.find(d=>d.control==='right')
+  assert.notEqual(direction.control,row.walk.control)
+  assert.equal(Math.hypot(direction.dx,direction.dz),1)
+  const id='directional',target=`frontier:${row.source_seq}:${direction.control}:16`
+  const before={id:id+':before',footing:f.project(id+':before')}
+  const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:direction.control,destination:target}
+  assert.equal(f.steps.admit(f.sample(),before,{...command,control:'left'}),false)
+  assert.equal(f.steps.admit(f.sample(),{...before,footing:{...before.footing,walk:{...before.footing.walk,frontiers:[]}}},command),false)
+  assert.equal(f.steps.admit(f.sample(),before,command),true)
+  assert.equal(f.steps.admit(f.sample(),before,command),false)
+  assert.equal(f.pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  assert.equal(f.follow({id,target,row}).status,'ARRIVED')
+  assert.equal(f.finish({id,target,row}).target,target)
+  assert.ok(f.self.position.x>15)
+  assert.ok(f.project()?.walk.frontiers?.length)
+})
+
+for (const [name,type,distance] of [
+  ['skeleton','hostile',15],['creeper','hostile',10],['zombie','hostile',2.7],
+  ['unknown','mob',2.7]
+]) test(`selected clear independent frontier remains executable beside ${name} at ${distance}`,()=>{
+  const f=fixture()
+  f.bot.entities[9]={id:9,uuid:'observed',name,type,
+    position:f.self.position.offset(0,0,-distance),width:.6,height:1.6}
+  const row=f.project()
+  assert.ok(row?.walk.frontiers.some(d=>d.control==='right'))
+  const id='observed-independent',target=`frontier:${row.source_seq}:right:16`
+  const before={id:id+':before',footing:f.project(id+':before')}
+  const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:'right',destination:target}
+  assert.equal(f.steps.admit(f.sample(),before,command),true)
+  assert.equal(f.pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  assert.equal(f.follow({id,target,row}).status,'ARRIVED')
+  assert.equal(f.finish({id,target,row}).status,'ARRIVED')
+  assert.ok(f.self.position.x>15)
+})
+
+test('no independent directional offer without any qualified local route', () => {
+  const f=fixture({blockMap:p=>p.y===0&&(p.x!==0||p.z!==0)?'stone':
+    p.y===1&&(p.x!==0||p.z!==0)?'stone':undefined})
+  assert.equal(f.project(),null)
+})
+
+test('independent alternate cannot start if its freshly checked direction disappears', () => {
+  let sealed=false
+  const f=fixture({blockMap:p=>sealed && p.x>0 && (p.y===0||p.y===1||p.y===2)?'stone':undefined})
+  const row=f.project()
+  assert.ok(row.walk.frontiers.some(d=>d.control==='right'))
+  const before={id:'fresh:before',footing:f.project('fresh:before')}
+  sealed=true
+  const command={witness:before.id,action_id:'fresh:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:'right',destination:`frontier:${row.source_seq}:right:16`}
+  assert.equal(f.steps.admit(f.sample(),before,command),false)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+test('independent frontier before witness cannot survive an unannounced yaw change', () => {
+  const f=fixture(),row=f.project()
+  const before={id:'yaw-changed:before',footing:f.project('yaw-changed:before')}
+  const command={witness:before.id,action_id:'yaw-changed:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:'right',destination:`frontier:${row.source_seq}:right:16`}
+  f.self.yaw+=Math.PI/2 // No simulated packet invalidation: independent stance must reject.
+  assert.equal(f.steps.admit(f.sample(),before,command),false)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+test('admitted nonprimary frontier protects selected initial envelope before its first physics tick', () => {
+  const f=fixture(),row=f.project()
+  const id='alt-envelope',target=`frontier:${row.source_seq}:right:16`
+  const before={id:id+':before',footing:f.project(id+':before')}
+  const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:'right',destination:target}
+  assert.equal(f.steps.admit(f.sample(),before,command),true)
+  assert.equal(f.pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  f.bot.emit('blockUpdate',null,{position:new Vec3(1,0,0)})
+  assert.equal(f.pulse.active(),false)
+  assert.equal(f.follow({id,target,row}).status,'INTERRUPTED')
+  const final=f.finish({id,target,row})
+  assert.equal(final.status,'INTERRUPTED')
+  assert.equal(final.target,target)
+})
+
+
+test('eight exact fresh body admissions reset only controller state without adding listeners',()=>{
+  const f=fixture(),count=f.bot.eventNames().map(k=>[k,f.bot.listenerCount(k)])
+  for(let i=0;i<8;i++){
+    const row=f.project();assert.equal(row.walk.frontiers.length,4)
+    f.bot.emit('death');f.steps.close();f.bot.emit('respawn');f.steps.close()
+    assert.equal(f.project(),null) // no automatic reopen on lifecycle marker
+    const fresh=f.freshActor();assert.equal(f.steps.rearm(fresh),true)
+    assert.equal(f.steps.rearm(fresh),false) // already live
+    assert.deepEqual(f.bot.eventNames().map(k=>[k,f.bot.listenerCount(k)]),count)
+  }
+  assert.equal(f.project().walk.frontiers.length,4)
+})
+
+for(const release of [false,true])test('adaptive STOP drift terminal '+(release?'UNKNOWN with fresh independent grant':'unproven retains HOLD'),()=>{
+ const f=fixture(),run=f.begin('drift',true)
+ f.pulse.stop()
+ f.steps.noteStop({action_id:run.id+':stop',witness:run.id+':before'})
+ f.self.velocity=new Vec3(.1,-.0784,0)
+ assert.equal(f.project(run.id+':next',run.row.source_seq,run.target,release),null)
+ const status=f.steps.destinationStatus()
+ if(release){assert.equal(status.status,'UNKNOWN');assert.equal(status.target,run.target)}
+ else assert.equal(status,null)
+ f.self.velocity=new Vec3(0,-.0784,0)
+ const next=f.project()
+ if(release)assert.ok(next?.walk.frontiers.length)
+ else assert.equal(next,null)
+})
+
+test('revoked short observed MOVE retires exact stopped grant only with independent release',()=>{
+ const f=fixture(),row=f.project(),id='short-revoke'
+ const before={id:id+':before',footing:f.project(id+':before')}
+ const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+  pulse_ms:200,state:true,remaining:1,control:row.walk.control}
+ assert.equal(f.steps.admit(f.sample(),before,command),true)
+ assert.equal(f.pulse.start(command.control,200,1,false),true)
+ f.bot.emit('forcedMove');assert.equal(f.pulse.active(),false)
+ f.steps.noteStop({action_id:id+':stop',witness:id+':before'})
+ assert.equal(f.project('other:next',row.source_seq,undefined,true),null)
+ assert.equal(f.project(id+':next',row.source_seq,undefined,false),null)
+ assert.equal(f.project(id+':next',row.source_seq,undefined,true),null)
+ assert.ok(f.project()?.walk.frontiers.length)
+})
+
+test('independent fixed home admits after unrelated primary pig disappears, without substituting target', () => {
+  const f=fixture({pig:new Vec3(.5,0,-8.5),home:()=>({x:0,y:0,z:6})})
+  const row=f.project()
+  assert.equal(row.walk.destination.kind,'pig')
+  const target=key(row.walk.fixed_destinations.find(d=>d.kind==='home'))
+  const id='fixed-independent',before={id:id+':before',footing:f.project(id+':before')}
+  delete f.bot.entities[7]
+  const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:target}
+  assert.equal(f.steps.admit(f.sample(),before,command),true)
+  assert.equal(f.steps.admit(f.sample(),before,command),false)
+  assert.equal(f.pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  const run={row,target,id}
+  assert.equal(f.follow(run).status,'ARRIVED')
+  assert.equal(f.finish(run).status,'ARRIVED')
+  assert.deepEqual(xyz(f.self.position.floored()),[0,0,6])
+})
+
+test('independent fixed admission still refuses lost target, changed pose, actor, or unoffered coordinate', () => {
+  for(const change of ['home','pose','actor','coordinate','witness']) {
+    let anchor={x:0,y:0,z:6}
+    const f=fixture({pig:new Vec3(.5,0,-8.5),home:()=>anchor})
+    const row=f.project(),target=key(row.walk.fixed_destinations.find(d=>d.kind==='home'))
+    const id='fixed-negative',before={id:id+':before',footing:f.project(id+':before')}
+    delete f.bot.entities[7]
+    const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:target}
+    if(change==='home') anchor={...anchor,x:1}
+    if(change==='pose') f.self.position=f.self.position.offset(.1,0,0)
+    if(change==='actor') f.freshActor()
+    if(change==='coordinate') command.destination=key({seq:row.source_seq,x:1,y:0,z:6})
+    if(change==='witness') before.footing={...before.footing,walk:{...before.footing.walk,fixed_destinations:[]}}
+    assert.equal(f.steps.admit(f.sample(),before,command),false,change)
+    assert.equal(f.pulse.active(),false)
+    assert.equal(f.writes.length,0)
+  }
+})
+
+test('generic registry-backed mooshroom tracking without food motive, rejecting mismatched registry identity',()=>{
+  const f=fixture({pig:new Vec3(.5,0,-8)})
+  const e=f.bot.entities[7]
+  e.name='mooshroom'; e.entityType=registry.entitiesByName.mooshroom.id
+  e.type=registry.entitiesByName.mooshroom.type
+  const row=f.project()
+  assert.ok(row.walk.approaches.some(d=>d.kind==='mooshroom'&&d.subject.entity_id===7))
+  e.entityType=registry.entitiesByName.pig.id
+  const changed=f.project()
+  assert.ok(!changed?.walk.approaches?.some(d=>d.kind==='mooshroom'))
+})
+
+test('grounded narrow-lip body has a fresh inward-safe route without granting the cliff', () => {
+  for (const x of [.7,.75,.8,.85,.9]) {
+    const f=fixture({initial:new Vec3(x,0,.5),blockMap:p=>
+      p.y===-1?(p.x===0?'grass_block':'air'):'air'})
+    const row=f.project()
+    assert.ok(row)
+    assert.deepEqual(row.walk.frontiers.map(d=>d.control),['forward','back'])
+    const run=f.begin('narrow-lip'+x,true)
+    assert.equal(f.follow(run).status,'ARRIVED')
+    assert.deepEqual(f.finish(run),{target:run.target,status:'ARRIVED',next_walk:'CANDIDATE'})
+    assert.ok(f.trajectory.every(([x,y])=>x>=0&&x<=1&&y===0))
+    assert.ok(Math.abs(f.self.position.x-.5)<.07)
+  }
+})
+
+test('initial lip is not a grant when neighboring cells are unobserved or dangerous', () => {
+  for (const kind of ['unloaded','water','lava','cactus']) {
+    const f=fixture({initial:new Vec3(.85,0,.5),columns:p=>kind!=='unloaded'||p.x===0,
+      blockMap:p=>p.x===0&&p.y===-1?'grass_block':
+        p.x!==0&&p.y===-1&&kind!=='unloaded'?kind:'air'})
+    assert.equal(f.project(),null,kind)
+    assert.ok(f.writes.every(({v})=>!v))
+  }
+})
+
+test('unsupported center never qualifies a route merely because the footprint overlaps solid ground', () => {
+  const f=fixture({initial:new Vec3(1.10,0,.5),blockMap:p=>
+    p.y===-1?(p.x===0?'grass_block':'air'):'air'})
+  assert.equal(f.project(),null)
+  assert.ok(f.writes.every(({v})=>!v))
+})
+
+// Matched local geometry based on anonymous aggregate coordinates from a
+// real trace. The spatial sample below y=-2 was absent there; the three
+// completions here are explicitly synthetic and mutually independent.
+test('two tall walls and two open edges: three-step verified landing versus deep or unread floor', () => {
+  const options=(floor, unread=false)=>({
+    initial:new Vec3(.50385185768,0,.47394321122),
+    columns:p=>!unread||p.x>=0&&p.z<=0||p.y>=-2,
+    blockMap:p=>{
+      if(p.x>0||p.z<0) return p.y<=2&&p.y>=-6?'stone':'air'
+      if(p.x===0&&p.z===0) return p.y<=-1&&p.y>=-6?'grass_block':'air'
+      return p.y===floor?'dirt':'air'
+    }
+  })
+  for(const direction of ['left','back']) {
+    const f=fixture(options(-4)),row=f.project()
+    assert.ok(row)
+    assert.deepEqual(row.walk.frontiers.map(r=>r.control),['left','back'])
+    const id='matched-landing-'+direction,target='frontier:'+row.source_seq+':'+direction+':16'
+    const before={id:id+':before',footing:f.project(id+':before')}
+    const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,remaining:1,control:direction,destination:target}
+    assert.equal(f.steps.admit(f.sample(),before,command),true)
+    assert.equal(f.pulse.start(direction,DESTINATION_WALK_MS,1,true),true)
+    assert.equal(f.pulse.steer(null),true)
+    const run={id,target,row}
+    assert.equal(f.follow(run).status,'ARRIVED')
+    assert.deepEqual(f.finish(run),{target,status:'ARRIVED',next_walk:'CANDIDATE'})
+    assert.equal(f.self.position.y,-3)
+    assert.ok(f.trajectory.every(([,y])=>y>=-3))
+  }
+  for(const [floor,unread] of [[-6,false],[-4,true]]) {
+    const f=fixture(options(floor,unread))
+    for(let i=0;i<20;i++) {
+      const row=f.project()
+      if(unread) assert.equal(row,null)
+      else {
+        assert.deepEqual(row.walk.frontiers,[])
+        assert.equal(row.walk.route_only,true)
+        assert.equal(row.walk.destination.drop_height,5)
+        assert.ok(row.walk.fixed_destinations.every(d=>d.kind==='descent'))
+      }
+    }
+    assert.ok(f.writes.every(({v})=>!v))
+  }
+})
+
+function aquaticFixture(options={}) {
+  const f=fixture(options)
+  f.self.height=1.8
+  f.self.isInWater=true
+  f.self.onGround=false
+  f.self.velocity=new Vec3(0,0,0)
+  return f
+}
+
+for(const [name,shore,yaw] of [['2m',-1,0],['9m',-8,0],['wide',-100,0],['diagonal',-8,.47]])
+  test('ordinary aquatic frontier reaches verified shore or horizontal horizon: '+name,()=>{
+    const f=aquaticFixture({yaw,blockMap:p=>p.y<0?'grass_block':p.y===0&&p.z>=shore?'water':'air'})
+    const row=f.project()
+    assert.ok(row?.walk.route_only&&row.walk.frontiers.length===4)
+    const id='aquatic'+name,target='frontier:'+row.source_seq+':forward:16'
+    const before={id:id+':before',footing:f.project(id+':before')}
+    const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,pulse_ms:200,
+      state:true,remaining:1,control:'forward',destination:target}
+    assert.equal(f.steps.admit(f.sample(),before,command),true)
+    assert.equal(f.pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+    assert.equal(f.pulse.steer(null),true)
+    const run={id,target,row}
+    assert.equal(f.follow(run).status,'ARRIVED')
+    assert.deepEqual(f.finish(run),{target,status:'ARRIVED',next_walk:'CANDIDATE'})
+    assert.equal(f.self.isInWater,name==='wide')
+    assert.ok(f.trajectory.every(([x,y,z])=>Math.hypot(x-.5,z-.5)<=16&&y>=0))
+  })
+
+test('a surface bob inside the same qualified cell renews the exact unissued frontier, not a land step',()=>{
+  const f=aquaticFixture({initial:new Vec3(.5,.1,.5),blockMap:p=>p.y<0?'grass_block':p.y===0?'water':'air'})
+  const row=f.project()
+  assert.ok(row?.walk.route_only)
+  f.self.position=f.self.position.offset(0,.12,0)
+  const target='frontier:'+row.source_seq+':forward:16',id='bob'
+  const before={id:id+':before',footing:f.project(id+':before')}
+  assert.equal(before.footing.source_seq,row.source_seq)
+  f.self.position=f.self.position.offset(0,.08,0)
+  const command={witness:before.id,action_id:id+':start',step_seq:row.source_seq,pulse_ms:200,
+    state:true,remaining:1,control:'forward',destination:target}
+  assert.equal(f.steps.admit(f.sample(),before,command),true)
+  assert.ok(f.writes.every(({v})=>!v))  // admission alone is not control writing
+})
+
+test('aquatic frontier never treats unloaded, liquid hazard or flowing water as an ordinary corridor',()=>{
+  for(const kind of ['unread','lava','flow']) {
+    const f=aquaticFixture({columns:p=>kind!=='unread'||p.x===0&&p.z===0,
+      blockMap:p=>p.y<0?'grass_block':p.y===0?(p.x===0&&p.z===0?'water':kind==='lava'?'lava':'water'):'air'})
+    if(kind==='flow'){
+      const old=f.bot.blockAt.bind(f.bot)
+      f.bot.blockAt=p=>{
+        const b=old(p)
+        if(p.y===0&&(p.x!==0||p.z!==0)){
+          const q=Block.fromStateId(registry.blocksByName.water.minStateId+1,0);q.position=p.floored();return q
+        }
+        return b
+      }
+    }
+    assert.equal(f.project(),null,kind)
+    assert.ok(f.writes.every(({v})=>!v))
+  }
+})
+
+test('water bob does not extend the original vertical grant indefinitely',()=>{
+  const f=aquaticFixture({initial:new Vec3(.5,.1,.5),blockMap:p=>p.y<0?'grass_block':p.y===0?'water':'air'})
+  const row=f.project()
+  f.self.position=f.self.position.offset(0,.2,0)
+  assert.equal(f.project().source_seq,row.source_seq)
+  f.self.position=f.self.position.offset(0,.2,0)
+  const newRow=f.project()
+  assert.ok(newRow && newRow.source_seq>row.source_seq)
+  assert.ok(f.writes.every(({v})=>!v))
+})
+
+test('mid-swim unloaded corridor stops the same owned MOVE and clears input',()=>{
+  let unread=false
+  const f=aquaticFixture({columns:p=>!unread||p.z>=-3,
+    blockMap:p=>p.y<0?'grass_block':p.y===0?'water':'air'})
+  const r=f.begin('swim-unloaded',true)
+  const watch=f.follow(r,i=>{if(i===10)unread=true})
+  assert.equal(watch.status,'UNKNOWN')
+  assert.equal(watch.cause,'TERRAIN_UNKNOWN')
+  const final=f.finish(r)
+  assert.equal(final.status,'UNKNOWN')
+  assert.ok(f.trajectory.every(([,,z])=>z>=-3))
+})
+
+test('deep-water post-STOP sinking is not arrival; released proof retires old route UNKNOWN',()=>{
+  const f=aquaticFixture({initial:new Vec3(.5,2,.5),
+    blockMap:p=>p.y<0?'grass_block':p.y<3?'water':'air'})
+  const r=f.begin('deep-water-stop',true)
+  assert.equal(f.follow(r).status,'ARRIVED') // motion horizon, not final pose
+  f.pulse.stop()
+  f.steps.noteStop({action_id:r.id+':stop',witness:r.id+':before'})
+  for(let i=0;i<30;i++)f.tick()
+  assert.ok(f.self.position.y<1)
+  assert.equal(f.project(r.id+':next',r.row.source_seq,r.target,true),null)
+  assert.equal(f.steps.destinationStatus().status,'UNKNOWN')
+  assert.equal(f.project('fresh'),null) // submerged; ordinary surface grant not created
+})
+
+test('raised dry bank is not silently admitted as flat water or land',()=>{
+  const f=aquaticFixture({blockMap:p=>p.y<0?'grass_block':p.y===0?p.z>=-1?'water':'grass_block':'air'})
+  const r=f.begin('raised-bank',true)
+  assert.notEqual(f.follow(r).status,'ARRIVED')
+  assert.notEqual(f.finish(r).status,'ARRIVED')
+  assert.ok(f.self.position.y<1)
+})
+
+test('explicit six-block descent, known adjacent solid landing, actual pinned CPU physics',()=>{
+ const f=fixture({blockMap:p=>p.z>=0?(p.y===-1?'grass_block':'air'):(p.y===-7?'dirt':'air')})
+ const row=f.project(),d=row.walk.fixed_destinations.find(d=>d.kind==='descent')
+ assert.equal(d.drop_height,6)
+ const r=f.begin('intentional-drop',false,key(d))
+ assert.equal(f.follow(r).status,'ARRIVED',JSON.stringify(f.trajectory.slice(-16)))
+ assert.equal(f.finish(r).status,'ARRIVED')
+ assert.equal(f.self.position.y,-6)
+})
+test('unread landing never offers intentional descent or permits speculative write',()=>{
+ const f=fixture({columns:p=>!(p.z<0&&p.y<=-7),blockMap:p=>p.z>=0?(p.y===-1?'grass_block':'air'):(p.y===-7?'dirt':'air')})
+ const row=f.project()
+ assert.ok(!row.walk.fixed_destinations?.some(d=>d.kind==='descent'))
+})
+test('a known cliff without alternative walking route offers only explicit descent; bare ordinary frontier is rejected',()=>{
+ const f=fixture({blockMap:p=>p.x===0&&p.z===0?(p.y===-1?'grass_block':'air'):(p.y===-7?'dirt':'air')})
+ const row=f.project()
+ assert.equal(row.walk.route_only,true)
+ assert.equal(row.walk.destination.kind,'descent')
+ assert.deepEqual(row.walk.frontiers,[])
+ const before={id:'bare:before',footing:f.project('bare:before')}
+ const command={witness:before.id,action_id:'bare:start',step_seq:row.source_seq,pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:['frontier',row.source_seq,16].join(':')}
+ assert.equal(f.steps.admit(f.sample(),before,command),false)
+ assert.ok(!f.writes.some(x=>x.v))
+})
+
+test('selected descent is refused if witnessed landing becomes unread or obstructed',()=>{
+ for(const change of ['unread','obstructed','scope']) {
+   let changed=false
+   const f=fixture({
+     columns:p=>!(changed && change==='unread' && p.z<0 && p.y===-7),
+     blockMap:p=>p.z>=0?(p.y===-1?'grass_block':'air'):
+       (p.y===-7||changed&&change==='obstructed'&&p.y===-6?'dirt':'air')
+   })
+   const row=f.project(),d=row.walk.fixed_destinations.find(d=>d.kind==='descent')
+   const before={id:'stale:before',footing:f.project('stale:before')}
+   const command={witness:before.id,action_id:'stale:start',step_seq:row.source_seq,pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:key(d)}
+   changed=true
+   if(change==='scope')f.freshActor()
+   assert.equal(f.steps.admit(f.sample(),before,command),false,change)
+   assert.ok(!f.writes.some(x=>x.v))
+ }
+})
+
+test('intentional landing records observed health loss without weakening ordinary stance checks',()=>{
+ const f=fixture({blockMap:p=>p.z>=0?(p.y===-1?'grass_block':'air'):(p.y===-7?'dirt':'air')})
+ const d=f.project().walk.fixed_destinations.find(d=>d.kind==='descent')
+ let landed=false
+ f.bot.prependListener('physicsTick',()=>{
+   if(!landed&&f.self.onGround&&f.self.position.y===-6) {
+     landed=true
+     // Fixture-only server health observation. The pinned physics helper
+     // has no Minecraft server damage ledger, so do not infer damage amount.
+     f.bot.health=16
+   }
+ })
+ const r=f.begin('descent-damage',false,key(d))
+ assert.equal(f.follow(r).status,'ARRIVED')
+ assert.equal(f.finish(r).status,'ARRIVED')
+ assert.ok(landed)
+ assert.equal(f.bot.health,16)
+})
+
+test('observed subjects below solid floor have no independent MOVE grant while ordinary frontier survives', () => {
+  const f=fixture()
+  const fish=registry.entitiesByName.salmon
+  for(let id=7;id<20;id++) f.bot.entities[id]={id,uuid:'salmon-'+id,name:'salmon',
+    type:fish.type,entityType:fish.id,position:new Vec3(.5+(id%3)*.1,-5,.5),
+    birth:{bornAt:1},width:.7,height:.4}
+  for(let round=0;round<8;round++) {
+    const row=f.project()
+    assert.ok(row?.walk.frontiers?.length)
+    assert.ok(!row.walk.destination?.subject)
+    assert.equal(row.walk.approaches,undefined)
+    for(let id=7;id<20;id++) f.bot.entities[id].position.x=.5+(id%3)*.14+round*.01
+  }
+  assert.ok(f.sample().nearby_entities.some(e=>e.name==='salmon'))
+  assert.equal(f.writes.length,0)
+  // No fish-specific exclusion: a fresh physically qualified route opens.
+  f.bot.entities[7].position=new Vec3(.5,0,-9.5)
+  const fresh=f.project()
+  assert.ok(fresh.walk.approaches.some(d=>d.subject.entity_id===7 && /^[0-9a-f]{64}$/.test(d.route_key)))
+  assert.equal(fresh.walk.approaches.length,1)
+})
+
+test('route key depends on first physical evidence, not repeated sequence or target distance',()=>{
+  let support='grass_block', observed=true
+  const f=fixture({pig:new Vec3(.5,0,-9.5),columns:p=>observed||p.z>=0,
+    blockMap:p=>p.y===-1?support:'air'})
+  const route=()=>f.project().walk.approaches?.find(d=>d.subject.entity_id===7)
+  const first=route()
+  assert.match(first.route_key,/^[0-9a-f]{64}$/)
+  f.foreign.position.z=-10.2
+  const moved=route()
+  assert.notEqual(first.seq,moved.seq)
+  assert.equal(first.route_key,moved.route_key)
+  support='stone'
+  assert.notEqual(route().route_key,first.route_key)
+  observed=false
+  assert.equal(f.project()?.walk.approaches,undefined)
+  observed=true
+  const restored=f.project()?.walk.approaches?.find(d=>d.subject.entity_id===7) ??
+    route()
+  assert.ok(restored?.route_key)
+})
+
+
+test('unqualified nearby subjects cannot consume the limit before a qualified LOOK target',()=>{
+  const f=fixture()
+  const fish=registry.entitiesByName.salmon,pig=registry.entitiesByName.pig
+  for(let id=7;id<23;id++) f.bot.entities[id]={id,uuid:'fish-'+id,name:'salmon',
+    type:fish.type,entityType:fish.id,position:new Vec3(.5+(id%3)*.1,-5,.5),
+    birth:{bornAt:1},width:.7,height:.4}
+  const far=f.bot.entities[30]={id:30,uuid:'far-pig',name:'pig',type:pig.type,entityType:pig.id,
+    birth:{bornAt:1},position:new Vec3(.5,0,-18.5),width:.9,height:.9}
+  const snapshot=f.sample()
+  assert.equal(snapshot.nearby_entities.length,16)
+  assert.equal(snapshot.nearby_entities_coverage.truncated,false)
+  const looked={...snapshot,look_focus:{level:'overworld',epoch:1,yaw:0,sample:{
+    witness:'look:before',entities:[{id:far.id,kind:'pig',born_seq:1,...far.position}]}}}
+  const row=f.steps.project(looked,3,'look:after:0')
+  assert.ok(row?.walk.frontiers?.length)
+  assert.deepEqual(row.walk.approaches.map(d=>d.subject.entity_id),[30])
+})
+
+test('Native qualification distinguishes real known closure from loading gaps and unstable stance',()=>{
+  const cage=p=>p.y===-1?'grass_block':(p.x!==0||p.z!==0)&&p.y>=0&&p.y<3?'stone':'air'
+  const blocked=fixture({blockMap:cage})
+  assert.equal(blocked.project(),null)
+  assert.equal(blocked.steps.qualification().reason,'NO_LANE')
+  const unknown=fixture({blockMap:cage,columns:p=>p.x===0&&p.z===0})
+  assert.equal(unknown.project(),null)
+  assert.equal(unknown.steps.qualification().reason,'ROUTE_UNKNOWN')
+  const motion=fixture({pig:new Vec3(.5,0,-9.5)})
+  const old=motion.project()
+  motion.self.velocity.x=.015
+  assert.equal(motion.project(),null)
+  assert.equal(motion.steps.qualification().reason,'QUIET_UNCONFIRMED')
+  motion.self.velocity.x=0
+  const fresh=motion.project()
+  assert.ok(fresh.source_seq>old.source_seq)
+  assert.equal(fresh.walk.frontiers.length,4)
+  assert.ok(motion.steps.qualification().seq>old.source_seq)
+})
+
+test('MOVE observes a registry animal outside legacy lists, preserving its exact identity',()=>{
+  const f=fixture(), animal=registry.entitiesByName.sniffer
+  f.bot.entities[7]={id:7,uuid:'new-animal',name:animal.name,type:animal.type,entityType:animal.id,
+    position:new Vec3(.5,0,-9.5),birth:{bornAt:1},width:animal.width,height:animal.height}
+  const row=f.project()
+  assert.ok(row.walk.frontiers?.length)
+  assert.ok(row.walk.approaches?.some(d=>d.kind==='sniffer'&&d.subject.entity_id===7&&d.subject.born_seq===1))
+})
+
+test('MOVE offers exact observed registry blocks outside legacy chest/log aliases',()=>{
+  const point={x:0,y:0,z:-8}
+  const f=fixture({blockMap:p=>p.y===-1?'grass_block':p.y===0&&p.x===0&&p.z===-8?'furnace':'air'})
+  const snapshot=f.sample()
+  const visible={...snapshot,observed_objects:{level:'overworld',epoch:1,
+    blocks:[{...point,block:'furnace'}],drops:[]}}
+  const row=f.steps.project(visible,3)
+  assert.ok(row.walk.fixed_destinations.some(d=>d.kind==='furnace'&&d.x===0&&d.z===-8&&d.y===0))
+  const unobserved=f.steps.project({...snapshot,observed_objects:{level:'overworld',epoch:1,blocks:[],drops:[]}},4)
+  assert.ok(!unobserved.walk.fixed_destinations?.some(d=>d.kind==='furnace'))
+})
+
+test('MOVE keeps the observed upper block coordinate instead of projecting a log to body height',()=>{
+  const point={x:0,y:1,z:-8}
+  const f=fixture({blockMap:p=>p.y===-1||p.y===0&&p.z<=-4?'grass_block':
+    p.x===0&&p.y===1&&p.z===-8?'oak_log':'air'})
+  const snapshot={...f.sample(),observed_objects:{level:'overworld',epoch:1,
+    blocks:[{...point,block:'oak_log'}],drops:[]}}
+  const row=f.steps.project(snapshot,3)
+  assert.ok(row.walk.fixed_destinations.some(d=>d.kind==='oak_log'&&d.x===0&&d.y===1&&d.z===-8))
+  assert.ok(!row.walk.fixed_destinations.some(d=>d.kind==='trunk'||d.kind==='oak_log'&&d.y!==1))
+})

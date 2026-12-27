@@ -30,6 +30,7 @@ class Persistence:
         daily=True,
         daily_minute=0,
         clock=datetime.now,
+        memory_fence_timeout=8.0,
     ):
         self.state = state
         self.db = db
@@ -39,6 +40,8 @@ class Persistence:
         self.daily = daily
         self.daily_minute = daily_minute
         self.clock = clock
+        self.memory_fence_timeout = memory_fence_timeout
+        self.last_memory = None
         self.last_day = None
         self.request = None
         self.last = None
@@ -66,6 +69,7 @@ class Persistence:
             last=self.last,
             normal_at=self.last_normal,
             backup=self.last_backup,
+            memory_checkpoint=self.last_memory,
             error=self.last_error,
             consecutive_failures=self.failures,
             busy=self.busy or self.request is not None,
@@ -80,10 +84,28 @@ class Persistence:
 
     async def checkpoint(self):
         document = self.state.snapshot()
-        await joined_io(self.state.save, self.db, document)
+        # Same owner turn as the captured Understanding/Continuity prefix.
+        # Memory may commit a later review before this older JSON publishes.
+        self.state.checkpoint_generation = document.get("generation", self.state.generation + 1)
+        try:
+            prefix = self.db.checkpoint_prefix()
+            try:
+                memory = await asyncio.wait_for(
+                    self.db.wait_checkpoint_prefix(prefix),
+                    self.memory_fence_timeout,
+                )
+            except TimeoutError:
+                self.last_memory = dict(accepted=prefix[0], dropped=prefix[1], status="TIMEOUT")
+                raise TimeoutError("Memory checkpoint prefix not written before deadline") from None
+            document["memory_checkpoint"] = memory
+            await joined_io(self.state.save, self.db, document)
+        finally:
+            self.state.checkpoint_generation = None
+        self.last_memory = memory
         self.last_normal = document["saved_at"]
         self.failures = 0
         self.last_error = None
+        return memory
 
     async def _cycle(self, request, *, periodic):
         self.busy = True
@@ -96,7 +118,7 @@ class Persistence:
                 )
 
         try:
-            await self.checkpoint()
+            memory = await self.checkpoint()
         except (OSError, sqlite3.Error) as exc:
             self.last_error = str(exc)
             if periodic:
@@ -126,7 +148,10 @@ class Persistence:
                         self.last_day = day
                     if name:
                         self.last_backup = dict(
-                            name=name, kind=kind, completed_at=time_ns() // 1_000_000
+                            name=name,
+                            kind=kind,
+                            completed_at=time_ns() // 1_000_000,
+                            memory_checkpoint=memory,
                         )
                 except (OSError, sqlite3.Error, ValueError) as exc:
                     logging.warning("Backup failed: %s", exc)
@@ -136,7 +161,8 @@ class Persistence:
                     record("FAILED", step="backup")
                     return
             record(
-                "SUCCESS",
+                "INCOMPLETE" if memory["status"] == "INCOMPLETE" else "SUCCESS",
+                memory_checkpoint=memory,
                 generation=self.state.generation,
                 backup=self.last_backup if operation == "backup" else None,
             )

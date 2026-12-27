@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from . import dev_trace as trace
+from .area_exploration import validate_idle_seconds
 from .budget import BudgetTargets
 from .decision import Capability, Cognition, Context, Schema
 from .execution import Action, Execution
@@ -17,6 +19,7 @@ from .persistence import Persistence
 from .plugins import Backend, WorldBody
 from .profile import Measurements, ProfilePreparation
 from .reflex import Reflex
+from .social import SocialSchema
 from .storage import Individual, exclusive, restore
 
 
@@ -47,11 +50,24 @@ class Session:
         return await self.execution.cognition.verify_backend_recovery()
 
 
+def _observe(perception, frame):
+    trace.frame_in(frame)
+    try:
+        accepted = perception.receive(frame)
+    except Exception as exc:
+        trace.emit("perception.result", sequence=frame.sequence, accepted=False,
+                   error_type=type(exc).__name__)
+        raise
+    trace.emit("perception.result", sequence=frame.sequence, accepted=accepted,
+               body_epoch=perception.body_epoch, body_sequence=perception.body_sequence)
+    return accepted
+
+
 async def ingest(world, perception):
     frame = await world.observe()
     if frame.body_change is not None:
         raise ConnectionError("WorldBody changed before activation")
-    perception.receive(frame)
+    _observe(perception, frame)
     await asyncio.sleep(0)
 
 
@@ -59,22 +75,54 @@ async def receive(world, session):
     p = session.perception
     while True:
         frame = await world.observe()
-        if p.receive(frame) and frame.body_change is not None:
-            session.individual.continuity.record(
-                p.session_id,
-                "BODY_" + frame.body_change,
-                "Perception",
-                dict(target="self", body_epoch=p.body_epoch, frame_sequence=p.sequence),
-            )
-            if not p.body_available:
-                session.reflex.cancel_running()
-                async with asyncio.timeout(10):
-                    await session.execution.invalidate_body()
-                    await session.reflex.close()
+        if _observe(p, frame):
+            execution = session.execution
+            if frame.body_change is not None:
+                session.individual.continuity.record(
+                    p.session_id,
+                    "BODY_" + frame.body_change,
+                    "Perception",
+                    dict(target="self", body_epoch=p.body_epoch, frame_sequence=p.sequence),
+                )
+                if not p.body_available:
+                    session.reflex.cancel_running()
+                    async with asyncio.timeout(10):
+                        await execution.invalidate_body()
+                        await session.reflex.close()
+                else:
+                    cap = execution.capability
+                    cap.operations = session.supported_operations
+                    cap.exploration.observe_creation(p, cap.operations)
+                    cap.exploration.observe_equipment(p, cap.operations)
+                    cap.exploration.observe_look(p, cap.operations)
+                    cap.exploration.observe_walk(p, cap.operations)
+                    cap.exploration.observe_approach(p, cap.operations)
+                    cap.exploration.observe_agro(p, cap.operations)
+                    cap.exploration.observe_menu(p, cap.operations, food_items=cap.classified("Food"), material_items=cap.current_material_items())
+                    cap.observe_food_reserve()
+                    session.reflex.observe(p.get("Threat"))
+                    execution.notice_observation_opportunity()
+            # The Self interprets risk from its accepted observation and knowledge.
+            # Body settles only its existing rest; it does not classify the source.
+            if execution.capability.danger_override() == 1:
+                interrupt_rest = getattr(world, "interrupt_rest", None)
+                if callable(interrupt_rest):
+                    interrupt_rest()
+            if frame.percepts or frame.body_change:
+                execution.capability.refresh_inspection()
+                target_changed = execution.capability.refresh_target_need()
+                area_changed = execution.capability.refresh_area()
+                long_goal_changed = execution.capability.refresh_long_goals()
+                if target_changed or area_changed or long_goal_changed:
+                    execution.notice_observation_opportunity()
+                if frame.body_change is None and session.reflex.running is None:
+                    # A Reflex-owned action keeps its terminal/readback boundary.
+                    execution.observe_busy_release(frame)
+                execution.observe_decision_opportunities()
             else:
-                session.execution.capability.operations = session.supported_operations
-                session.reflex.observe(p.get("Threat"))
-                session.execution.pending.set()
+                # Speech or damage is not a new Body observation. Only a
+                # separately established domain edge may open a decision.
+                execution.observe_decision_opportunities(require_hint=True)
         await asyncio.sleep(0)
 
 
@@ -90,8 +138,10 @@ async def bootstrap(
     budget_targets,
 ):
     async with asyncio.timeout(timeout):
-        await backend.connect()
-        profile = await profile_preparation.prepare(backend) if profile_preparation else None
+        with trace.scope(phase="backend_check"):
+            await backend.connect()
+        with trace.scope(phase="calibration"):
+            profile = await profile_preparation.prepare(backend) if profile_preparation else None
         if budget_targets is not None:
             cognition.configure_budgets(budget_targets.resolve(profile))
         first = asyncio.Event()
@@ -142,6 +192,7 @@ async def _serve(world, session, stop, on_active, triggers, bind_stop):
     async def shutdown():
         nonlocal cancelling_reader, sent_end
         await stop.wait()
+        trace.emit("runtime.stop_requested", session_id=session.session_id)
         quiesce_reflex()
         cognition.shutdown()
         persistence.wake.set()
@@ -175,6 +226,9 @@ async def _serve(world, session, stop, on_active, triggers, bind_stop):
                     )
 
                 bind_stop(stopping)
+            trace.emit("runtime.ready", session_id=session.session_id,
+                       operations=sorted(session.supported_operations),
+                       sequence=session.perception.sequence)
             on_active(session)
             await asyncio.wait((lost, closing), return_when=asyncio.FIRST_COMPLETED)
             if lost.done() or closing.cancelled():
@@ -199,7 +253,13 @@ async def start(
     budget_targets: BudgetTargets | None = None,
     # Explicit DEV fixture policy only; no launcher default or additional authority.
     dev_counter_min_health: int | None = None,
+    explore_regions: bool = False,
+    idle_explore_seconds: float | None = None,
+    idle_clock=None,
 ):
+    validate_idle_seconds(idle_explore_seconds)
+    if type(explore_regions) is not bool:
+        raise ValueError("regional exploration requires explicit DEV opt-in")
     if budget_targets is not None and (
         not isinstance(budget_targets, BudgetTargets) or profile_preparation is None
     ):
@@ -211,8 +271,20 @@ async def start(
         with memory(root, state.self_id) as db:
             async with AsyncExitStack() as stack:
                 stack.callback(state.continuity.subscribe(db.accept))
-                cap = Capability(perception, db)
-                schema = Schema(cap.replace)
+                if trace.active():
+                    def log_continuity(event):
+                        trace.emit("continuity.event", **event, sensitive=True)
+
+                    stack.callback(state.continuity.subscribe(log_continuity))
+                cap = Capability(
+                    perception, db, explore_regions=explore_regions,
+                    idle_explore_seconds=idle_explore_seconds, idle_clock=idle_clock,
+                    frontier_supported=getattr(world, "supports_frontier_move", False) is True,
+                )
+                cap.understanding = state.understanding
+                cap.long_goals = state.long_goals
+                schema = Schema(cap.replace, frontier=cap.frontier, danger_known=db.danger_assessment)
+                cap.exploration = schema
                 context = Context(state, cap)
                 cognition = Cognition(context, backend, stop)
                 action = Action(world, cap)
@@ -225,10 +297,16 @@ async def start(
                 stack.callback(
                     perception.unsubscribe, perception.subscribe(schema.rules, schema.observe)
                 )
-                stack.callback(context.subscribe(execution.pending.set))
+                # Schema publishes the interest before Context evaluates its THINK opportunity.
+                stack.callback(perception.subscribe_frames(schema.observe_surroundings))
+                stack.callback(perception.subscribe_frames(schema.observe_activity))
+                stack.callback(perception.subscribe_frames(SocialSchema(cap.replace).observe))
+                stack.callback(context.subscribe(
+                    execution.notice_observation_opportunity, recovery_notify=execution.pending.set,
+                ))
                 stack.callback(
                     perception.subscribe_frames(
-                        lambda frame: schema.observe_speech(frame, execution.pending.set)
+                        lambda frame: schema.observe_speech(frame, execution.notice_observation_opportunity)
                     )
                 )
                 stack.push_async_callback(backend.close)
@@ -260,6 +338,25 @@ async def start(
                     return
                 state.continuity.session_started(session_id)
                 cap.operations = operations
+                cap.imagine_operations = operations  # The declared body profile outlives a respawn.
+                created = schema.observe_creation(perception, operations)
+                equipped = schema.observe_equipment(perception, operations)
+                looked = schema.observe_look(perception, operations)
+                walking = schema.observe_walk(perception, operations)
+                approaching = schema.observe_approach(perception, operations)
+                planted = schema.observe_agro(perception, operations)
+                menu = schema.observe_menu(perception, operations, food_items=cap.classified("Food"), material_items=cap.current_material_items())
+                reserved = cap.observe_food_reserve()
+                imagined = context.note_idle(perception.body_frame)
+                if created or equipped or looked or walking or approaching or planted or menu or imagined or reserved:
+                    execution.notice_observation_opportunity()
+                route_changed = cap.refresh_route_construction()
+                target_changed = cap.refresh_target_need()
+                area_changed = cap.refresh_area()
+                long_goal_changed = cap.refresh_long_goals()
+                if target_changed or area_changed or route_changed or long_goal_changed:
+                    execution.notice_observation_opportunity()
+                execution.observe_decision_opportunities(refresh=True)
                 stack.push_async_callback(reflex.close)
                 triggers = stack.enter_context(ExitStack())
                 triggers.callback(
@@ -272,6 +369,10 @@ async def start(
                         raise ValueError("DEV counter requires an ATTACK stop boundary")
                     triggers.callback(perception.subscribe_frames(reflex.observe_damage))
                 reflex.observe(perception.get("Threat"))
+                if "SWIM" in operations:
+                    triggers.callback(perception.subscribe_frames(reflex.observe_water))
+                    if perception.body_frame is not None:
+                        reflex.observe_water(perception.body_frame)
                 persistence = Persistence(state, db, interval=interval, **(backup_options or {}))
                 session = Session(
                     state,
@@ -297,3 +398,5 @@ async def start(
                 logging.warning("Final Save Point failed; retrying once: %s", exc)
                 await asyncio.sleep(0.1)
                 await persistence.checkpoint()
+            trace.emit("runtime.final_save", session_id=session_id, generation=state.generation,
+                       memory_checkpoint=persistence.last_memory)

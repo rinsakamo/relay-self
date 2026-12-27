@@ -170,10 +170,13 @@ def test_missing_classification_and_unsupported_skill(root):
 
 
 @pytest.mark.parametrize("answer", ["C", "a", " A", "A\n", "Z", None, {}, '{"id":"A"}'])
-def test_defer_and_invalid_select_are_quiet(root, answer):
-    trace = Trace(answer)
+def test_defer_or_two_invalid_select_replies_never_apply_an_action(root, answer):
+    defer = answer == "C"
+    trace = Trace(answer) if defer else Trace(answer, answer)
     session, _ = exercise(root, SurvivalWorld(), [], trace)
-    assert len(trace.prompts) == 1 and session.execution.defers == int(answer == "C")
+    assert len(trace.prompts) == (1 if defer else 2)
+    assert session.execution.defers == int(defer)
+    assert session.execution.cognition.latest["status"] == ("DEFER" if defer else "INVALID_IDENTIFIER")
     assert len(restore(root).continuity.history) == 1
 
 

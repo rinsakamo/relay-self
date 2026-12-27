@@ -4,7 +4,7 @@ import asyncio
 import logging
 from uuid import uuid4
 
-from .decision import BRACE, attack_skill, hostile_target
+from .decision import BRACE, Skill, attack_skill, hostile_target
 from .observations import LIMITS
 from .plugins import Ref
 
@@ -32,6 +32,7 @@ class Reflex:
         self.continuity = continuity
         self._on_terminal = on_terminal
         self._runs = {}
+        self._water_attempt = None
 
     @property
     def running(self):
@@ -45,6 +46,31 @@ class Reflex:
             and "BRACE" in self.action.capability.operations
         ):
             self._offer("BRACE", BRACE)
+
+    def observe_water(self, frame):
+        cap,p = self.action.capability,self.action.capability.perception
+        if ("SWIM" not in cap.operations or not p.body_available or frame is not p.body_frame):
+            return
+        values = {s.type:s.value for s in frame.percepts if s.subject=="self"}
+        in_water, submerged, oxygen, mode = (values.get(k) for k in
+            ("BodyInWater","BodySubmerged","BodyOxygen","WaterEscape"))
+        if in_water != 1:
+            self._water_attempt = None
+            return
+        target = ("surface" if submerged == 1 and oxygen is not None and oxygen <= 10 and mode == 1
+                  else "shore" if submerged == 0 and mode == 2 else None)
+        if target is None:
+            if not any(pattern=="WATER_ESCAPE" and not task.done() for (pattern,_),task in self._runs.items()) and (
+                    mode is None or submerged == 0):
+                self._water_attempt = None
+            return
+        key = (p.body_epoch, target, values.get("PositionX"), values.get("PositionY"), values.get("PositionZ"))
+        available = getattr(self.action.world,"confirmed_available",None)
+        if (key == self._water_attempt or not callable(available)
+                or not available("SWIM",p.self_id,p.session_id)):
+            return
+        self._water_attempt = key
+        self._offer("WATER_ESCAPE",Skill("MOVE","SWIM","WaterEscape",target))
 
     def observe_damage(self, frame):
         """Consume an accepted occurrence once, never a cached or replayed stimulus."""
@@ -108,7 +134,7 @@ class Reflex:
             skill_id=skill.skill_id,
             version=skill.version,
             target=skill.target,
-            goal_id="reflex:threat" if pattern == "BRACE" else "reflex:counter_attack",
+            goal_id={"BRACE":"reflex:threat","WATER_ESCAPE":"reflex:breathing"}.get(pattern,"reflex:counter_attack"),
             identifier="REFLEX",
             before=cap.current(),
             before_sequence=p.sequence,

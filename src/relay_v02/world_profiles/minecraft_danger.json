@@ -1,0 +1,10 @@
+{
+  "additional_risk_species": [
+    "ender_dragon", "ghast", "hoglin", "magma_cube", "phantom", "shulker", "slime", "zombie"
+  ],
+  "non_aggressive_species": ["end_crystal", "strider"],
+  "known_types": [
+    "ambient", "animal", "hostile", "living", "mob", "other",
+    "passive", "player", "projectile", "water_creature"
+  ]
+}

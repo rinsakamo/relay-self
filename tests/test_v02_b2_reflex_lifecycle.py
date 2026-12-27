@@ -246,6 +246,7 @@ def test_death_cancels_all_keyed_tasks_before_ordinary_barrier_and_does_not_re_c
             perception=p, reflex=reflex, supported_operations={"ATTACK"},
             execution=SimpleNamespace(
                 invalidate_body=first_ordinary_wait, capability=cap, pending=asyncio.Event(),
+                observe_decision_opportunities=lambda: None,
             ),
             individual=SimpleNamespace(continuity=stream),
         )

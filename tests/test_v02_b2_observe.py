@@ -11,10 +11,18 @@ from adapters.mineflayer.python_protocol import (
     MineflayerLaunchConfig,
 )
 from adapters.mineflayer.v02_observe import MineflayerObservationBody
+from relay_v02.classification_profiles import minecraft_food_profile
 from relay_v02.plugins import MockBackend, Ref
 from relay_v02.runtime import start
 from relay_v02.storage import create
-from test_mineflayer_process_session import FakeProcess, observation_line, started_line
+from test_mineflayer_process_session import (
+    FakeProcess,
+    ShutdownProcess,
+    observation_line,
+    shutdown_ack,
+    started_line,
+    terminal_connection_end,
+)
 
 
 def line(seq, kind, *, inventory=None, health=12.75, food=7, native="session-1"):
@@ -35,10 +43,11 @@ def connection_end(seq):
     ).encode()
 
 
-def setup(monkeypatch, tmp_path, *frames):
+def setup(monkeypatch, tmp_path, *frames, ack_seq=None):
     bridge = tmp_path / "fixture.mjs"
     bridge.touch()
-    proc = FakeProcess([started_line(), *frames])
+    rows = [started_line(), *frames]
+    proc = FakeProcess(rows) if ack_seq is None else ShutdownProcess(rows, ack_seq)
 
     async def fake_create(*_, **__):
         return proc
@@ -53,15 +62,8 @@ def test_runtime_observes_spawn_without_advertising_or_issuing_effects(monkeypat
         tmp_path,
         line(1, "health", health=2, food=1),
         line(2, "spawn"),
+        ack_seq=3,
     )
-    orig_read = proc.stdout.readline
-
-    async def readline():
-        if not proc.stdout.lines:
-            await asyncio.Event().wait()
-        return await orig_read()
-
-    monkeypatch.setattr(proc.stdout, "readline", readline)
     root = tmp_path / "self"
     create(root, "fixture", [])
     sessions = []
@@ -114,8 +116,9 @@ def test_observation_removal_and_unknown_have_distinct_values(monkeypatch, tmp_p
         assert values == {
             ("BodyHealth", "self"): None,
             ("BodyHunger", "self"): None,
-            ("Inventory", "bread"): 0,
-            ("Inventory", "apple"): None,
+            ("BodyOxygen", "self"): 20,
+            **{("Inventory", name): None if name == "apple" else 0
+               for name in minecraft_food_profile()["edible"]},
         }
         ref = Ref("self", "runtime-session", "run", "request")
         receipt = await body.operate("MOVE", "target", ref)
@@ -130,7 +133,8 @@ def test_observation_removal_and_unknown_have_distinct_values(monkeypatch, tmp_p
             await body.connect("self", "new-session")
 
     asyncio.run(case())
-    assert [json.loads(msg)["type"] for msg in proc.stdin.writes] == ["shutdown"]
+    assert proc.stdin.writes == []
+    assert proc.terminated and proc.returncode == -15
 
 
 @pytest.mark.parametrize("kind", ["death", "respawn", "spawn"])
@@ -210,6 +214,11 @@ def test_real_jsonl_child_is_started_and_shutdown_without_effects(tmp_path):
         f"sys.stdout.buffer.write({started_line()!r} + {line(1, 'spawn')!r})\n"
         "sys.stdout.buffer.flush()\n"
         f"Path({str(seen)!r}).write_text(sys.stdin.readline())\n"
+        f"sys.stdout.buffer.write({shutdown_ack(2)!r})\n"
+        "sys.stdout.buffer.flush()\n"
+        "assert sys.stdin.read() == ''\n"
+        f"sys.stdout.buffer.write({terminal_connection_end(3)!r})\n"
+        "sys.stdout.buffer.flush()\n"
     )
 
     async def case():
@@ -276,7 +285,9 @@ def test_buffered_frame_after_close_is_not_admitted(monkeypatch, tmp_path):
         assert (await body.observe()).sequence == 1
         pending = asyncio.create_task(body.observe())
         await asyncio.wait_for(entered.wait(), 1)
-        await body.close()
+        with pytest.raises(ConnectionError, match="reader has not joined"):
+            await body.close()
+        assert proc.stdin.writes == [] and proc.terminated and proc.returncode == -15
         release.set()
         with pytest.raises(ConnectionError, match="closed"):
             await pending
@@ -296,12 +307,13 @@ def test_duplicate_inventory_slots_are_unknown_not_counted_twice(monkeypatch, tm
                 {"name": "apple", "count": 3, "slot": 10},
             ],
         ),
+        ack_seq=2,
     )
 
     async def case():
         await body.connect("self", "runtime-session")
         first = await body.observe()
-        assert [state.value for state in first.percepts] == [12, 7, None, None]
+        assert [state.value for state in first.percepts] == [12, 7, 20] + [None] * len(minecraft_food_profile()["edible"])
         await body.close()
 
     asyncio.run(case())

@@ -6,6 +6,7 @@ import pytest
 
 from relay_v02.budget import derive_observed_budgets
 from relay_v02.chat import Speech
+from relay_v02.decision import CHAT_GOAL
 from relay_v02.profile import Measurements, Sample
 from relay_v02.runtime import start
 from relay_v02.storage import create
@@ -78,15 +79,21 @@ def test_normal_runtime_uses_configured_mode_limits(tmp_path, allow_think):
         try:
             session = await asyncio.wait_for(ready, 2)
             await seen(session, body, Speech(1, "どこに作る？", "A", "A"))
-            await until(
-                lambda: any(
-                    e["event_type"] == "RUN_ENDED"
-                    for e in session.individual.continuity.history
-                )
-            )
+            if allow_think:
+                await until(lambda: any(
+                    e["event_type"] == "RUN_ENDED" for e in session.individual.continuity.history
+                ))
+            else:
+                # A definitely unrepresentable L2 input is now filtered
+                # before L1, rather than creating a doomed response Run.
+                execution = session.execution
+                await until(lambda: not execution.pending.is_set() and not execution.recognition.locked())
+                assert CHAT_GOAL in execution.capability.goals
+                assert not execution.cognition.context.presentable()
+                assert not any(e["event_type"] == "RUN_ENDED" for e in session.individual.continuity.history)
             assert backend.reservations == ((30,) if allow_think else ())
             assert len(body.sent) == int(allow_think)
-            assert len(backend.selects) == 1
+            assert len(backend.selects) == int(allow_think)
         finally:
             stop.set()
             await asyncio.wait_for(worker, 2)

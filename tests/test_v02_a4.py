@@ -169,9 +169,16 @@ def test_manual_work_does_not_overlap_and_periodic_fails_closed(tmp_path):
             raise OSError("disk full")
 
     async def scenario():
+        class DB:
+            def checkpoint_prefix(self):
+                return 0, 0
+
+            async def wait_checkpoint_prefix(self, prefix):
+                return {"accepted": 0, "written": 0, "dropped": 0, "status": "COMPLETE"}
+
         save = Persistence(
             State(),
-            None,
+            DB(),
             interval=0.01,
             daily_minute=60,
             clock=lambda: datetime(2026, 12, 14, 0, 59),

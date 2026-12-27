@@ -10,7 +10,7 @@ const key = p => [p.x, p.y, p.z].join(':')
 const valid = p => [p?.x, p?.y, p?.z].every(Number.isFinite)
 const same = (a, b) => valid(a) && valid(b) && a.x === b.x && a.y === b.y && a.z === b.z
 
-function clearRegistry (bot, p) {
+export function clearRegistry (bot, p) {
   // snapshotFromBot deliberately skips malformed entities for general observation.
   // A missing position or changed registry is not clearance for a proposed route.
   const all = bot.entities
@@ -53,23 +53,75 @@ function occupied (bot, row) {
   return feet
 }
 
-function terrain (bot) {
-  // Fresh cache for one synchronous calculation. Unknown, partial, fluid and
-  // hazardous blocks are never supports. No scaffold, even with a full inventory.
+// Only the ordinary same-height walking envelope uses this profile. Shape
+// describes collision, not fluids, contact damage, triggers or ordinary motion.
+const walkingExceptions = new Set([
+  'water', 'lava', 'seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column',
+  'fire', 'soul_fire', 'powder_snow', 'cobweb', 'sweet_berry_bush', 'wither_rose',
+  'cactus', 'pointed_dripstone', 'magma_block', 'campfire', 'soul_campfire',
+  'nether_portal', 'end_portal', 'end_gateway',
+  'ice', 'packed_ice', 'blue_ice', 'frosted_ice', 'slime_block', 'honey_block', 'soul_sand', 'soul_soil',
+  'ladder', 'vine', 'scaffolding', 'weeping_vines', 'weeping_vines_plant',
+  'twisting_vines', 'twisting_vines_plant', 'cave_vines', 'cave_vines_plant',
+  'tripwire', 'moving_piston', 'big_dripleaf'
+])
+const shapeAxes = [0, 1, 2, 3, 4, 5]
+const validBox = box => Array.isArray(box) && box.length === 6 &&
+  shapeAxes.every(i => Number.isFinite(box[i])) && [0, 1, 2].every(i => box[i] < box[i + 3])
+
+function walkingCell (bot, block) {
+  const { name, shapes, isWaterlogged, stateId } = block
+  const definition = bot.registry?.blocksByStateId?.[stateId]
+  // A real state in the negotiated registry and a current collision read are
+  // both necessary. Do not treat prismarine-block's fallback shape as proof.
+  if (typeof name !== 'string' || !name || definition?.name !== name || block.missingStateShape ||
+      (isWaterlogged !== undefined && typeof isWaterlogged !== 'boolean')) return null
+  if (definition.states?.some(state => state.name === 'waterlogged') &&
+      (typeof isWaterlogged !== 'boolean' || block.getProperties?.()?.waterlogged !== isWaterlogged)) return null
+
+  const registeredShapes = definition.stateShapes
+    ? definition.stateShapes[stateId - definition.minStateId] : definition.shapes
+  if (!Array.isArray(registeredShapes) || registeredShapes.length !== shapes.length) return null
+  for (const [i, box] of shapes.entries()) {
+    if (!validBox(box)) return null
+    if (shapes !== registeredShapes && (!Array.isArray(registeredShapes[i]) ||
+        registeredShapes[i].length !== box.length || !shapeAxes.every(axis => box[axis] === registeredShapes[i][axis]))) {
+      return null
+    }
+  }
+  if (isWaterlogged === true || walkingExceptions.has(name) || name.endsWith('_pressure_plate')) return 'blocked'
+  if (shapes.length === 0) return 'air'
+  // Require a full-width support face at the unchanged standing height.
+  // Do not infer coverage by combining partial surfaces or allow protrusions.
+  if (shapes.every(box => box.every(v => v >= 0 && v <= 1)) &&
+      shapes.some(([x, , z, right, top, back]) =>
+        x === 0 && z === 0 && right === 1 && top === 1 && back === 1)) {
+    return name + ':' + stateId
+  }
+  return 'blocked'
+}
+
+export function terrain (bot, loaded = () => true, walking = false) {
+  // Fresh cache for one synchronous read. Unknown and special motion/fluids
+  // never authorize walking. No scaffold, even with a full inventory.
   const cache = new Map()
   let unknown = false
   function at (p) {
     const id = key(p)
     if (cache.has(id)) return cache.get(id)
     if (cache.size >= 768) throw new RangeError('local route work limit')
-    const b = bot.blockAt(p, false)
+    const b = loaded(p) ? bot.blockAt(p, false) : null
     let cell = null
     if (b && same(p, b.position) && Number.isSafeInteger(b.stateId) && b.stateId >= 0 &&
         Array.isArray(b.shapes)) {
-      if (empty.has(b.name) && b.shapes.length === 0) cell = 'air'
-      else if (solid.has(b.name) && b.shapes.length === 1 && Array.isArray(b.shapes[0]) &&
-        b.shapes[0].length === 6 && [0, 0, 0, 1, 1, 1].every((v, i) => b.shapes[0][i] === v)) {
-        cell = b.name + ':' + b.stateId
+      const { name, shapes } = b
+      if (walking) {
+        cell = walkingCell(bot, b)
+        if (cell === null) unknown = true
+      } else if (shapes.length === 0 && empty.has(name)) cell = 'air'
+      else if (solid.has(name) && shapes.length === 1 && Array.isArray(shapes[0]) &&
+        shapes[0].length === 6 && [0, 0, 0, 1, 1, 1].every((v, i) => shapes[0][i] === v)) {
+        cell = name + ':' + b.stateId
       } else cell = 'blocked'
     } else unknown = true
     cache.set(id, cell)
@@ -90,7 +142,7 @@ function terrain (bot) {
     if (standing(low) && air(level, 1)) return low
     return null
   }
-  return { standing, edge, incomplete: () => unknown }
+  return { standing, edge, cell: at, incomplete: () => unknown }
 }
 
 function search (map, start, goal) {
@@ -147,13 +199,13 @@ export function rememberFooting (bot, row, epoch) {
 // never turn the proposal-only search above into a route or safety grant.
 const controls = ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']
 
-function facing (yaw) {
+export function facing (yaw) {
   if (!Number.isFinite(yaw)) return null
   // prismarine-physics applyHeading: speed along (-sin(yaw), -cos(yaw)).
   return cardinal.find(([x, z]) => Math.hypot(Math.sin(yaw) + x, Math.cos(yaw) + z) <= 1e-6)
 }
 
-function ordinarySpeed (bot) {
+export function ordinarySpeed (bot) {
   const physics = bot.physics
   if (physics && physics.playerSpeed !== 0.1) return false
   // The 1.21.8 protocol and prismarine-physics use different names.
@@ -169,7 +221,6 @@ function ordinarySpeed (bot) {
 
 export function adjacentOnce (bot, pulse = null) {
   let site = null
-  let issued = false
   let closed = false
   let last = 0
 
@@ -177,7 +228,7 @@ export function adjacentOnce (bot, pulse = null) {
     if (closed) return
     closed = true
     // Immediate local release is not a replacement for STOP or quiet proof.
-    if (issued) pulse?.stop()
+    if (site?.move) pulse?.stop()
   }
 
   function retireBound () {
@@ -231,7 +282,7 @@ export function adjacentOnce (bot, pulse = null) {
     })
   }
 
-  function inspect (snapshot, seq) {
+  function inspect (snapshot, seq, prior) {
     const body = bot.entity
     const p = body?.position
     const actor = snapshot?.actor
@@ -254,47 +305,53 @@ export function adjacentOnce (bot, pulse = null) {
         scope.candidate_count !== 0 || scope.max_entities !== MAX_NEARBY_ENTITIES ||
         scope.max_distance !== MAX_NEARBY_ENTITY_DISTANCE || snapshot.nearby_entities.length) return null
     const [dx, dz] = heading
-    const start = site?.start ?? p.floored()
-    if (!issued) {
+    const start = prior?.start ?? p.floored()
+    const fromCenterX = p.x - start.x - 0.5
+    const fromCenterZ = p.z - start.z - 0.5
+    if (!prior?.move) {
+      const centered = Math.abs(fromCenterX) <= 0.1 && Math.abs(fromCenterZ) <= 0.1
       if (!valid(body.velocity) || body.velocity.x !== 0 || body.velocity.z !== 0 ||
           body.velocity.y < -0.09 || body.velocity.y > 0 || bot.jumpQueued ||
-          controls.some(key => bot.getControlState(key) !== false) ||
-          Math.abs(p.x - start.x - 0.5) > 0.1 || Math.abs(p.z - start.z - 0.5) > 0.1 ||
-          (site && !same(site.origin, p))) return null
+          controls.some(key => bot.getControlState(key) !== false) || !centered ||
+          (prior && !same(prior.origin, p))) return null
     } else {
-      // During settling the feet may be between the two cells. No progress
-      // or arrival attribution outside the same unobstructed lane.
-      const x = p.x - start.x - 0.5
-      const z = p.z - start.z - 0.5
+      // Keep the current proof tied to this corridor until STOP/settlement.
+      const x = fromCenterX
+      const z = fromCenterZ
       const along = x * dx + z * dz
       if (p.y !== start.y || along < -0.1 || along > 1.45 ||
           Math.abs(x * dz - z * dx) > 0.1) return null
     }
 
     const map = terrain(bot)
-    // Re-read all three supports, feet and head now, including overrun.
-    const lane = [0, 1, 2].map(n => start.offset(dx * n, 0, dz * n))
+    const lane = prior?.lane ?? [0, 1, 2].map(n => start.offset(dx * n, 0, dz * n))
     const cells = lane.map(map.standing)
     if (!cells.every(Boolean)) return null
-    if (!site) {
-      site = {
+    if (!prior) {
+      return {
         start, origin: { x: p.x, y: p.y, z: p.z }, cells, lane, world: bot.world,
         dimension: bot.game.dimension, body, id: body.id, uuid: body.uuid,
-        spawn: actor.spawn_seq, yaw: body.yaw, source: seq
+        spawn: actor.spawn_seq, yaw: body.yaw, source: seq, dx, dz, move: null
       }
     }
-    if (site.world !== bot.world || site.dimension !== bot.game.dimension ||
-        site.body !== body || site.id !== body.id || site.uuid !== body.uuid ||
-        site.spawn !== actor.spawn_seq || site.yaw !== body.yaw ||
-        !cells.every((cell, i) => cell === site.cells[i])) return null
-    return Object.freeze({ source_seq: site.source, dx, dz, issued })
+    if (prior.world !== bot.world || prior.dimension !== bot.game.dimension ||
+        prior.body !== body || prior.id !== body.id || prior.uuid !== body.uuid ||
+        prior.spawn !== actor.spawn_seq || prior.yaw !== body.yaw ||
+        !cells.every((cell, i) => cell === prior.cells[i])) return null
+    return prior
   }
 
+  const view = grant => Object.freeze({
+    source_seq: grant.source, dx: grant.dx, dz: grant.dz, issued: grant.move !== null
+  })
+
   function checked (snapshot, seq) {
-    let view
-    try { view = inspect(snapshot, seq) } catch { view = null }
-    if (!view && site) close() // no retarget or rearm on a later frame
-    return view
+    let observed
+    try { observed = inspect(snapshot, seq, site) } catch { observed = null }
+    if (!observed && site) close()
+    if (!observed) return null
+    site = observed
+    return view(site)
   }
 
   function project (snapshot, seq) {
@@ -306,7 +363,7 @@ export function adjacentOnce (bot, pulse = null) {
   function admit (snapshot, witness, command) {
     // Never learn a destination from a control command. The current body
     // probe and its synchronous pre-write read must still certify one site.
-    if (closed || issued || !site || !witness?.footing || witness.footing.issued ||
+    if (closed || !site || site.move || !witness?.footing || witness.footing.issued ||
         witness.id !== command.witness || !witness.id.endsWith(':before') ||
         command.action_id !== witness.id.slice(0, -7) + ':start' ||
         command.step_seq !== site.source || command.step_seq !== witness.footing.source_seq ||
@@ -318,8 +375,19 @@ export function adjacentOnce (bot, pulse = null) {
           site.start.x + 0.5 + current.dx - site.origin.x,
           site.start.z + 0.5 + current.dz - site.origin.z
         )) > 1e-9) return false
-    issued = true // a failing control call consumes this grant too
+    // A failing control call consumes this grant too.
+    site.move = { id: witness.id.slice(0, -7), stopped: false }
     return true
   }
-  return { project, admit, close }
+
+  function retireUnissued(witness,command) {
+    const footing=witness?.footing
+    if(closed || pulse?.active() || site?.move || !footing || footing.issued!==false ||
+        witness.id!==command.witness || command.action_id!==witness.id.slice(0,-7)+':start' ||
+        footing.source_seq!==command.step_seq ||
+        (site && (site.source!==command.step_seq || site.dx!==footing.dx || site.dz!==footing.dz))) return false
+    site=null
+    return true
+  }
+  return { project, admit, close, retireUnissued }
 }

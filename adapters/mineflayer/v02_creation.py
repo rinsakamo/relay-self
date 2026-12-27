@@ -1,0 +1,200 @@
+"""Current native crafting/placement witnesses, not a second effect owner."""
+
+import re
+from dataclasses import dataclass
+
+from relay_v02.creation import (
+    LEGACY_PLACE_PRODUCTS,
+    MATERIAL,
+    PLACE_PRODUCTS,
+    PRODUCT,
+    RECIPES,
+    corroborates_creation,
+    placement_product,
+    recipe_product,
+)
+from relay_v02.observations import valid_value
+from relay_v02.perception import State
+
+CREATION_EFFECT = {"CRAFT": "craft_oak_planks", "PLACE": "place_oak_plank"}
+CREATION_MODES = {
+    "off": frozenset(),
+    "craft": frozenset({"CRAFT"}),
+    "place": frozenset({"PLACE"}),
+    "both": frozenset(CREATION_EFFECT),
+}
+
+
+@dataclass(frozen=True)
+class PlaceCell:
+    level: str
+    epoch: int
+    x: int
+    y: int
+    z: int
+    material: str | None = None
+
+    def __post_init__(self):
+        if (
+            type(self.level) is not str or not re.fullmatch(r"[a-z0-9_.:/-]{1,128}", self.level)
+            or type(self.epoch) is not int or not 0 < self.epoch < 2**53
+            or self.material is not None and self.material not in PLACE_PRODUCTS
+            or not all(type(value) is int and valid_value(key, value) for key, value in (
+                ("PositionX", self.x), ("PositionY", self.y), ("PositionZ", self.z)
+            ))
+        ):
+            raise ValueError("invalid placement cell")
+
+    @property
+    def target(self):
+        return f"{self.level}@{self.epoch}:{self.x}:{self.y}:{self.z}" + (f"#{self.material}" if self.material else "")
+
+
+@dataclass(frozen=True)
+class CreateReadback:
+    witness: str
+    effect: str
+    logs: int
+    planks: int
+    cell: PlaceCell | None
+    recipe: str | None = None
+
+    def __post_init__(self):
+        if (
+            type(self.witness) is not str
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}:before", self.witness)
+            or self.effect not in CREATION_EFFECT.values()
+            or not all(type(n) is int and 0 <= n <= 64 for n in (self.logs, self.planks))
+            or (self.cell is not None and not isinstance(self.cell, PlaceCell))
+            or (self.cell is not None) != (self.effect == CREATION_EFFECT["PLACE"])
+            or self.recipe is not None and (self.recipe not in RECIPES or self.effect != CREATION_EFFECT["CRAFT"])
+        ):
+            raise ValueError("invalid creation readback")
+
+
+@dataclass(frozen=True)
+class CreationView:
+    craft_ready: bool
+    site: PlaceCell | None
+    readback: CreateReadback | None
+    recipe: str | None = None
+    recipes: tuple[str, ...] | None = None
+    sites: tuple[PlaceCell, ...] | None = None
+
+    def __post_init__(self):
+        if self.recipe is not None and (self.recipe not in RECIPES or not self.craft_ready):
+            raise ValueError("invalid recipe offer")
+        if (self.recipes is None) != (self.sites is None):
+            raise ValueError("incomplete creation offers")
+        if self.recipes is not None and (
+            type(self.recipes) is not tuple or len(self.recipes) > len(RECIPES)
+            or any(type(r) is not str or r not in RECIPES for r in self.recipes)
+            or len(set(self.recipes)) != len(self.recipes)
+            or self.craft_ready != bool(self.recipes)
+            or self.recipe is not None and self.recipes != (self.recipe,)
+        ):
+            raise ValueError("invalid creation recipe offers")
+        if self.sites is not None and (
+            type(self.sites) is not tuple or len(self.sites) > 13 * 36
+            or any(type(c) is not PlaceCell for c in self.sites)
+            or len({(c.level,c.epoch,c.x,c.y,c.z,c.material or PRODUCT) for c in self.sites}) != len(self.sites)
+            or self.site is not None and self.sites != (self.site,)
+        ):
+            raise ValueError("invalid creation placement offers")
+
+    @property
+    def offered_recipes(self):
+        return self.recipes if self.recipes is not None else ((self.recipe or PRODUCT,) if self.craft_ready else ())
+
+    @property
+    def offered_sites(self):
+        return self.sites if self.sites is not None else ((self.site,) if self.site is not None else ())
+
+
+def creation_counts(snapshot, target=PRODUCT):
+    """Only actual player inventory slots; duplicate slots make a view unknown."""
+    items = snapshot.inventory
+    if len({item.slot for item in items}) != len(items):
+        return None
+    counts = tuple(sum(
+        item.count for item in items if item.name == name and 9 <= item.slot <= 44
+    ) for name in ((RECIPES[target]["material"], recipe_product(target)) if target in RECIPES else (None,target)))
+    return counts if all(0 <= count <= 64 for count in counts) else None
+
+
+def creation_binding(row, operation, target):
+    if row is None or row.snapshot.creation is None or not row.snapshot.hand_ready:
+        return None
+    snapshot = row.snapshot
+    view = snapshot.creation
+    item = target if operation == "CRAFT" else placement_product(target)
+    counts = creation_counts(snapshot,item) if item in (RECIPES.keys() | PLACE_PRODUCTS) else None
+    if counts is None or snapshot.actor is None:
+        return None
+    if operation == "CRAFT":
+        if (target in view.offered_recipes and target in RECIPES
+                and counts[0] >= RECIPES[target]["consumed"] and counts[1] + RECIPES[target]["produced"] <= 64):
+            return snapshot.actor, counts, None
+    elif operation == "PLACE":
+        if counts[1] and snapshot.nearby_ready:
+            cell = next((site for site in view.offered_sites if site.target == target), None)
+            if cell is not None:
+                return snapshot.actor, counts, cell
+    return None
+
+
+def creation_states(snapshot):
+    view = snapshot.creation
+    counts = creation_counts(snapshot) if snapshot.hand_ready else None
+    yield State("Inventory", counts[0] if counts is not None else None, MATERIAL)
+    yield State("Inventory", counts[1] if counts is not None else None, PRODUCT)
+    names = {rule["material"] for rule in RECIPES.values()} | {recipe_product(target) for target in RECIPES} | LEGACY_PLACE_PRODUCTS
+    # Do not project hundreds of irrelevant absent building blocks on each frame.
+    names.update(item.name for item in snapshot.inventory if item.name in PLACE_PRODUCTS)
+    if view is not None:
+        names.update(cell.material or PRODUCT for cell in view.offered_sites)
+        if view.readback is not None and view.readback.cell is not None:
+            names.add(view.readback.cell.material or PRODUCT)
+    items = snapshot.inventory
+    known = snapshot.hand_ready and len({i.slot for i in items}) == len(items)
+    for name in sorted(names - {MATERIAL,PRODUCT}):
+        amount = sum(i.count for i in items if i.name==name and 9 <= i.slot <= 44) if known else None
+        yield State("Inventory", amount if amount is not None and 0<=amount<=64 else None, name)
+    yield State("CraftReady", int(view.craft_ready) if view is not None and counts else None)
+    if view is not None:
+        for recipe in view.offered_recipes:
+            yield State("CraftReady", 1, recipe)
+        for cell in view.offered_sites:
+            yield State("PlaceCell", 0, cell.target)
+    if (
+        view is not None and (proof := view.readback) is not None
+        and proof.cell is not None and snapshot.hand_ready
+        and (proof.logs, proof.planks) == creation_counts(snapshot,proof.cell.material or PRODUCT)
+        and proof.cell not in view.offered_sites
+    ):
+        yield State("PlaceCell", 1, proof.cell.target)
+
+
+def creation_effect_evidence(operation, target, before, after):
+    bound = creation_binding(before, operation, target)
+    result = after.snapshot.creation
+    if bound is None or result is None or (proof := result.readback) is None:
+        return None
+    actor, quantities, cell = bound
+    current = creation_counts(after.snapshot, target if operation == "CRAFT" else placement_product(target))
+    if (
+        actor != after.snapshot.actor or current is None or before.request_id != proof.witness
+        or proof.effect != CREATION_EFFECT[operation] or current != (proof.logs, proof.planks)
+        or (proof.recipe or PRODUCT) != (target if operation == "CRAFT" else PRODUCT)
+        or proof.cell != cell
+    ):
+        return None
+    if operation == "CRAFT":
+        witnesses = quantities, current
+    else:
+        if cell in result.offered_sites or current[0] != quantities[0]:
+            return None
+        witnesses = (quantities[1], 0), (current[1], 1)
+    if not corroborates_creation(operation, *witnesses, target=target):
+        return None
+    return dict(before=list(quantities), after=list(current), cell=target if cell else None)

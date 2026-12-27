@@ -20,6 +20,12 @@ see [the adapter and calibration](v02-b1-think-wire.md).
   There is no automatic inference retry, backend restart or external process
   termination. The in-process mock can prove stop by joining its own task; an
   external adapter must not use local task cancellation as proof of server stop.
+- With positive stop evidence (SELECT TIMEOUT), or a completed SELECT with
+  INVALID_IDENTIFIER, the idle reusable recognition slot may request one fresh
+  ordinary DECISION when a current fitted choice still exists. Repeated failure
+  in the same material candidate/meter situation waits; DEFER, PICK and
+  STOP_UNKNOWN never trigger this recovery. This neither resends a previous
+  prompt nor changes the existing deadline or backend outage contract.
 - The CPU tests exercise the Runtime entry point. They drive separate stop and
   reply signals, check that Perception, Reflex and checkpointing continue during
   stop confirmation, and verify that a later SELECT compiles fresh observations

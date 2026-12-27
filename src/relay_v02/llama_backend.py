@@ -8,8 +8,10 @@ from http.client import HTTPConnection, HTTPException
 from string import ascii_uppercase
 from threading import Event
 
-from .llama_think import reply_payload
-from .plugins import ContextOverflow, PreparationOutage
+from . import dev_trace as trace
+from .budget import QuestionDepth
+from .llama_think import dream_payload, imagine_payload, question_payload, reply_payload
+from .plugins import ContextOverflow, PreDispatchContextOverflow, PreparationOutage
 from .think import MAX_OUTPUT_CHARS
 
 BUILD = "b11066-07183d010"
@@ -66,19 +68,25 @@ class LlamaBackend:
         return not self._connected and (self._active is None or self._active.confirmed)
 
     def _http(self, path, body=None):
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=8)
+        # Non-streaming generation may take the full question deadline. A
+        # transport read must not cut it off before Cognition can confirm its
+        # terminal reply. The independent logical deadlines and stop proof are
+        # unchanged; preparation and status RPCs keep the existing limit.
+        timeout = max(depth.limits[2] for depth in QuestionDepth) + 5 if path == "/v1/chat/completions" else 8
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        ticket = None
         try:
-            if body is None:
+            wire = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            ticket = trace.http_request(path, wire)
+            if wire is None:
                 conn.request("GET", path)
             else:
-                conn.request(
-                    "POST",
-                    path,
-                    json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                    {"Content-Type": "application/json"},
-                )
+                conn.request("POST", path, wire, {"Content-Type": "application/json"})
+            trace.http_written(ticket, path, wire)
             with conn.getresponse() as response:
-                if response.status != 200:
+                status = response.status
+                if status != 200:
+                    trace.http_response(ticket, path, status)
                     reason = f"llama.cpp {path}: HTTP {response.status}"
                     if response.status in (502, 503, 504):
                         raise ConnectionError(reason)
@@ -87,9 +95,15 @@ class LlamaBackend:
                 raw = response.read(limit + 1)
                 if len(raw) > limit:
                     raise ValueError(f"llama.cpp {path}: oversized reply")
-            return json.loads(raw)
-        except HTTPException as exc:
-            raise ConnectionError(f"llama.cpp {path}: lost HTTP reply") from exc
+            data = json.loads(raw)
+            trace.http_response(ticket, path, status, data)
+            return data
+        except Exception as exc:
+            if ticket is not None:
+                trace.emit("http.error", http_id=ticket, path=path, error_type=type(exc).__name__)
+            if isinstance(exc, HTTPException):
+                raise ConnectionError(f"llama.cpp {path}: lost HTTP reply") from exc
+            raise
         finally:
             conn.close()
 
@@ -181,21 +195,45 @@ class LlamaBackend:
 
     def begin_reply(self, request, *, max_tokens=None):
         limit = THINK_DEV_TOKENS if max_tokens is None else max_tokens
-        body = reply_payload(request, model=self.model, max_tokens=limit)
+        return self._begin_think(reply_payload(request, model=self.model, max_tokens=limit))
+
+    def begin_question(self, request, *, max_tokens=None, admit=None):
+        limit = THINK_DEV_TOKENS if max_tokens is None else max_tokens
+        return self._begin_think(
+            question_payload(request, model=self.model, max_tokens=limit), admit=admit,
+        )
+
+    def begin_imagine(self, request, *, admit, max_tokens=None):
+        limit = QuestionDepth.LOW.limits[1]
+        if max_tokens is not None:
+            if type(max_tokens) is not int or max_tokens < 1:
+                raise ValueError("IMAGINE requires a positive output token budget")
+            limit = min(limit, max_tokens)
+        return self._begin_think(
+            imagine_payload(request, model=self.model, max_tokens=limit), admit=admit,
+        )
+
+    def begin_dream(self, request, *, admit, max_tokens=None):
+        limit = THINK_DEV_TOKENS if max_tokens is None else max_tokens
+        return self._begin_think(dream_payload(request, model=self.model, max_tokens=limit),
+                                 admit=admit)
+
+    def _begin_think(self, body, *, admit=None):
         return self._begin(
             body,
             lambda cancelled: self._fit(body, cancelled),
             lambda answer, finish: (
                 answer if finish == "stop" and len(answer) <= MAX_OUTPUT_CHARS else ""
             ),
+            admit=admit,
         )
 
-    def _begin(self, body, prepare, decode):
+    def _begin(self, body, prepare, decode, *, admit=None):
         if not self._connected:
             raise ConnectionError("llama.cpp backend disconnected")
         if self._active is not None and not self._active.confirmed:
             raise ConnectionError("llama.cpp stop unconfirmed")
-        request = self._active = CompletionInference(self, body, prepare, decode)
+        request = self._active = CompletionInference(self, body, prepare, decode, admit=admit)
         return request
 
     def _tokenize(self, content):
@@ -264,24 +302,30 @@ def _retrieve_exception(task):
 
 
 class CompletionInference:
-    def __init__(self, backend, body, prepare, decode):
+    def __init__(self, backend, body, prepare, decode, *, admit=None):
         self.confirmed = False
         self.stop_requested = False
         self._cancel_prepare = Event()
         self._dispatched = False
         self.usage = None
         self.on_submission = None  # Optional one-request diagnostic, never a header/body dump.
-        self.reply = asyncio.create_task(self._run(backend, body, prepare, decode))
+        self.reply = asyncio.create_task(self._run(backend, body, prepare, decode, admit))
 
-    async def _run(self, backend, body, prepare, decode):
+    async def _run(self, backend, body, prepare, decode, admit):
         try:
             if not self.stop_requested:
                 try:
                     await asyncio.to_thread(prepare, self._cancel_prepare.is_set)
+                except ContextOverflow as exc:
+                    raise PreDispatchContextOverflow(str(exc)) from exc
                 except OSError as exc:
                     # Only prompt preparation is known not to have issued inference.
                     raise PreparationOutage("llama.cpp preparation unavailable") from exc
             if self.stop_requested:
+                trace.emit("generation.blocked", reason="STOP_REQUESTED")
+                return ""
+            if admit is not None and not admit():
+                trace.emit("generation.blocked", reason="ADMISSION_REJECTED")
                 return ""
             self._dispatched = True
             if self.on_submission is not None:
@@ -322,6 +366,11 @@ class CompletionInference:
             self.on_submission = None
             if not self._dispatched:
                 self.confirmed = True
+
+    @property
+    def stopped_before_dispatch(self):
+        """Positive local fence for this stopped handle, not a guess from timing."""
+        return self.stop_requested and self.confirmed and not self._dispatched
 
     async def stop(self):
         self.stop_requested = True

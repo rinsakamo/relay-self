@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {readFileSync} from 'node:fs'
+import * as hooks from './bridge_hooks.mjs'
+import {makeEnvelope} from './protocol.mjs'
+import {bodyFence,controlsReleased,terminalAuthorityEffects} from './v02_body_fence.mjs'
+import {menuEffects} from './v02_menu_physical.mjs'
+
+const source=readFileSync(new URL('./bridge.mjs',import.meta.url),'utf8')
+const entry=source.slice(source.indexOf('function emitEffectResult (command'),source.indexOf('\nfunction handleShutdown ()'))
+
+function fixture(operation, mode) {
+  let writes=0, seq=1
+  const receipts=[]
+  const entity={id:1,uuid:'self',type:'player',position:{distanceTo:p=>p.distance}}
+  const actor=hooks.entityBinding(entity,1)
+  const pig={id:7,uuid:'pig',name:'pig',type:'animal',position:{distance:2}}
+  const item={name:'bread',count:1,slot:36}
+  const bot={entity,entities:{1:entity,7:pig},world:{},health:20,food:10,inventory:{items:()=>[item]},
+    equip:async()=>{writes++;if(mode!=='eat-first-ok')throw Error('stale_food')},attack:async()=>{writes++;if(mode!=='attack-applied')throw Error('stale_mob')},heldItem:item}
+  const snap={food:10,inventory:[item],nearby_entities:[{id:7,name:'pig',type:'animal',distance:2}],readiness:{nearby:true}}
+  const currentMobs=hooks.observedMobs(bot,snap,2)
+  const witness=hooks.captureProbeWitness(bot,'run:before',snap,currentMobs,actor)
+  if(operation==='ATTACK'&&mode==='before') pig.position.distance=4
+  if(operation==='EAT'&&mode==='before') bot.inventory.items=()=>[]
+  const command={action_id:'run:start',witness:'run:before',
+    effect:operation==='MOVE'?'set_control':operation==='ATTACK'?'attack_entity':operation==='DIG'?'dig_block':'equip_item',
+    ...(operation==='MOVE'?{state:true,pulse_ms:200,step_seq:2,control:'forward'}:operation==='ATTACK'?{entity_id:7,seen_since:2}:{item_name:'bread'})}
+  if(mode==='active-menu')bot.currentWindow={id:5}
+  Object.assign(bot,{jumpQueued:false,getControlState:()=>false,targetDigBlock:null,usingHeldItem:false,
+    _client:{state:'play',ended:false,serializer:{writable:true},socket:{writable:true,destroyed:false}}})
+  bot.inventory.selectedItem=null
+  const movePulse={active:()=>mode==='prior-active',start:()=>{if(mode==='admitted-no-start') return false;writes++;throw Error('unconfirmed_adjacent_step')}}
+  const fence=bodyFence(bot,movePulse,()=>1);fence.admit(actor,false)
+  const gather={dig:async (_command,_witness,_moving,markDispatched,markAuthorityReleased)=>{
+    if(mode==='dig-before')throw Error('unissued')
+    markDispatched();writes++
+    if(mode==='dig-rejected')throw Error('unjoined')
+    if(mode==='dig-dirty')bot.targetDigBlock={}
+    if(mode!=='dig-no-marker')markAuthorityReleased()
+  }}
+  const env={fence,gather,config:{menu:mode==='active-menu'},menu:null,menuEffects,seenActionIds:new Set(),emit:(type,payload)=>receipts.push(makeEnvelope('native',seq++,type,payload)),
+    spawned:true,freshInventory:{currentSelf:()=>true,handKnown:()=>true},sleep:null,pulseReady:true,closing:false,ended:false,parentGone:false,bodyAborted:false,nativeErrorVersion:0,terminalAuthorityEffects,controlsReleased,
+    lastLifeTick:0,step:operation==='MOVE'?{admit:()=>mode!=='before',retireUnissued:()=>mode==='before'}:null,corridor:null,homeProbe:null,bot,actor,
+    movePulse,
+    snapshotFromBot:()=>({readiness:{nearby:true}}),DROP_EFFECT:'drop_item',agroEffects:new Set(),equipmentEffects:new Set(),creationEffects:new Set(),SWIM_EFFECT:'swim_escape',LOOK_EFFECT:'look_at_observed',
+    witness,currentMobs,issuedNpc:null,columns:{level:()=> 'overworld',epoch:()=>1},sameEntity:hooks.sameEntity,admitWitnessedEffect:hooks.admitWitnessedEffect,resolveAttackEntity:hooks.resolveAttackEntity,attackableMob:hooks.attackableMob}
+  const handler=new Function(...Object.keys(env),entry+'\nreturn handleEffect;')(...Object.values(env))
+  const run=async cmd=>{fence.capture(cmd);fence.begin();try{return await handler(cmd)}finally{fence.end()}}
+  return {run,command,receipts,bot,writes:()=>writes}
+}
+for(const operation of ['MOVE','ATTACK','EAT']) test('only exact pre-effect refusal proves NOT_APPLIED: '+operation,async()=>{
+  const pre=fixture(operation,'before')
+  await pre.run(pre.command)
+  assert.equal(pre.writes(),0)
+  assert.equal(pre.receipts[0].dispatch,'NOT_APPLIED')
+  assert.equal(pre.receipts[0].result,'rejected')
+  assert.equal(pre.receipts[0].action_id,pre.command.action_id)
+  await pre.run(pre.command)
+  assert.equal(pre.receipts[1].dispatch,undefined) // duplicate never certifies
+  const post=fixture(operation,'after')
+  await post.run(post.command)
+  assert.equal(post.writes(),1)
+  assert.equal(post.receipts[0].error,pre.receipts[0].error) // identical text is not proof
+  assert.equal(post.receipts[0].dispatch,undefined)
+})
+test('MOVE successful admission even without pulse start retains unresolved dispatch',async()=>{
+  const s=fixture('MOVE','admitted-no-start')
+  await s.run(s.command)
+  assert.equal(s.writes(),0)
+  assert.equal(s.receipts[0].dispatch,undefined)
+})
+test('missing or foreign witness cannot certify pre-effect release',async()=>{
+  const s=fixture('ATTACK','before')
+  await s.run({...s.command,witness:'old:before'})
+  assert.equal(s.writes(),0)
+  assert.equal(s.receipts[0].dispatch,undefined)
+})
+test('prior active movement means no evidence that current body is safely prepared',async()=>{
+ const s=fixture('ATTACK','prior-active')
+ // Vehicle is in prior active state; even a preflight stale request lacks the
+ // required quiescent body scope for a positive certificate.
+ await s.run({...s.command,witness:'old:before'})
+ assert.equal(s.receipts[0].dispatch,undefined)
+})
+
+test('a second EAT command may prove its own no-effect after the prior equip was applied',async()=>{
+ const s=fixture('EAT','eat-first-ok')
+ await s.run(s.command)
+ assert.equal(s.receipts[0].result,'applied')
+ assert.equal(s.receipts[0].dispatch,undefined)
+ assert.equal(s.writes(),1)
+ s.bot.heldItem=null
+ await s.run({...s.command,action_id:'run:consume_held',effect:'consume_held'})
+ assert.equal(s.receipts[1].dispatch,'NOT_APPLIED')
+ assert.equal(s.writes(),1) // host knows prior equip did happen
+})
+
+test('active menu prevents unrelated operation before any effect', async()=>{
+  const s=fixture('ATTACK','active-menu')
+  await s.run(s.command)
+  assert.equal(s.writes(),0)
+  assert.equal(s.receipts[0].error,'active_menu_excludes_other_effects')
+  assert.equal(s.receipts[0].dispatch,'NOT_APPLIED')
+})
+
+test('actual bridge STOP applies clear before ACK; only separately correlated fresh observation proves release',async()=>{
+ const entity={id:1,uuid:'same'},actor=hooks.entityBinding(entity,1),controls=new Set(['forward','jump'])
+ const bot={entity,entities:{1:entity},health:20,_client:{state:'play'},jumpQueued:true,world:{},
+   getControlState:k=>controls.has(k),clearControlStates:()=>controls.clear()}
+ let active=true
+ const pulse={active:()=>active,stop:()=>{active=false}}
+ const fence=bodyFence(bot,pulse,()=>1);fence.admit(actor,false)
+ const witness={id:'stoprun:before',actor,stage:'set_control'}
+ const receipts=[]
+ const env={bot,actor,fence,witness,step:null,corridor:null,config:{menu:false},menuEffects,seenActionIds:new Set(),
+   emit:(type,row)=>receipts.push(row),spawned:true,pulseReady:true,freshInventory:{currentSelf:()=>true,handKnown:()=>true},
+   closing:false,ended:false,parentGone:false,bodyAborted:false,nativeErrorVersion:0,terminalAuthorityEffects,controlsReleased,movePulse:pulse,sleep:null,homeProbe:null,
+   columns:{level:()=> 'overworld',epoch:()=>1},sameEntity:hooks.sameEntity,admitWitnessedEffect:hooks.admitWitnessedEffect,
+   currentMobs:new Map(),DROP_EFFECT:'drop_dirt',agroEffects:new Set(),equipmentEffects:new Set(),SWIM_EFFECT:'swim_escape',LOOK_EFFECT:'look_at_observed'}
+ const run=new Function(...Object.keys(env),entry+'\nreturn handleEffect;')(...Object.values(env))
+ fence.begin()
+ await run({effect:'clear_controls',action_id:'stoprun:stop',witness:'stoprun:before'})
+ assert.deepEqual(receipts,[{action_id:'stoprun:stop',effect:'clear_controls',result:'applied',error:null}])
+ assert.equal(fence.proof('stoprun:after:0',actor),null)
+ fence.end()
+ assert.deepEqual(fence.proof('stoprun:after:0',actor),{action_id:'stoprun:stop',actor:{entity_id:1,spawn_seq:1}})
+})
+
+test('terminal actual ATTACK applied and post-send rejected carry scoped writer release; duplicate and preflight do not',async()=>{
+ for(const mode of ['attack-applied','after','before']){
+  const f=fixture('ATTACK',mode),command={...f.command,action_id:'run:attack_entity'}
+  await f.run(command)
+  const row=f.receipts[0]
+  assert.equal(row.result,mode==='attack-applied'?'applied':'rejected')
+  assert.equal(row.authority_released,mode==='before'?undefined:true)
+  assert.equal(row.dispatch,mode==='before'?'NOT_APPLIED':undefined)
+  await f.run(command)
+  assert.equal(f.receipts[1].authority_released,undefined)
+ }
+})
+
+test('DIG terminal authority uses the same exact fenced Native ACK, not applied alone',async()=>{
+ for(const mode of ['dig-joined','dig-no-marker','dig-before','dig-rejected','dig-dirty']){
+   const f=fixture('DIG',mode),command={...f.command,action_id:'run:dig_block'}
+   await f.run(command)
+   const row=f.receipts[0]
+   assert.equal(row.authority_released,mode==='dig-joined'?true:undefined,mode)
+   assert.equal(row.dispatch,mode==='dig-before'?'NOT_APPLIED':undefined)
+   await f.run(command)
+   assert.equal(f.receipts[1].authority_released,undefined)
+ }
+})
+
+test('EAT stage ACK proof requires fulfilment and exact quiescent state',async()=>{
+  const f=fixture('EAT','eat-first-ok')
+  await f.run({...f.command,action_id:'run:equip_item'})
+  assert.equal(f.receipts[0].authority_released,true)
+  f.bot.consume=async()=>{}
+  await f.run({...f.command,effect:'consume_held',action_id:'run:consume_held'})
+  assert.equal(f.receipts[1].authority_released,true)
+  for(const mode of ['rejected','using']){
+    const g=fixture('EAT','eat-first-ok')
+    await g.run({...g.command,action_id:'run:equip_item'})
+    g.bot.consume=async()=>{if(mode==='rejected')throw Error('timeout');g.bot.usingHeldItem=true}
+    await g.run({...g.command,effect:'consume_held',action_id:'run:consume_held'})
+    assert.equal(g.receipts[1].authority_released,undefined)
+  }
+})

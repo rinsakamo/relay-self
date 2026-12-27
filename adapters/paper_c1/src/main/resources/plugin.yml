@@ -1,0 +1,5 @@
+name: RelayC1HomeReadback
+main: relay.c1.HomeReadback
+version: "1.0"
+api-version: "1.21.8"
+description: Read-only own-actor readback of one visited pad in an isolated Paper world

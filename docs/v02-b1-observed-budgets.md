@@ -45,3 +45,53 @@ still overflows, drop only that optional Recent result, not a current reading,
 active run, choice or the Soul. If the essential prompt still cannot fit,
 send no inference. Nothing rewrites the original events, receipt, journal
 or evidence used for repeat suppression; there is no larger budget.
+
+An ordinary SELECT only spends its two Goal slots on candidates whose view
+actually fits. When the preferred menu is too large, fit candidates in the
+same priority order, keep their canonical labels and bindings, and omit
+optional variants before sacrificing ordinary choices. An unrepresentable
+candidate does not delete its Goal or hide a smaller alternative. The
+private trace reflects the chosen compact view: an omitted Goals field is
+not a trace failure or authority to stop the Self.
+
+## Unsubmitted L2 inputs in ordinary selection
+
+Context checks the minimum required input for REPLY, QUESTION, IMAGINE and
+DREAM before reserving an ordinary SELECT option. DREAM needs at least one
+actual eligible subject; optional Understanding, retrieved experiences and
+other optional material do not decide this minimum check. The strongest
+representable QUESTION can occupy the ordinary QUESTION slot; a live motive
+does not disappear because its current input cannot be represented.
+
+Recheck after selection: if valid required input has become too large, the
+L2 is known not to have started. Invalid or expired evidence is not a budget
+refusal. A llama.cpp template/token capacity rejection has the same meaning
+only when explicitly proven before generation and its stop is confirmed.
+An ordinary overflow, an ambiguous reply or timeout is not that proof.
+Session budget and stop requirements are unchanged.
+
+A refusal retires neither the Goal nor its scoped opening. Context excludes
+the same rejected input; other fitted options, including a materially
+changed input, can request one ordinary SELECT through the existing terminal
+path. There is no timer or automatic re-send. An expired REST/SLEEP opening
+cannot reappear, and no unsent L2 registers a hypothesis or reviews a note.
+
+## Exact token capacity and L1 opportunity
+
+If the adapter proves a DECISION or PICK could not enter generation because
+the rendered token sequence exceeds capacity, and confirms stop, Context
+may rebuild a smaller view **once** from the current facts. This uses the
+same inference slot and remaining original timeout. The smaller view keeps
+Soul, current evidence and active-run safety, omits optional history and
+recall, and retains DEFER. Ordinary DECISION can retain the best locally
+representable candidate; PICK keeps its actual target choices. The adapter
+checks the exact tokens again. If the reduced view is unchanged or still
+cannot fit, there is no further retry. A generic overflow, timeout, and
+unconfirmed stop are not pre-generation proof.
+
+An explicit PICK DEFER is a neutral outcome, not missing target or failure.
+It opens no immediate retry. Later valid SELECTs can still present that
+Goal if its target is available. When an offered opening expires, Context
+compares the fitted choice set and wakes once only if it newly exposes a
+choice that was not offered. Same-menu DEFER and the normal safety gates
+are unchanged.

@@ -10,7 +10,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from .memory import INNATE, memory
+from .long_goal import LongGoalBook
+from .memory import innate_profile, memory
 from .state import Continuity, Soul, Understanding, now, require, valid_id, valid_time
 
 
@@ -61,6 +62,14 @@ class Individual:
     generation: int = 0
     current: str = "save_b.json"
     unreadable_slots: set[str] = field(default_factory=set, repr=False)
+    # In-memory publication cut: reviews applied after a JSON snapshot has
+    # already been captured cannot belong to that generation.
+    checkpoint_generation: int | None = field(default=None, repr=False, compare=False)
+    long_goals: LongGoalBook = field(default_factory=LongGoalBook, repr=False, compare=False)
+
+    @property
+    def dream_review_generation(self):
+        return max(self.generation, self.checkpoint_generation or 0)
 
     def snapshot(self):
         return dict(
@@ -70,6 +79,7 @@ class Individual:
             saved_at=now(),
             understanding=self.understanding.export(),
             continuity=self.continuity.export(),
+            long_goals=self.long_goals.export(),
         )
 
     def save(self, db, data):
@@ -106,7 +116,7 @@ class Individual:
 
 def create(root, soul_text, texts, world="mock"):
     soul = Soul(soul_text)
-    seed = INNATE[world]
+    seed = innate_profile(world)
     with exclusive(root, create=True):
         identity = str(uuid4())
         state = Individual(root, identity, soul, Understanding.initial(texts), Continuity())
@@ -116,9 +126,18 @@ def create(root, soul_text, texts, world="mock"):
                 file.write(value)
                 file.flush()
                 os.fsync(file.fileno())
-        with memory(root, identity, seed=seed) as db:
+        with memory(root, identity, seed=seed, seed_profile=world) as db:
             state.save(db, state.snapshot())
         return identity
+
+
+def prepare_world_classification(root, world):
+    """Explicit offline preparation. Existing Self and its save slots are unchanged."""
+    require(world == "minecraft", "unsupported classification migration")
+    with exclusive(root):
+        state = restore(root)
+        with memory(root, state.self_id) as db:
+            return db.prepare_world_classification(world)
 
 
 def restore(root):
@@ -157,6 +176,7 @@ def restore(root):
                 Continuity.restore(data["continuity"]),
                 gen,
                 filename,
+                long_goals=LongGoalBook.restore(data['long_goals']) if 'long_goals' in data else LongGoalBook(),
             )
         except (KeyError, TypeError, ValueError, OverflowError):
             continue

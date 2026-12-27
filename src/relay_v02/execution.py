@@ -1,15 +1,72 @@
 """A3 local run lifecycle. DECISION and PICK serialize; actions do not."""
 
 import asyncio
+import math
+import sqlite3
 from collections import deque
-from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
+from . import dev_trace as trace
+from .action_learning import ActionWitness, action_count
+from .agro import AGRO_OPERATIONS, CROPS, agro_choice, agro_targets, agro_views
 from .chat import SpeechBinding
-from .decision import active_target, adjacent_target, hostile_target, rest_site_ready
-from .plugins import ChatReceipt, ObservedReceipt, Receipt, Ref
+from .creation import CREATE_OPERATIONS, RECIPES, creation_targets, placement_product
+from .decision import (
+    CURIOSITY_GOAL,
+    GATHER_OPERATIONS,
+    INTRINSIC_QUESTION_GOALS,
+    RESUME_GOAL,
+    RETREAT_MOTIVE,
+    THINK_PRE_DISPATCH_TIMEOUT,
+    THINK_REBUILD_DEADLINE,
+    THREAT_GOAL,
+    RunningQuestion,
+    active_target,
+    adjacent_target,
+    approach_opening,
+    hostile_target,
+    rest_site_ready,
+    subject_move_witness,
+    walk_destination,
+    walk_grant,
+)
+from .equipment import EQUIPMENT_OPERATIONS, equipment_target
+from .imagine import IMAGINE_MAX_HYPOTHESES
+from .look import LOOK_REASON, look_targets
+from .memory import attributed_scope
+from .menu import MENU_OPERATIONS
+from .perception import Frame, attack_available, gather_available, surface_water
+from .plugins import (
+    ChatReceipt,
+    DestinationMoveReceipt,
+    FrontierMoveReceipt,
+    MoveRouteRefusal,
+    ObservedReceipt,
+    Receipt,
+    Ref,
+    TrackedMoveReceipt,
+)
+from .release import drop_target
+from .sleep import SleepDreamScope, sleep_target
 from .state import nonempty
-from .think import CHAT_EPISTEMIC
+from .survival import RECOVERY_GOAL
+from .think import CHAT_EPISTEMIC, ImagineInput
+from .walk import (
+    MOVE_DESTINATION_LIMIT_SECONDS,
+    MOVE_DESTINATION_MAX_SEGMENTS,
+    MOVE_DESTINATION_RESULTS,
+    MOVE_STOP_CAUSES,
+    ROUTE_START_REFUSALS,
+    ApproachArrival,
+    frontier_arrived,
+    frontier_progress,
+    frontier_view,
+    valid_destination_target,
+    valid_frontier_target,
+    valid_route_key,
+)
 
 
 @dataclass(frozen=True)
@@ -19,6 +76,11 @@ class Result:
     reason: str
     issued_sequence: int = -1
     evidence: dict | None = None
+    settled_frame: Frame | None = field(default=None, compare=False, repr=False)
+    # Only Action sets this after correlating a typed Body terminal with the
+    # independently ingested observation. A later cancellation cannot undo it.
+    terminal_observed: bool = field(default=False, compare=False, repr=False)
+    action_witness: ActionWitness | None = field(default=None, compare=False, repr=False)
 
 
 class Action:
@@ -26,7 +88,7 @@ class Action:
         self.world = world
         self.capability = capability
 
-    async def communicate(self, binding, text, ref):
+    async def communicate(self, binding, text, ref, *, on_dispatch=lambda: None):
         p = self.capability.perception
         route = binding.speech.route
         if (
@@ -39,6 +101,8 @@ class Action:
         send = getattr(self.world, "send_chat", None)
         if "CHAT" not in self.capability.operations or send is None:
             return Result(ref, None, "CHAT_UNAVAILABLE")
+        # Timeout/cancellation after this boundary leaves delivery uncertain.
+        on_dispatch()
         try:
             async with asyncio.timeout(2):
                 receipt = await send(binding, text, ref)
@@ -52,46 +116,206 @@ class Action:
             return Result(ref, "FAILED", "CHAT_REJECTED")
         return Result(ref, "UNKNOWN", "CHAT_UNCONFIRMED")
 
-    async def run(self, skill, ref):
+    async def run(self, skill, ref, *, inspection_current=None, retreat=False, experiment=None):
         p = self.capability.perception
+        if experiment is not None and (
+                experiment.probe.operation != skill.operation or experiment.probe.target != skill.target
+                or experiment.probe not in self.capability.action_probes()):
+            return Result(ref, None, "STALE_EXPERIMENT")
         if not p.operation_ready(skill.operation):
             return Result(ref, None, "STALE_BINDING")
-        if skill.operation == "REST" and not rest_site_ready(p):
+        if skill.operation == "REST" and not rest_site_ready(
+                p, getattr(self.capability, "danger_override", lambda: ...)()):
             return Result(ref, None, "STALE_BINDING")
         if skill.operation == "ATTACK" and (
             (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
-            or skill.target != hostile_target(p)
+            or (not attack_available(p, skill.target) if skill.meter == "Mob"
+                else skill.target != hostile_target(p))
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        if skill.operation in CREATE_OPERATIONS and (
+            (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.target not in creation_targets(p, skill.operation)
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        equipment = skill.operation in EQUIPMENT_OPERATIONS
+        if equipment and (
+            skill.operation not in self.capability.operations
+            or (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.target != equipment_target(p, skill.operation)
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        menu = skill.operation in MENU_OPERATIONS
+        if menu and (
+            skill.operation not in self.capability.operations
+            or (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.target not in self.capability.menu_targets(skill.operation)
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        farming = skill.operation in AGRO_OPERATIONS
+        if farming and (
+            skill.operation not in self.capability.operations
+            or (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.target not in agro_targets(p, skill.operation)
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        looking = skill.operation == "LOOK"
+        if looking and (
+            "LOOK" not in self.capability.operations
+            or (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.target not in look_targets(p)
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        gathering = skill.operation in GATHER_OPERATIONS
+        if gathering and (
+            (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or not gather_available(p.body_frame, skill.operation, skill.target)
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        if skill.operation == "DROP" and (
+            (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.target != drop_target(p)
+        ):
+            return Result(ref, None, "STALE_BINDING")
+        if skill.operation == "SLEEP" and (
+            (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+            or skill.target != sleep_target(p)
         ):
             return Result(ref, None, "STALE_BINDING")
         adjacent = skill.operation == "MOVE" and skill.meter == "StepOpen"
+        frame = p.body_frame
+        if (
+            skill.operation == "MOVE" and frame is not None and frame.walk is not None
+            and frame.walk.route_only
+            and (not adjacent
+                 or (inspection_current is not None or retreat) and not (
+                     retreat and self.capability.danger_override() == 1 and (
+                         valid_frontier_target(skill.target) or
+                         ((descent := walk_destination(p, skill.target)) is not None and
+                          descent.kind == "descent" and descent.drop_height is not None)
+                     ))
+                 or not (valid_frontier_target(skill.target) or valid_destination_target(skill.target)))
+        ):
+            trace.emit("world.move_denial", ref=ref, phase="ACTION_BINDING", reason="ROUTE_ONLY_MISMATCH",
+                       seq=p.body_sequence)
+            return Result(ref, None, "STALE_BINDING")
+        if adjacent and valid_frontier_target(skill.target):
+            source = walk_grant(p)
+            selected = frontier_view(frame.walk, source, skill.target) if frame is not None else None
+            if (
+                (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+                or getattr(self.world, "supports_frontier_move", False) is not True
+                or source is None or frame is None or frame.walk is None
+                or selected is None
+                or (inspection_current is not None) != retreat
+                or retreat and not inspection_current()
+            ):
+                trace.emit("world.move_denial", ref=ref, phase="ACTION_BINDING", reason="FRONTIER_BINDING",
+                           seq=p.body_sequence)
+                return Result(ref, None, "STALE_BINDING")
+            return await self._walk_to(None, ref, frontier=skill.target, frontier_view=selected,
+                                       retreat_current=inspection_current if retreat else None)
+        if adjacent and valid_destination_target(skill.target):
+            dest = walk_destination(p, skill.target)
+            risk_retreat = (retreat and inspection_current is not None and dest is not None
+                            and dest.kind == "descent" and dest.drop_height is not None and inspection_current())
+            if (
+                (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
+                or dest is None or skill.target != dest.target
+                or (inspection_current is not None or retreat) and not risk_retreat
+            ):
+                trace.emit("world.move_denial", ref=ref, phase="ACTION_BINDING", reason="DESTINATION_BINDING",
+                           seq=p.body_sequence)
+                return Result(ref, None, "STALE_BINDING")
+            return await self._walk_to(dest, ref, retreat_current=inspection_current if risk_retreat else None)
         if adjacent and (
             (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
             or skill.target != adjacent_target(p)
         ):
+            trace.emit("world.move_denial", ref=ref, phase="ACTION_BINDING", reason="ADJACENT_BINDING",
+                       seq=p.body_sequence)
             return Result(ref, None, "STALE_BINDING")
+        inspection = None
+        if inspection_current is not None:
+            inspection = getattr(self.world, "operate_retreat" if retreat else "operate_inspection", None)
+            if not adjacent or not callable(inspection) or not inspection_current():
+                return Result(ref, None, "STALE_INSPECTION")
         fields = skill.evidence_fields()
         before = tuple(p.get(*key).state.value for key in fields)
         issued = p.sequence
         evidence = deque(maxlen=16)
         # Keep the one matched starting frame across a slow consume or rest;
         # later observations may rotate out of the ordinary evidence window.
-        preflight = None
+        preflight = sleeping = None
+        inspection_frames = deque(maxlen=16)
+        experiment_before = None
+        experiment_frames = deque(maxlen=16)
 
         def collect(frame):
-            nonlocal preflight
-            values = {(state.type, state.subject): state.value for state in frame.percepts}
-            if any(key in values for key in fields):
-                item = (frame.sequence, tuple(values.get(key) for key in fields))
-                evidence.append(item)
+            nonlocal experiment_before
+            if (experiment is not None and frame.percepts and frame.body_change is None
+                    and frame.native_probe is not None):
                 if frame.native_probe == f"{ref.request_id}:before":
-                    preflight = item
+                    experiment_before = frame
+                elif (frame.native_probe == f"{ref.request_id}:after"
+                      or frame.native_probe.startswith(f"{ref.request_id}:after:")):
+                    experiment_frames.append(frame)
+            if inspection is not None and not retreat:
+                inspection_frames.append(frame)
+            nonlocal preflight, sleeping
+            values = {(state.type, state.subject): state.value for state in frame.percepts}
+            if menu and frame.percepts:
+                item = (frame.sequence, (
+                    values.get(("MenuOffer", skill.target)) == 1,
+                    values.get(("MenuProof", f"{ref.request_id}:after|{skill.target}")) == 1,
+                ))
+            elif equipment and frame.equipment is not None:
+                item = (frame.sequence, frame.equipment)
+            elif farming and frame.agro is not None:
+                choice = next((row for row in agro_views(frame.agro)
+                               if row.readback is not None and row.readback.witness == f"{ref.request_id}:before"), None)
+                if choice is None:
+                    choice = agro_choice(frame.agro, skill.operation, skill.target)
+                if choice is None:
+                    return
+                item = (frame.sequence, choice)
+            elif looking and frame.percepts:
+                item = (frame.sequence, frame.look_focus)
+            elif gathering and frame.percepts:
+                item = (frame.sequence, (
+                    gather_available(frame, skill.operation, skill.target),
+                    skill.target in frame.gather_proofs,
+                ))
+            elif skill.operation == "ATTACK" and skill.meter == "Mob" and frame.percepts:
+                item = (frame.sequence, (any(target == skill.target for _, target in frame.attack_offers),))
+            elif any(key in values for key in fields):
+                item = (frame.sequence, tuple(values.get(key) for key in fields))
+            else:
+                return
+            evidence.append(item)
+            if frame.native_probe == f"{ref.request_id}:before":
+                preflight = item
+            if (
+                skill.operation == "SLEEP" and sleeping is None and item[1][0] == 1
+                and frame.native_probe is not None
+                and frame.native_probe.startswith(f"{ref.request_id}:sleep:")
+            ):
+                sleeping = item
 
         unsubscribe = p.subscribe_frames(collect)
         try:
             try:
                 timeout = 12 if getattr(self.world, "bounded_native_operations", False) is True else 2
                 async with asyncio.timeout(timeout):
-                    receipt = await self.world.operate(skill.operation, skill.target, ref)
+                    trace.emit("world.request", ref=ref, operation=skill.operation,
+                               target=skill.target, inspect=inspection is not None, sequence=issued)
+                    receipt = (
+                        await self.world.operate(skill.operation, skill.target, ref)
+                        if inspection is None else
+                        await inspection(skill.target, ref, inspection_current)
+                    )
+                    trace.emit("world.receipt", ref=ref, operation=skill.operation,
+                               target=skill.target, receipt=receipt)
                     if (
                         not isinstance(receipt, Receipt)
                         or receipt.ref != ref
@@ -101,7 +325,9 @@ class Action:
                     ):
                         return Result(ref, "UNKNOWN", "UNMATCHED_RESPONSE")
                     if receipt.sequence is None:
-                        outcome = "UNKNOWN" if receipt.reason == "HOLD" else None
+                        # Retiring a proven-finished writer releases Body authority,
+                        # not the uncertainty of its physical outcome.
+                        outcome = "UNKNOWN" if receipt.reason in {"HOLD", "EFFECT_AUTHORITY_RELEASED"} else None
                         return Result(ref, outcome, receipt.reason, issued)
                     if receipt.sequence <= issued:
                         return Result(ref, "UNKNOWN", "STALE_OBSERVATION")
@@ -115,7 +341,11 @@ class Action:
                     if preflight and preflight[0] == receipt.before_sequence
                     else None
                 )
-                if after is not None and not receipt.corroborated(skill, matched, after):
+                observed = (
+                    sleeping[1] if sleeping and sleeping[0] == receipt.observed_effect_sequence
+                    else None
+                )
+                if after is not None and not receipt.corroborated(skill, matched, after, observed):
                     return Result(ref, "UNKNOWN", "CONTRADICTORY_EVIDENCE")
                 if (
                     after is None
@@ -127,15 +357,58 @@ class Action:
                         ))
                 ):
                     return Result(ref, "UNKNOWN", "UNMATCHED_EVIDENCE")
+                witness = None
+                if experiment is not None and receipt.outcome == "SUCCESS":
+                    probe = experiment.probe
+                    final = next((f for f in experiment_frames if f.sequence == receipt.sequence), None)
+                    start = experiment_before
+                    if (start is not None and final is not None and start.sequence == receipt.before_sequence
+                            and self.capability.motive_scope() == probe.scope
+                            and all((f.self_id, f.session_id) == probe.scope[:2]
+                                    and self.capability._frame_scopes(f) == {probe.scope[3]}
+                                    for f in (start, final))):
+                        counts = tuple(action_count(f, probe.operation, probe.subject) for f in (start, final))
+                        if (type(counts[0]) is int and counts[0] == probe.before
+                                and type(counts[1]) is int and 0 <= counts[1] <= 64):
+                            witness = ActionWitness(probe.scope, issued, start.sequence, final.sequence, *counts)
                 return Result(
                     ref, receipt.outcome, receipt.reason, issued,
                     dict(native_session=receipt.native_session, before=receipt.before_sequence,
-                         ack=receipt.ack_sequence, stop=receipt.stop_sequence, after=receipt.sequence),
+                         ack=receipt.ack_sequence, stop=receipt.stop_sequence, after=receipt.sequence,
+                         **({"sleeping": sleeping[0]} if observed is not None else {}),
+                         **({"craft_quantities": [list(matched),list(after)]}
+                            if skill.operation == "CRAFT" else {}),
+                         **({"classification_quantities": [list(matched), list(after)]}
+                            if skill.operation in {"EAT", "PLACE"} else {}),
+                         **({"sow_classification": dict(
+                             level=matched.level, epoch=matched.epoch, crop=matched.crop,
+                             cell=list(matched.sow), before=[matched.seeds, matched.wheat],
+                             after=[after.seeds, after.wheat], witness=after.readback.witness,
+                             effect=after.readback.effect,
+                         )} if skill.operation == "SOW" else {})),
+                    settled_frame=next((f for f in inspection_frames if f.sequence == receipt.sequence), None),
+                    terminal_observed=True, action_witness=witness,
                 )
+            if menu:
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_MENU")
+            if equipment:
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_EQUIPMENT")
+            if farming:
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_AGRO")
+            if looking:
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_LOOK")
+            if gathering:
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_GATHER")
+            if skill.operation == "DROP":
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_DROP")
             if adjacent:
                 return Result(ref, "UNKNOWN", "NO_CORRELATED_STEP")
+            if skill.operation == "SLEEP":
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_SLEEP")
             if skill.operation == "ATTACK":
                 return Result(ref, "UNKNOWN", "NO_CORRELATED_HIT")
+            if skill.operation in CREATE_OPERATIONS:
+                return Result(ref, "UNKNOWN", "NO_CORRELATED_CREATION")
             if after is None or None in after or None in before:
                 return Result(ref, "UNKNOWN", "MISSING_EVIDENCE")
             increased = after[0] > before[0]
@@ -153,6 +426,139 @@ class Action:
         finally:
             unsubscribe()
 
+    async def _walk_to(self, dest, ref, *, frontier=None, frontier_view=None, retreat_current=None):
+        target = frontier if frontier is not None else dest.target
+        tracking = frontier is None and dest.subject is not None
+        p = self.capability.perception
+        issued, epoch = p.sequence, p.body_epoch
+        evidence = deque(maxlen=16)
+
+        def observe(frame):
+            if frame.percepts and frame.native_probe is not None:
+                items = {m.type: m.value for m in frame.percepts if m.subject == "self"}
+                cell = tuple(items.get("Position" + axis) for axis in "XYZ")
+                evidence.append((frame.sequence, frame.native_probe, cell,
+                                 frame.tracked_arrival, frame.frontier_arrival, frame))
+
+        unsubscribe = p.subscribe_frames(observe)
+        try:
+            try:
+                # WorldBody also checks its own admission deadline between segments.
+                # This outer fence is only for a missing/late return, not permission to send.
+                async with asyncio.timeout(MOVE_DESTINATION_LIMIT_SECONDS):
+                    trace.emit("world.request", ref=ref, operation="MOVE", target=target,
+                               sequence=issued, destination=dest)
+                    if retreat_current is not None:
+                        operate_retreat = getattr(self.world, "operate_retreat", None)
+                        if not callable(operate_retreat) or not retreat_current():
+                            return Result(ref, None, "STALE_BINDING", issued)
+                        receipt = await operate_retreat(target, ref, retreat_current)
+                    else:
+                        receipt = await self.world.operate("MOVE", target, ref)
+                    trace.emit("world.receipt", ref=ref, operation="MOVE", target=target,
+                               receipt=receipt)
+                    if isinstance(receipt, Receipt) and receipt.ref == ref and receipt.sequence is None:
+                        reason = receipt.reason
+                        if isinstance(receipt, MoveRouteRefusal) and reason in ROUTE_START_REFUSALS:
+                            evidence = {"route_key": receipt.route_key} if valid_route_key(receipt.route_key) else None
+                            return Result(ref, None, reason, issued, evidence)
+                        if reason in ("HOLD", "STALE_TARGET", "BUSY", "STALE", "UNSUPPORTED",
+                                      "STOPPING_BEFORE_START"):
+                            return Result(ref, "UNKNOWN" if reason == "HOLD" else None, reason, issued)
+                    if (
+                        not isinstance(receipt, DestinationMoveReceipt) or receipt.ref != ref
+                        or receipt.target != target or type(receipt.sequence) is not int
+                        or receipt.sequence <= issued or type(receipt.segments) is not int
+                        or not 1 <= receipt.segments <= MOVE_DESTINATION_MAX_SEGMENTS
+                        or not receipt.native_session
+                        or receipt.native_session != getattr(self.world, "native_session", None)
+                        or (receipt.outcome, receipt.reason) not in MOVE_DESTINATION_RESULTS.values()
+                        or receipt.cause is not None and receipt.cause not in MOVE_STOP_CAUSES | {"POSE_UNCONFIRMED"}
+                        or tracking != isinstance(receipt, TrackedMoveReceipt)
+                        or (frontier is not None) != isinstance(receipt, FrontierMoveReceipt)
+                        or frontier is not None and (
+                            receipt.segments != 1 or type(receipt.pose_confirmed) is not bool
+                            or (receipt.outcome == "SUCCESS" and not receipt.pose_confirmed)
+                            or type(receipt.forward) not in (int, float)
+                            or type(receipt.horizontal_distance) not in (int, float)
+                            or not math.isfinite(receipt.forward) or not math.isfinite(receipt.horizontal_distance)
+                            or not 0 <= receipt.horizontal_distance <= 60_000_000 * math.sqrt(2)
+                            or abs(receipt.forward) > receipt.horizontal_distance + 1e-8
+                        )
+                    ):
+                        return Result(ref, "UNKNOWN", "UNMATCHED_DESTINATION", issued)
+                    await p.wait_through(receipt.sequence)
+            except TimeoutError:
+                return Result(ref, "UNKNOWN", "DESTINATION_UNCONFIRMED", issued)
+            seen = next(((key, cell, tracked, pose, frame) for n, key, cell, tracked, pose, frame in evidence
+                         if n == receipt.sequence), None)
+            if seen is None or p.body_epoch != epoch or not p.body_available:
+                return Result(ref, "UNKNOWN", "UNMATCHED_DESTINATION", issued)
+            key, cell, observed_arrival, observed_frontier, terminal_frame = seen
+            arrival = receipt.arrival if tracking else None
+            current_reached = (
+                type(arrival) is ApproachArrival and arrival.valid(receipt.sequence)
+                and arrival.subject == dest.subject and observed_arrival == (target, arrival)
+                and arrival.reached(cell, tracked_identity=dest.tracked_identity or any(
+                    ref == f"{arrival.entity_id}:{arrival.born_seq}"
+                    for _, ref in terminal_frame.attack_offers
+                ))
+            ) if tracking else frontier is None and dest.reached(cell) and observed_arrival is None
+            if frontier is not None:
+                progress = (
+                    frontier_progress(
+                        frontier_view.origin_xz, frontier_view.direction_xz, observed_frontier[1],
+                        surface=surface_water(terminal_frame),
+                    )
+                    if observed_frontier is not None and observed_frontier[0] == frontier
+                    and frontier_view is not None else None
+                )
+                current_reached = frontier_arrived(progress) and (
+                    frontier_arrived((receipt.forward, receipt.horizontal_distance))
+                    and abs(progress[0] - receipt.forward) <= 1e-8
+                    and abs(progress[1] - receipt.horizontal_distance) <= 1e-8
+                )
+            segment = f"{ref.request_id}:part:{receipt.segments - 1}:"
+            if not key.startswith(segment) or (
+                receipt.outcome == "SUCCESS" and (
+                    key != segment + "next" or not current_reached
+                )
+            ):
+                return Result(ref, "UNKNOWN", "UNMATCHED_DESTINATION", issued)
+            stopped_route = {}
+            if (key == segment + "next" and receipt.outcome != "SUCCESS"
+                    and receipt.cause != "POSE_UNCONFIRMED"
+                    and (frontier is None or receipt.pose_confirmed)
+                    and all(type(value) is int for value in cell)):
+                obstruction = terminal_frame.route_obstruction
+                if obstruction is not None and obstruction.sequence == receipt.sequence:
+                    stopped_route = obstruction.view()
+                else:
+                    stopped_route = dict(cell=cell, reason=receipt.cause or receipt.reason,
+                        observed_sequence=receipt.sequence, observed_at=terminal_frame.observed_at,
+                        heading_xz=tuple(round(v*1000) for v in frontier_view.direction_xz)
+                            if frontier is not None else None,
+                        intended_destination=dest.cell if frontier is None else None)
+            return Result(
+                ref, receipt.outcome, receipt.reason, issued,
+                dict(native_session=receipt.native_session, after=receipt.sequence, segments=receipt.segments)
+                | (dict(destination=dest.cell) if frontier is None else (
+                    dict(frontier=frontier, progress_blocks=receipt.forward, horizontal_blocks=receipt.horizontal_distance)
+                    if receipt.pose_confirmed else dict(frontier=frontier, pose_confirmed=False,
+                                                         raw_forward_blocks=receipt.forward,
+                                                         raw_horizontal_blocks=receipt.horizontal_distance)
+                ))
+                | (dict(tracked_destination=arrival.cell) if tracking and receipt.outcome == "SUCCESS" else {})
+                | (dict(move_stop_reason=receipt.cause) if receipt.cause is not None else {})
+                | (dict(stopped_route=stopped_route) if stopped_route else {}),
+                # Preserve the exact settled read privately across later
+                # Perception frames. Continuity receives only ordinary evidence.
+                settled_frame=terminal_frame if frontier is not None and key == segment + "next" else None,
+                terminal_observed=True,
+            )
+        finally:
+            unsubscribe()
+
 
 @dataclass
 class Run:
@@ -163,6 +569,17 @@ class Run:
     speech: SpeechBinding | None = None
     entered: bool = False
     cancel_requested: bool = False
+    short_dream_target: str | None = None
+    sleep_dream_scope: SleepDreamScope | None = None
+    question: RunningQuestion | None = None
+    think_input_failure: str | None = None
+    rebuild_expired_premise: tuple | None = None
+
+    def reject_think_input(self, reason=None, rejection=None):
+        self.rebuild_expired_premise = rejection if reason == THINK_REBUILD_DEADLINE else None
+        self.think_input_failure = reason or (
+            "CHAT_INPUT_BUDGET" if self.speech is not None else "THINK_INPUT_BUDGET"
+        )
 
 
 class Execution:
@@ -171,19 +588,139 @@ class Execution:
         self.cognition = cognition
         self.action = action
         self.continuity = continuity
-        self.pending = asyncio.Event()
+        self.pending = trace.PendingEvent() if trace.active() else asyncio.Event()
         self.defers = 0
         self.runs = {}
         self.recognition = asyncio.Lock()
         self.busy = {}
+        self._observed_busy = {}
+        self._observation_hint = False
         cognition.context.active = self.active
-        cognition.context.blocked = self.busy.__contains__
+        capability.operation_blocked = self.busy.__contains__
+        cognition.context.blocked = self.selection_blocked
+
+    def notice_observation_opportunity(self):
+        """Schema/Context report a meaningful edge; Runtime owns the actual wake."""
+        self._observation_hint = True
+
+    def observe_decision_opportunities(self, *, notify=True, refresh=False, require_hint=False):
+        if self.cognition.stop.is_set():
+            return
+        hinted = notify and self._observation_hint
+        if require_hint and not hinted:
+            return
+        if notify:
+            self._observation_hint = False
+        update = self.cognition.context.observe_body_opportunities(
+            self.cognition.decision_choices, refresh=refresh, hinted=hinted,
+            authority_held=getattr(self.action.world, "physical_authority_held", False) is True,
+        )
+        if update is not None:
+            choices, opened = update
+            self.cognition.note_decision_opportunity(choices)
+            if opened and notify:
+                self.pending.set()
+
+    def selection_blocked(self, operation):
+        if operation in self.busy:
+            return True
+        # The Body's current, positively latched global authority hold is
+        # not a failed attempt of each unrelated physical Skill. Leave
+        # those motives intact; a real release/new body is a normal
+        # opportunity edge. THINK and communication are not physical writes.
+        if (getattr(self.action.world, "physical_authority_held", False) is True
+                and operation in self.capability.operations and operation not in {"THINK", "CHAT"}):
+            return True
+        serialized = getattr(self.action.world, "serialized_operations", ())
+        # The native owner cannot admit a second run during physical proof.
+        # Only suppress competing body choices; resting remains interruptible
+        # and ordinary cognition can continue through the same selection path.
+        return operation in serialized and any(
+            run.action_started and run.detail["operation"] in serialized
+            and run.detail["operation"] != "REST"
+            for run in self.runs.values()
+        )
 
     def active(self):
-        return (run.detail.copy() for run in self.runs.values())
+        return (
+            {key: value for key, value in (
+                dict(run.detail, short_dream_target=run.short_dream_target)
+                if run.short_dream_target is not None else run.detail
+            ).items() if key not in {"_experience_scope", "_subject_appraisal_context", "_subject_appraisal_before"}}
+            for run in self.runs.values()
+        )
+
+    def current_hunt(self, candidate):
+        subject = candidate.hunt_subject
+        if subject is None:
+            return None
+        return next((row for row in self.capability.food_acquisition({candidate.goal_id})
+                     if row.hunt_subject == subject and row.hunt_scope == candidate.hunt_scope
+                     and row.observed_target_kind == candidate.observed_target_kind), None)
+
+    @staticmethod
+    def refreshable_move(candidate):
+        return (candidate.skill.operation == "MOVE"
+                and (candidate.frontier is not None or candidate.approach is not None
+                     or candidate.retreat_heading is not None or candidate.descent is not None)
+                and candidate.inspection is None and not candidate.resuming
+                and candidate.interruption_target is None)
+
+    def current_move(self, candidate):
+        """Rebind only the same ordinary intention, never a route chosen on its behalf."""
+        if not self.refreshable_move(candidate):
+            return None
+        rows = tuple(self.capability.candidates(goal_limit=None))
+        if candidate.descent is not None:
+            return next((row for row in rows if row.descent is not None
+                and (row.goal_id, row.action_motive, row.descent_scope, row.retreat_scope,
+                     row.descent.cell, row.descent.drop_height) ==
+                    (candidate.goal_id, candidate.action_motive, candidate.descent_scope, candidate.retreat_scope,
+                     candidate.descent.cell, candidate.descent.drop_height)), None)
+        rows = tuple(row for row in rows if row.descent is None)
+        if candidate.retreat_heading is not None:
+            alternatives = tuple(row for row in rows if row.retreat_heading is not None
+                and row.goal_id == candidate.goal_id and row.action_motive == candidate.action_motive)
+            if candidate.retreat_scope is not None:
+                alternatives = tuple(row for row in alternatives if row.retreat_scope == candidate.retreat_scope)
+                # Preserve the original direction when still valid, otherwise
+                # the same escape intention may bind a positive current grant.
+                return next((row for row in alternatives if row.retreat_heading == candidate.retreat_heading),
+                            next(iter(alternatives), None))
+        for row in rows:
+            if (not self.refreshable_move(row) or row.goal_id != candidate.goal_id
+                    or row.action_motive != candidate.action_motive
+                    or row.observed_target_kind != candidate.observed_target_kind):
+                continue
+            if candidate.retreat_heading is not None and row.retreat_heading is not None:
+                if (candidate.retreat_heading == row.retreat_heading
+                        and valid_frontier_target(candidate.skill.target) == valid_frontier_target(row.skill.target)
+                        and (candidate.frontier is None and row.frontier is None or
+                             candidate.frontier is not None and row.frontier is not None
+                             and (candidate.frontier.scope, candidate.frontier.cell, candidate.frontier.heading)
+                             == (row.frontier.scope, row.frontier.cell, row.frontier.heading))):
+                    return row
+                continue
+            if candidate.frontier is not None and row.frontier is not None:
+                a, b = candidate.frontier, row.frontier
+                if (a.scope, a.cell, a.heading) == (b.scope, b.cell, b.heading):
+                    return row
+            if candidate.approach is not None and row.approach is not None:
+                a, b = candidate.approach, row.approach
+                if (a.body_epoch, a.place.subject, a.place.kind) == (b.body_epoch, b.place.subject, b.place.kind):
+                    return row
+        return None
 
     def available(self, candidate):
+        if candidate.hunt_subject is not None:
+            return self.current_hunt(candidate) is not None
+        if self.refreshable_move(candidate):
+            return self.current_move(candidate) is not None
         # Do not reject an identifier just because Goal strength changed during inference.
+        if candidate.skill.skill_id == "IMAGINE":
+            return self.cognition.context.current_imagine(candidate) is not None
+        if candidate.question_opening is not None:
+            return self.capability.current_question(candidate) is not None
         binding = candidate.speech
         if binding is not None:
             event = binding.speech.sequence
@@ -199,6 +736,7 @@ class Execution:
                     entry["session_id"] == binding.session_id
                     and entry["event_type"] == "RUN_ENDED"
                     and entry["payload"].get("speech_event") == event
+                    and entry["payload"].get("chat_delivery_started", True)
                     for entry in reversed(self.continuity.history)
                 )
             ):
@@ -207,6 +745,10 @@ class Execution:
             current.skill == candidate.skill
             and current.goal_id == candidate.goal_id
             and current.speech == binding
+            and current.question_opening == candidate.question_opening
+            and current.inspection == candidate.inspection
+            and current.approach == candidate.approach
+            and (candidate.experiment is None or current.experiment == candidate.experiment)
             for current in self.capability.candidates(goal_limit=None)
         )
 
@@ -218,14 +760,28 @@ class Execution:
         if run.cancel_requested:
             return False
         run.cancel_requested = True
+        if self.capability.finish_sleep_review(run.ref, observed_wake=False):
+            self._cancel_invalid_sleep_dreams()
         if run.entered:
             run.task.cancel()
         return True
+
+    def _cancel_invalid_sleep_dreams(self):
+        for run in self.runs.values():
+            scope = run.sleep_dream_scope
+            if scope is not None and scope.invalid and not run.cancel_requested:
+                if self.cognition.phase == "STOPPING" or run.task.cancelling():
+                    # Do not interrupt a stop proof already in progress.
+                    run.cancel_requested = True
+                else:
+                    self.cancel(run.ref.run_id)
 
     async def invalidate_body(self):
         """Invalidate in-flight decisions, then finish old runs before admitting a spawn."""
         self.capability.operations = frozenset()
         self.capability.goals.clear()
+        self.capability.resume.clear()
+        self.capability.failure_review.clear()
         self.pending.clear()
         for dispose in tuple(self.busy.values()):
             dispose()
@@ -240,19 +796,23 @@ class Execution:
         if runs:
             await asyncio.gather(*(run.task for run in runs))
 
-    def _release_confirmed(self):
-        # A terminal edge is only an opportunity to read the current owner.
+    def _release_confirmed(self, *, only=None):
+        # An observation or terminal edge is only an opportunity to read the current owner.
         # Neither the result nor the fact of termination proves a release.
-        if not self.busy:
-            return False
-        released = False
+        released = set()
+        if not self.busy or self.cognition.stop.is_set():
+            return released
         read = getattr(self.action.world, "confirmed_available", None)
         p = self.capability.perception
         if callable(read) and p.body_available:
             for operation, dispose in tuple(self.busy.items()):
-                if read(operation, p.self_id, p.session_id) is True:
+                if ((only is None or only == operation)
+                        and read(operation, p.self_id, p.session_id) is True
+                        and getattr(self.action.world, "physical_authority_held", False) is not True):
                     dispose()
-                    released = True
+                    released.add(operation)
+                    if operation == "EAT":
+                        self.capability.refresh_target_need()
         return released
 
     def recheck_body_availability(self, ref, epoch):
@@ -266,28 +826,64 @@ class Execution:
         if self._release_confirmed():
             self.pending.set()
 
-    def _watch_busy(self, operation, issued):
+    def observe_busy_release(self, frame):
+        """An accepted ordinary Body fact can positively end an external BUSY."""
+        p = self.capability.perception
+        if (
+            not self._observed_busy or self.cognition.stop.is_set() or not p.body_available
+            or frame is not p.body_frame or not frame.percepts or frame.body_change is not None
+            or frame.speech or frame.damage is not None
+        ):
+            return
+        scope = (p.self_id, p.session_id, p.body_epoch)
+        serialized = getattr(self.action.world, "serialized_operations", ())
+        released = set()
+        for operation, (self_id, session_id, epoch, issued) in tuple(self._observed_busy.items()):
+            if (self_id, session_id, epoch) != scope or frame.sequence <= issued:
+                continue
+            # Own physical runs keep their terminal boundary. The ordinary
+            # readback only discovers an independent external BUSY release.
+            if any(
+                run.detail["operation"] == operation
+                or (operation in serialized and run.detail["operation"] in serialized)
+                for run in self.runs.values()
+            ):
+                continue
+            released.update(self._release_confirmed(only=operation))
+        if released:
+            self.notice_observation_opportunity()
+
+    def _watch_busy(self, operation, issued, *, observed_release=True):
         if operation in self.busy:
             return
         if callable(getattr(self.action.world, "confirmed_available", None)):
             # One key per denied operation. No queue, timer, or replay. Body
             # invalidation and shutdown discard these keys even on HOLD.
-            self.busy[operation] = lambda: self.busy.pop(operation, None)
+            p = self.capability.perception
+
+            def dispose():
+                self._observed_busy.pop(operation, None)
+                self.busy.pop(operation, None)
+
+            self.busy[operation] = dispose
+            if observed_release:
+                self._observed_busy[operation] = (p.self_id, p.session_id, p.body_epoch, issued)
             if self._release_confirmed():
                 self.pending.set()
             return
         p = self.capability.perception
+        epoch = p.body_epoch
         token = None
-        timer = None
 
         def dispose():
             p.unsubscribe(token)
-            timer.cancel()
             self.busy.pop(operation, None)
 
         def check(observation):
             if (
-                observation.state.subject == operation
+                not self.cognition.stop.is_set()
+                and p.body_available and p.body_epoch == epoch
+                and observation.state.subject == operation
                 and observation.state.value == 0
                 and observation.frame is not None
                 and observation.frame.sequence > issued
@@ -295,18 +891,28 @@ class Execution:
                 dispose()
                 self.pending.set()
 
+        # The elapsed wait does not prove that the body released the operation.
+        # Keep one bounded subscription per denied operation until positive
+        # release, body invalidation or shutdown (as for native readback).
         token = p.subscribe(("BodyBusy",), check)
-        timer = asyncio.get_running_loop().call_later(2, dispose)
         self.busy[operation] = dispose
         # Register first, then read. UNKNOWN does not count as a release.
         check(p.get("BodyBusy", operation))
 
-    def _record(self, ref, kind, detail):
-        self.continuity.record(ref.session_id, kind, "Execution", detail.copy())
+    def _record(self, ref, kind, detail, *, memory_scope=None):
+        public = {key: value for key, value in detail.items() if key not in {
+            "_experience_scope", "_subject_appraisal_context", "_subject_appraisal_before",
+        }}
+        with (self.capability.memory.attributing(memory_scope) if memory_scope else nullcontext()):
+            self.continuity.record(ref.session_id, kind, "Execution", public)
+
+    def _experience_scope(self):
+        cap = self.capability
+        return attributed_scope(cap.perception, cap.motive_scope())
 
     def _detail(self, ref, skill, goal_id, identifier):
         cap = self.capability
-        return dict(
+        detail = dict(
             run_id=ref.run_id,
             request_id=ref.request_id,
             skill_id=skill.skill_id,
@@ -315,14 +921,94 @@ class Execution:
             target=skill.target,
             goal_id=goal_id,
             identifier=identifier,
-            before=cap.current(),
+            before=cap.current(include_episode=True),
             before_sequence=cap.perception.sequence,
+            _experience_scope=self._experience_scope(),
         )
+        schema = getattr(cap, "exploration", None)
+        if (schema is not None and skill.operation in ("MOVE", "ATTACK")
+                and (skill.target.startswith("subject:") or skill.operation == "ATTACK")):
+            witness = schema.appraisal.attempt_context(skill.target)
+            if witness is not None:
+                detail["_subject_appraisal_context"] = witness
+                rows = schema.appraisal.view(skill.target)
+                if rows:
+                    detail["_subject_appraisal_before"] = rows[0]
+        if goal_id.startswith("long_goal:CONDITION:"):
+            provenance = cap.long_goal_provenance(goal_id)
+            if provenance:
+                detail["long_goal_selection"] = [dict(row) for row in provenance]
+        return detail
 
     def _end(self, ref, detail, result):
         cap = self.capability
         if result.evidence is not None:
             detail = dict(detail, native_evidence=result.evidence)
+        if "move_attempt" in detail:
+            if result.outcome is None and result.reason in ROUTE_START_REFUSALS:
+                route = (result.evidence or {}).get("route_key")
+                if valid_route_key(route):
+                    detail = dict(detail, move_attempt={**detail["move_attempt"], "route_key": route})
+                else:
+                    # Missing exact START proof is not authority to identify a refused route.
+                    detail = {k:v for k,v in detail.items() if k != "move_attempt"}
+            elif (result.outcome, result.reason) != (None, "STALE_TARGET"):
+                detail = {k: v for k, v in detail.items() if k != "move_attempt"}
+        scope = self._experience_scope()
+        schema = cap.exploration
+        appraisal_context = detail.get("_subject_appraisal_context")
+        if (result.ref == ref and appraisal_context is not None and schema is not None
+                and appraisal_context[1] is not None
+                and "automatic_last_child_reason" not in detail):
+            # Durable experience describes the *before* appraisal and the
+            # actual outcome; a MOVE can naturally change the route or remove
+            # the subject from view. Do not retrospectively label that new
+            # route as difficult. Only same current exact condition updates
+            # the online estimate. The parent wrapper is not another attempt.
+            physical_route = (result.evidence or {}).get("route_key")
+            same_condition = appraisal_context == schema.appraisal.attempt_context(detail["target"])
+            same_proof = not valid_route_key(physical_route) or physical_route == appraisal_context[-1]
+            if detail.get("operation") == "MOVE" and same_condition and same_proof:
+                schema.appraisal.note_attempt(detail["target"], result.reason,
+                                              result.outcome, context=appraisal_context)
+            before = detail.get("_subject_appraisal_before")
+            if (before is not None and scope is not None and scope == detail.get("_experience_scope")
+                    and result.outcome in {"FAILED", "SUCCESS"} and result.terminal_observed):
+                # Confirmed before estimate with exact correlated action outcome.
+                # It remains a historical interpretation, not a physical fact.
+                detail = dict(detail, subject_appraisal=before)
+        # A correlated successful sleep can retain a current local observation
+        # of the place. Its geometry is not a future route or ownership grant.
+        frame = cap.perception.body_frame
+        geometry = frame.shelter_geometry if frame is not None else None
+        if (detail.get("operation") == "SLEEP" and result.ref == ref
+                and result.outcome == "SUCCESS" and result.reason == "OBSERVED_SLEEP"
+                and result.terminal_observed and scope is not None
+                and scope == detail.get("_experience_scope") and geometry is not None
+                and cap.motive_scope() is not None and geometry.scope == cap.motive_scope()[3]
+                and frame.body_change is None):
+            bed = tuple(detail.get("before", {}).get(f"bed_{a}") for a in "xyz")
+            if all(type(n) is int for n in bed) and max(
+                    abs(a-b) for a,b in zip(bed,geometry.anchor,strict=True)) <= 2:
+                detail = dict(detail, observed_living_space=geometry.view())
+        if (result.ref == ref and result.terminal_observed and scope is not None
+                and scope == detail.get("_experience_scope") and result.evidence is not None
+                and (result.evidence.get("classification_quantities") is not None
+                     or result.evidence.get("sow_classification") is not None)
+                and result.outcome == "SUCCESS"):
+            op = detail["operation"]
+            reason, category, subject = {
+                "EAT": ("OBSERVED_CONSUMPTION", "Food", detail["target"]),
+                "PLACE": ("OBSERVED_PLACEMENT", "Material", placement_product(detail["target"])),
+            }.get(op, (None, None, None))
+            sow = result.evidence.get("sow_classification")
+            if op == "SOW" and sow is not None and sow["crop"] in CROPS:
+                reason, category, subject = "OBSERVED_SOW", "Material", CROPS[sow["crop"]]["seed"]
+            if reason == result.reason and subject is not None:
+                detail = dict(detail, classification_evidence=dict(
+                    scope=scope.key, operation=op, category=category, subject=subject,
+                    product=detail["target"], **({"crop": sow["crop"]} if op == "SOW" else {}),
+                ))
         self._record(
             ref,
             "RUN_ENDED",
@@ -330,26 +1016,146 @@ class Execution:
                 detail,
                 outcome=result.outcome,
                 reason=result.reason,
-                after=cap.current(),
+                after=cap.current(include_episode=True),
                 after_sequence=cap.perception.sequence,
             ),
+            memory_scope=scope if scope == detail.get("_experience_scope") else None,
         )
+
+    async def _hunt(self, run, selected, epoch):
+        """One selection owns one observed subject and fresh, settled child effects."""
+        ref = run.ref
+        p = self.capability.perception
+        last = None
+        rechecked_unissued = False
+        no_effect_episode = True
+
+        def terminal(reason, outcome=None):
+            # A parent AUTOMATIC Run records the episode, not an extra hit,
+            # kill, drop, arrival, or acquisition effect.
+            if last is not None:
+                run.detail["automatic_last_child_reason"] = last.reason
+                run.detail["automatic_last_child_outcome"] = last.outcome
+            if selected.skill.operation == "MOVE" and reason in {"STALE_BINDING", "STALE_TARGET",
+                    "AUTOMATIC_SUBJECT_OR_MOTIVE_UNAVAILABLE", "AUTOMATIC_CHILD_ENDED"} | ROUTE_START_REFUSALS:
+                trace.emit("world.move_denial", ref=ref, phase="AUTOMATIC_PARENT_TERMINAL",
+                           reason=reason, child_run_id=last.ref.run_id if last is not None else None,
+                           seq=p.body_sequence)
+            return Result(ref, outcome, reason, evidence=last.evidence if last is not None
+                          and outcome is None and reason in ROUTE_START_REFUSALS else None)
+
+        # Each successful hit or actual arrival may justify another fresh
+        # operation, never a replay of the same request. Bound a single Run.
+        for _ in range(16):
+            if run.cancel_requested or self.cognition.stop.is_set() or p.body_epoch != epoch:
+                return terminal("AUTOMATIC_STOPPED")
+            current = self.current_hunt(selected)
+            if current is None:
+                return terminal("AUTOMATIC_SUBJECT_OR_MOTIVE_UNAVAILABLE") if last else terminal("STALE_BINDING")
+            skill = current.skill
+            if last is not None and (last.reason == "DESTINATION_ARRIVED" and skill.operation == "MOVE"
+                    and current.approach.place.cell == last.evidence.get("tracked_destination")):
+                # Arrival without a new attack offer or a changed observed
+                # destination is not a reason to reissue the same movement.
+                return terminal("AUTOMATIC_NO_FURTHER_APPROACH")
+            if active_target(self.active(), skill, exclude_run_id=ref.run_id):
+                return Result(ref, None, "TARGET_INVALID_OR_DUPLICATE")
+            child_ref = self._ref()
+            detail = self._detail(child_ref, skill, selected.goal_id, "AUTOMATIC")
+            detail["parent_run_id"] = ref.run_id
+            self._record(child_ref, "RUN_STARTED", detail)
+            run.detail["bound_target"] = skill.target
+            attempt = (subject_move_witness(self.capability, skill.target)
+                       if skill.operation == "MOVE" and skill.target.startswith("subject:") else None)
+            if attempt is not None:
+                detail["move_attempt"] = attempt
+            run.action_started = True
+            child_result = Result(child_ref, "UNKNOWN", "CANCELLED_AFTER_DISPATCH")
+            try:
+                child_result = await self.action.run(skill, child_ref)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                child_result = Result(child_ref, "UNKNOWN", "ACTION_ERROR")
+                raise
+            finally:
+                self._end(child_ref, detail, child_result)
+                run.detail["automatic_last_child_reason"] = child_result.reason
+                run.detail["automatic_last_child_outcome"] = child_result.outcome
+            last = child_result
+            no_effect_episode &= (last.outcome is None and last.reason in {"STALE_BINDING", "STALE_TARGET"} | ROUTE_START_REFUSALS)
+            if last.reason == "BUSY":
+                self._watch_busy(skill.operation, last.issued_sequence)
+            if (last.outcome is None and last.reason in {"STALE_BINDING", "STALE_TARGET"}
+                    and not rechecked_unissued and not self.cognition.stop.is_set() and not run.cancel_requested):
+                replacement = self.current_hunt(selected)
+                # A definite unissued step can legitimately become a
+                # different step towards the same selected animal (e.g.
+                # it left hit range while the Body was pacing). Never
+                # replay an attempted, unknown or unchanged physical step.
+                if replacement is not None and (
+                    replacement.skill.operation != skill.operation or (
+                        current.approach is not None and replacement.approach is not None
+                        and current.approach.place.cell != replacement.approach.place.cell
+                    )
+                ):
+                    rechecked_unissued = True
+                    continue
+            if (last.outcome, last.reason) not in {
+                ("SUCCESS", "OBSERVED_HIT"), ("SUCCESS", "DESTINATION_ARRIVED")
+            } or last.evidence is None or last.evidence.get("after", -1) <= last.issued_sequence:
+                if last.reason in {"HOLD", "BUSY"}:
+                    return terminal(last.reason, last.outcome)
+                if (no_effect_episode and last.reason in {"STALE_TARGET"} | ROUTE_START_REFUSALS and attempt is not None
+                        and selected.skill.operation == "MOVE"):
+                    # The complete parent episode is positively unissued.
+                    # Do not hide its child's no-effect reason from Context;
+                    # the very same new observation rule can renew this MOVE.
+                    run.detail["move_attempt"] = attempt
+                    return terminal(last.reason)
+                return terminal("AUTOMATIC_CHILD_ENDED", last.outcome if last.outcome != "SUCCESS" else "UNKNOWN")
+            if run.cancel_requested or self.cognition.stop.is_set():
+                return terminal("AUTOMATIC_STOPPED")
+            rechecked_unissued = False
+        return terminal("AUTOMATIC_ACTION_LIMIT")
+
+    def _terminal_choice_keys(self, previous):
+        """The real fitted menu, not every prefilter binding or a new sequence."""
+        choices = self.cognition.context.presentable()
+        alternatives = tuple(c for c in choices if not (
+            c.goal_id == previous.goal_id and (
+                (c.question_opening, c.missing_target) == (previous.question_opening, previous.missing_target)
+                if previous.question_opening is not None and c.question_opening is not None
+                else c.same_retry_target(previous)
+            )
+        ))
+        # A Question opening is the existing observation/NeedEpisode identity,
+        # not the latest perception sequence or a change in priority.
+        return {(key, c.question_opening) for key, c in zip(
+            self.cognition.decision_choices(alternatives), alternatives, strict=True,
+        )}
 
     async def _execute(self, run, candidate):
         run.entered = True
         ref, skill = run.ref, candidate.skill
+        epoch = self.capability.perception.body_epoch
         result = Result(ref, None, "CANCELLED")
-        child = None
+        child = strategy = None
         try:
             if run.cancel_requested or self.cognition.stop.is_set():
                 return
             if run.speech is not None:
                 async with self.recognition:
-                    reply = await self.cognition.reply(run.speech, ref)
+                    reply = await self.cognition.reply(
+                        run.speech, ref, candidate=candidate, on_unfit=run.reject_think_input,
+                    )
                     if self.cognition.stop.is_set() or run.cancel_requested:
                         return
                     if reply is None:
-                        result = Result(ref, "FAILED", "NO_CHAT_REPLY")
+                        result = (
+                            Result(ref, None, run.think_input_failure) if run.think_input_failure
+                            else Result(ref, "FAILED", "NO_CHAT_REPLY")
+                        )
                         return
                     if reply.source.ref != ref or reply.source.binding != run.speech:
                         result = Result(ref, "UNKNOWN", "UNMATCHED_THINK")
@@ -359,8 +1165,28 @@ class Execution:
                 # The WorldBody adapter owns transport ordering for independent sends.
                 if self.cognition.stop.is_set() or run.cancel_requested:
                     return
-                run.action_started = True
-                result = await self.action.communicate(run.speech, reply.text, ref)
+                def dispatch_chat():
+                    run.action_started = True
+                    run.detail["chat_delivery_started"] = True
+
+                result = await self.action.communicate(
+                    run.speech, reply.text, ref, on_dispatch=dispatch_chat,
+                )
+                return
+            if candidate.question_opening is not None:
+                async with self.recognition:
+                    result = await self._question(run, candidate)
+                return
+            if skill.skill_id == "IMAGINE":
+                async with self.recognition:
+                    result = await self._imagine(run, candidate)
+                return
+            if skill.skill_id == "DREAM":
+                async with self.recognition:
+                    result = await self._dream(run, candidate)
+                return
+            if candidate.hunt_subject is not None:
+                result = await self._hunt(run, candidate, epoch)
                 return
             if skill.profile == "ROUTINE":
                 async with self.recognition:
@@ -387,6 +1213,9 @@ class Execution:
                         selected = picked is not None and picked[1] is not None
                         if selected:
                             pick_detail["selected_target"] = picked[1].skill.target
+                        elif picked is not None:
+                            # A valid explicit DEFER is a decision, not a rejected binding.
+                            pick_reason = "PICK_DEFERRED"
                         self._end(
                             pick_ref,
                             pick_detail,
@@ -398,8 +1227,11 @@ class Execution:
                         )
                     if picked is not None:
                         self.cognition.latest["run_id"] = pick_ref.run_id
+                        trace.emit("execution.pick", decision_id=self.cognition.latest.get("decision_id"),
+                                   ref=pick_ref, parent_run_id=ref.run_id,
+                                   selected_target=picked[1].skill.target if picked[1] else None)
                     if picked is None or picked[1] is None:
-                        result = Result(ref, None, "NO_TARGET_SELECTED")
+                        result = Result(ref, None, pick_reason)
                         return
                     choice_id, concrete = picked
                     skill = concrete.skill
@@ -414,38 +1246,526 @@ class Execution:
                     run.detail["bound_target"] = skill.target
                     self._record(child_ref, "RUN_STARTED", child)
                     self.cognition.latest["applied_run_id"] = child_ref.run_id
+                    trace.emit("execution.apply", decision_id=self.cognition.latest.get("decision_id"),
+                               ref=child_ref, skill=skill.skill_id, operation=skill.operation,
+                               target=skill.target, parent_run_id=ref.run_id)
             else:
                 child_ref = ref
             if self.cognition.stop.is_set() or run.cancel_requested:
                 return
+            if self.capability.pause_before_dispatch(candidate):
+                result = Result(ref, None, "THREAT_PAUSED_BEFORE_DISPATCH")
+                return
+            if self.refreshable_move(candidate):
+                rebound = self.current_move(candidate)
+                if rebound is None:
+                    trace.emit("world.move_denial", ref=ref, phase="EXECUTION_REBIND",
+                               reason="NO_CURRENT_REBOUND", seq=self.capability.perception.body_sequence)
+                    result = Result(ref, None, "STALE_BINDING")
+                    return
+                candidate, skill = rebound, rebound.skill
+                run.detail["bound_target"] = skill.target
+            if candidate.goal_id == THREAT_GOAL and skill.operation == "ATTACK" and (
+                skill not in self.capability.defensive_attacks()
+            ):
+                result = Result(ref, None, "STALE_BINDING")
+                return
+            if candidate.approach is not None and (
+                self.capability.threat_active()
+                or candidate.approach != approach_opening(self.capability.perception, candidate.skill.target,
+                                                           self.capability.danger_override())
+            ):
+                trace.emit("world.move_denial", ref=ref, phase="EXECUTION_REBIND",
+                           reason="APPROACH_OR_THREAT_CHANGED", seq=self.capability.perception.body_sequence)
+                result = Result(ref, None, "STALE_BINDING")
+                return
+            if candidate.frontier is not None:
+                # Keep L1's same goal and direction, but associate the
+                # run with the actual current route evidence at dispatch.
+                area = self.capability.area
+                current = next((attempt for attempt in area.move_attempts(self.capability.perception.body_frame)
+                                if (attempt.scope, attempt.cell, attempt.heading) == (
+                                    candidate.frontier.scope, candidate.frontier.cell, candidate.frontier.heading
+                                )), None) if area is not None else None
+                if current is None or (
+                    current.scope, current.cell, current.heading
+                ) != (candidate.frontier.scope, candidate.frontier.cell, candidate.frontier.heading):
+                    trace.emit("world.move_denial", ref=ref, phase="EXECUTION_REBIND",
+                               reason="FRONTIER_ATTEMPT_CHANGED", seq=self.capability.perception.body_sequence)
+                    result = Result(ref, None, "STALE_BINDING")
+                    return
+                candidate = replace(candidate, frontier=current,
+                                    frontier_revisit=area.visited(current) or not area.expected_gain(current))
+            strategy = self.capability.move_strategy(candidate)
+            if skill.operation == "MOVE" and skill.target.startswith("subject:"):
+                witness = subject_move_witness(self.capability, skill.target)
+                if witness is not None:
+                    run.detail["move_attempt"] = witness
             run.action_started = True
-            result = await self.action.run(skill, child_ref)
-            if run.cancel_requested:
+            if skill.operation == "SLEEP":
+                self.capability.begin_sleep_review(ref, skill.target)
+            retreat = candidate.action_motive == RETREAT_MOTIVE
+            if candidate.inspection is None and not retreat:
+                result = await self.action.run(skill, child_ref, **(
+                    {'experiment': candidate.experiment} if candidate.experiment is not None else {}))
+            else:
+                def inspection_current():
+                    return (
+                        not self.cognition.stop.is_set() and not run.cancel_requested
+                        and (self.capability.retreat_still_current(candidate)
+                             if retreat and candidate.retreat_heading is not None
+                             else self.available(candidate))
+                    )
+
+                result = await self.action.run(skill, child_ref, inspection_current=inspection_current, retreat=retreat)
+            if run.cancel_requested and not (
+                result.terminal_observed
+                or (result.outcome == "UNKNOWN" and result.reason == "EFFECT_AUTHORITY_RELEASED")
+                or (result.outcome is None and result.reason in {"STOPPING_BEFORE_START", "STALE_TARGET"} | ROUTE_START_REFUSALS)
+            ):
+                # A concurrent cancellation cannot erase an independently
+                # corroborated terminal or the Body's positive no-effect refusal.
+                # Uncorroborated attempted effects stay unknown.
                 result = Result(ref, "UNKNOWN", "CANCELLED_AFTER_DISPATCH")
             if result.reason == "BUSY":
                 self._watch_busy(skill.operation, result.issued_sequence)
+            if result.reason == "HOLD" and skill.operation in (CREATE_OPERATIONS | EQUIPMENT_OPERATIONS | MENU_OPERATIONS):
+                family = (CREATE_OPERATIONS if skill.operation in CREATE_OPERATIONS else
+                          EQUIPMENT_OPERATIONS if skill.operation in EQUIPMENT_OPERATIONS else MENU_OPERATIONS)
+                for operation in family:
+                    self._watch_busy(operation, result.issued_sequence, observed_release=False)
         except asyncio.CancelledError:
             if run.action_started:
-                result = Result(ref, "UNKNOWN", "CANCELLED_AFTER_DISPATCH")
+                reason = "AUTOMATIC_CHILD_UNCONFIRMED" if candidate.hunt_subject is not None else "CANCELLED_AFTER_DISPATCH"
+                result = Result(ref, "UNKNOWN", reason)
         except Exception:
-            result = Result(ref, "UNKNOWN", "ACTION_ERROR")
+            reason = "AUTOMATIC_CHILD_ERROR" if candidate.hunt_subject is not None else "ACTION_ERROR"
+            result = Result(ref, "UNKNOWN", reason)
             raise
         finally:
+            if skill.operation == "SLEEP" and self.capability.finish_sleep_review(
+                ref, observed_wake=(result.outcome, result.reason) == ("SUCCESS", "OBSERVED_SLEEP"),
+            ):
+                self._cancel_invalid_sleep_dreams()
             if child is not None:
                 self._end(child_ref, child, result)
+            if run.speech is not None:
+                run.detail.setdefault("chat_delivery_started", False)
+            if (
+                candidate.inspection is not None and result.terminal_observed
+                and (result.outcome, result.reason) in {
+                    ("SUCCESS", "OBSERVED_ARRIVAL"), ("SUCCESS", "OBSERVED_PROGRESS")
+                }
+                and epoch == self.capability.perception.body_epoch
+            ):
+                plan = candidate.inspection
+                try:
+                    verification = self.capability.memory.verify_inspection(
+                        plan.question_id, plan.anchor, ref, result.settled_frame,
+                        issued=result.issued_sequence, body_epoch=epoch,
+                    )
+                except sqlite3.Error:
+                    run.detail["hypothesis_verification_rejected"] = True
+                else:
+                    if verification is not None:
+                        run.detail["hypothesis_verification"] = verification
+            if (candidate.experiment is not None and run.action_started
+                    and (result.outcome in {"SUCCESS", "FAILED", "UNKNOWN"} and result.reason != "BUSY"
+                         or result.reason == "PICKUP_UNCONFIRMED" and result.issued_sequence >= 0)):
+                try:
+                    witness = result.action_witness if result.ref == ref and result.terminal_observed else None
+                    verification = self.capability.memory.verify_action_experiment(
+                        candidate.experiment, ref, witness, reason=result.reason,
+                    )
+                except sqlite3.Error:
+                    run.detail["hypothesis_verification_rejected"] = True
+                else:
+                    if verification is not None:
+                        run.detail["hypothesis_verification"] = verification
+                self.capability.finish_action_experiment(candidate.experiment)
+            if (skill.operation == "CRAFT" and skill.target in RECIPES and result.terminal_observed
+                    and (result.outcome, result.reason) == ("SUCCESS", "OBSERVED_CRAFT")
+                    and result.evidence is not None and result.evidence.get("craft_quantities")
+                    and epoch == self.capability.perception.body_epoch):
+                scope = self._experience_scope()
+                if scope is not None and scope == run.detail.get("_experience_scope"):
+                    run.detail["material_evidence"] = dict(
+                        subject=RECIPES[skill.target]["material"], product=skill.target, scope=scope.key,
+                    )
+            # An unstarted or otherwise quiet terminal can free a real
+            # ordinary choice without a new observation. Compare the fitted
+            # menu while this Run still owns its slot, then after all normal
+            # completion and positive readback handling. Do not replay it.
+            think_attempted = run.detail.get("think_admitted", False) or result.outcome == "SUCCESS"
+            cognitive_unstarted = (
+                candidate.question_opening is not None or skill.skill_id == "IMAGINE"
+            ) and not think_attempted
+            quiet_terminal = (
+                cognitive_unstarted or result.reason in {
+                    "BUSY", "DREAM_NOT_STARTED", "PICK_DEFERRED", "THINK_INPUT_BUDGET",
+                    "CHAT_INPUT_BUDGET", THINK_PRE_DISPATCH_TIMEOUT, THINK_REBUILD_DEADLINE,
+                } or run.speech is not None and not run.detail.get("chat_delivery_started", False)
+            )
+            p = self.capability.perception
+            terminal_scope = self.capability.motive_scope()
+            prior_choices = self._terminal_choice_keys(candidate) if (
+                quiet_terminal and not self.cognition.stop.is_set() and epoch == p.body_epoch
+                and p.body_available
+            ) else None
             self._end(
                 ref,
                 run.detail,
                 result,
             )
             self.runs.pop(ref.run_id)
+            if epoch == self.capability.perception.body_epoch:
+                self.capability.completed_menu(skill, result)
+                self.capability.completed_home_placement(skill, result)
+                self.capability.completed_construction(candidate, result)
+                self.capability.completed_long_goal(candidate, result)
+            self.capability.completed_move(strategy, result, candidate=candidate)
+            self.capability.completed_approach(candidate, result)
+            self.capability.completed_frontier(candidate, result)
+            idle = self.capability.idle_view
+            if idle is not None and result.outcome == "SUCCESS" and skill.operation != "LOOK":
+                idle.progress()
+            if (skill.operation == "LOOK" and result.outcome == "SUCCESS"
+                    and result.reason == LOOK_REASON and result.evidence is not None
+                    and self.capability.exploration is not None):
+                self.capability.exploration.observe_completed_look(
+                    self.capability.perception, ref, result.evidence.get("after"),
+                    self.capability.goals.get(CURIOSITY_GOAL),
+                )
+            chat_attempted = run.detail.get("chat_delivery_started", False)
             if run.speech is not None:
                 goal = self.capability.goals.get(candidate.goal_id)
-                if goal is not None and goal.speech == run.speech:
+                if chat_attempted and goal is not None and goal.speech == run.speech:
                     self.capability.goals.pop(candidate.goal_id)
+            if think_attempted:
+                if skill.skill_id == "IMAGINE":
+                    self.capability.finish_imagine(candidate)
+                self.capability.finish_question(candidate, run.question)
+            # issued_sequence records the pre-request frame, even for a
+            # definitive Body refusal. Only a settled or uncertain effect may
+            # retire a physical opening; a clear no-effect refusal cannot.
+            physical_attempted = run.action_started and (
+                result.outcome in {"SUCCESS", "FAILED", "UNKNOWN"} and result.reason != "BUSY"
+            )
+            if physical_attempted:
+                self.capability.finish_inspection(candidate.inspection)
+                if candidate.resuming and self.capability.resume.pending == candidate.interruption_target:
+                    self.capability.resume.consume()
             if result.reason != "BUSY":
-                self._release_confirmed()
+                input_unfit = result.reason in {"THINK_INPUT_BUDGET", "CHAT_INPUT_BUDGET"}
+                alternative_after_unsubmitted = input_unfit or result.reason == THINK_PRE_DISPATCH_TIMEOUT
+                if (
+                    result.reason == THINK_REBUILD_DEADLINE and run.rebuild_expired_premise is not None
+                    and not self.cognition.stop.is_set() and epoch == self.capability.perception.body_epoch
+                    and self.capability.perception.body_available
+                    and self.cognition.context.presentable(retry_from=candidate)
+                ):
+                    # The full request was proven unsent; its compact replacement
+                    # ran out of time. No capacity claim or automatic retry of
+                    # the same premise. Preserve a normal alternative selection.
+                    self.cognition.context.reject_adapter_input(candidate, run.rebuild_expired_premise)
+                    alternative_after_unsubmitted = True
+                input_unsubmitted = alternative_after_unsubmitted or result.reason == THINK_REBUILD_DEADLINE
+                released = (
+                    self._release_confirmed() if epoch == self.capability.perception.body_epoch
+                    else set()
+                )
+                if (
+                    candidate.goal_id == RECOVERY_GOAL and result.outcome == "SUCCESS"
+                    and result.reason == "RESTED_NO_RECOVERY"
+                ):
+                    # A completed pause can leave the recovery need unsatisfied.
+                    # Recheck its existing alternative from actual inventory,
+                    # not from the mere failure to heal; keep its episode intact.
+                    self.capability.refresh_target_need()
+                if (result.reason not in {"DREAM_NOT_STARTED", "PICK_DEFERRED"} and not cognitive_unstarted
+                        and not input_unsubmitted and (run.speech is None or chat_attempted)):
+                    # The terminal result can free an area binding without
+                    # a new body frame. Cache it before the existing wake so
+                    # the next unchanged frame cannot offer it a second time.
+                    self.capability.refresh_area()
+                    self.pending.set()
+                elif (
+                    alternative_after_unsubmitted and not self.cognition.stop.is_set()
+                    and epoch == self.capability.perception.body_epoch
+                    and self.capability.perception.body_available
+                    and self.cognition.context.presentable()
+                ):
+                    # Context excludes the rejected input. Expose an
+                    # alternative or an input that materially changed during
+                    # preparation, never re-submit the same old request.
+                    self.pending.set()
+                elif released and any(
+                    c.skill.operation in released for c in self.cognition.context.presentable()
+                ):
+                    # A different operation's positive readback is an independent
+                    # wake even if this Think/Chat never reached its backend.
+                    self.pending.set()
+            if (prior_choices is not None and not self.cognition.stop.is_set()
+                    and epoch == p.body_epoch and p.body_available
+                    and terminal_scope == self.capability.motive_scope()
+                    and self._terminal_choice_keys(candidate) - prior_choices):
+                # A genuine alternative became selectable through retirement;
+                # a failed opening, unchanged DEFER, or unreleased Body gate
+                # is not in itself an authorization to reopen recognition.
                 self.pending.set()
+            # A matched terminal may change an option without changing the
+            # observed Body fields, e.g. a recorded no-effect refusal. Seed
+            # the next observation's baseline; terminal wake policy is above.
+            self.observe_decision_opportunities(notify=False, refresh=True)
+
+    async def _dream(self, run, candidate):
+        ref = run.ref
+        if self.cognition.stop.is_set() or run.cancel_requested:
+            return Result(ref, None, "CANCELLED")
+
+        cap = self.capability
+        sleeping = candidate.skill.meter == "Sleeping"
+        scope = cap.current_sleep_review() if sleeping else None
+        if sleeping and (
+            scope is None or candidate.skill.target != f"sleep:{scope.opening_sequence}"
+        ):
+            return Result(ref, None, "DREAM_NOT_STARTED")
+        run.sleep_dream_scope = scope
+
+        def started():
+            if run.cancel_requested:
+                return False
+            if scope is not None:
+                physical = self.runs.get(scope.ref.run_id)
+                if (
+                    cap.current_sleep_review() is not scope or physical is None
+                    or physical.cancel_requested or not physical.action_started
+                ):
+                    return False
+                physical.short_dream_target = candidate.skill.target
+            else:
+                for rest in self.runs.values():
+                    if rest.action_started and rest.detail["operation"] == "REST":
+                        rest.short_dream_target = candidate.skill.target
+                        break
+            run.detail["dream_started"] = True
+            return True
+
+        p = cap.perception
+
+        def revalidate(frame):
+            if cap.sleep_review is not scope:
+                # After a healthy wake and physical settlement, the active
+                # review still observes danger/loss until this request ends.
+                scope.observe(p, frame)
+            self._cancel_invalid_sleep_dreams()
+
+        unsubscribe = p.subscribe_frames(revalidate) if scope is not None else None
+        try:
+            reply = await self.cognition.dream(candidate, ref, started, on_unfit=run.reject_think_input)
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
+        if self.cognition.stop.is_set() or run.cancel_requested or (
+            scope is not None and (scope.invalid or scope.body_epoch != p.body_epoch or not p.body_available)
+        ):
+            return Result(ref, None, "CANCELLED")
+        if not run.detail.get("dream_started"):
+            current = cap.dream()
+            if run.think_input_failure and current is not None and current.skill == candidate.skill:
+                return Result(ref, None, run.think_input_failure)
+            return Result(ref, None, "DREAM_NOT_STARTED")
+        if reply is None:
+            return Result(ref, "FAILED", "NO_DREAM_RESULT")
+        source = reply.source
+        mode = "sleep" if sleeping else "rest"
+        if source.ref != ref or candidate.skill.target != f"{mode}:{source.opening_sequence}":
+            return Result(ref, "UNKNOWN", "UNMATCHED_THINK")
+        state = self.cognition.context.state
+        store = state.understanding
+        experience_refs = dict(source.experience_refs)
+        evaluated = reply.evaluated_experience_refs
+        if (type(evaluated) is not tuple or not all(type(alias) is str for alias in evaluated)
+                or len(evaluated) != len(experience_refs) or set(evaluated) != set(experience_refs)
+                or len(experience_refs) != len(source.experience_refs)):
+            return Result(ref, "FAILED", "DREAM_REJECTED")
+        # Only the actual submitted envelope's typed evidence can be marked
+        # reviewed. Preserve direct original source references in the resulting
+        # Understanding; these are historical, not current action authority.
+        experiences = tuple(experience_refs[alias] for alias in evaluated)
+        provenance = dict(session_id=ref.session_id, run_id=ref.run_id, request_id=ref.request_id,
+                          opening_sequence=source.opening_sequence, input_sequence=source.input_sequence)
+        if experiences:
+            provenance["experience_ids"] = [item.record_id for item in experiences]
+        prior_entries, prior_revision = store.entries, store.revision
+        try:
+            changes = store.apply_dream(
+                source.revision, source.presented_ids, reply.evaluated_ids, reply.changes, provenance,
+            )
+            if experiences and not cap.memory.review_dream_experiences(
+                    experiences, p.session_id, state.dream_review_generation):
+                raise ValueError("DREAM evidence no longer eligible")
+        except (ValueError, sqlite3.Error):
+            # A failed evidence update cannot leave an unbound new understanding.
+            store.entries, store.revision = prior_entries, prior_revision
+            return Result(ref, "FAILED", "DREAM_REJECTED")
+        run.detail["dream_evaluated_ids"] = sorted(reply.evaluated_ids)
+        if experiences:
+            run.detail["dream_reviewed_experience_ids"] = provenance["experience_ids"]
+        if changes:
+            run.detail["understanding_changes"] = changes
+        return Result(ref, "SUCCESS", "DREAM_REVIEWED" if changes else "DREAM_UNCHANGED")
+
+    async def _question(self, run, candidate):
+        ref = run.ref
+        if self.cognition.stop.is_set() or run.cancel_requested:
+            return Result(ref, None, "CANCELLED")
+        reply = await self.cognition.question(
+            candidate, ref, on_admit=lambda: run.detail.update(think_admitted=True),
+            binding=run.question, on_unfit=run.reject_think_input,
+        )
+        if self.cognition.stop.is_set() or run.cancel_requested:
+            return Result(ref, None, "CANCELLED")
+        cap = self.capability
+        binding = run.question
+        goal = cap.bound_question_goal(candidate, binding)
+        historical_reason = None
+        if goal is None:
+            reason = cap.question_invalidation(binding) if binding is not None else None
+            if (binding is None or binding.hard_revoked or (reason or "").startswith("HARD_")
+                    or not run.detail.get("think_admitted")):
+                return Result(ref, None, "STALE_QUESTION")
+            historical_reason = binding.historical_reason or reason
+            if historical_reason is None:
+                return Result(ref, None, "STALE_QUESTION")
+            goal = binding.goal
+        if reply is None:
+            if run.think_input_failure and not run.detail.get("think_admitted"):
+                return Result(ref, None, run.think_input_failure)
+            return Result(ref, "FAILED", "NO_QUESTION_RESULT")
+        source = reply.source
+        goal = goal if candidate.goal_id in INTRINSIC_QUESTION_GOALS else None
+        if (
+            source.ref != ref or source.goal_id != candidate.goal_id
+            or source.opening_sequence != candidate.question_opening
+            or not source.opening_sequence <= source.input_sequence <= cap.perception.body_sequence
+            or source.depth is not candidate.question_depth
+            or source.missing_target != candidate.missing_target
+            or len(reply.hypotheses) > source.depth.max_hypotheses
+            or source.observed_nearby_kind != (goal.observed_kind if goal else None)
+            or source.observed_environment != (goal.observed_feature if goal else None)
+            or source.observed_block != (goal.observed_block if goal else None)
+            or source.observed_change != (goal.observed_change if goal else None)
+            or source.observed_look != (goal.observed_look if goal else None)
+            or source.review != (goal.review if goal else None)
+        ):
+            return Result(ref, "UNKNOWN", "UNMATCHED_THINK")
+        try:
+            if historical_reason is not None:
+                # The admitted source is valid history, but no current action,
+                # verification or standing knowledge may be created from it.
+                plain = replace(reply, check=None, block_prediction=None, body_prediction=None,
+                                action_prediction=None, next_goal=None, changes=(), delta_status="NONE",
+                                knowledge_id=None, material_proposal=None, classification_status="NONE")
+                run.detail["question_id"] = cap.memory.register_question(plain, historical_reason=historical_reason)
+            else:
+                run.detail["question_id"] = cap.memory.register_question(reply)
+        except (sqlite3.Error, ValueError):
+            return Result(ref, "FAILED", "QUESTION_REGISTRATION_REJECTED")
+        run.detail["question_goal"] = source.goal_id
+        if historical_reason is not None:
+            run.detail["historical_context"] = historical_reason
+            return Result(ref, "SUCCESS", "QUESTION_HISTORICAL")
+        self._apply_question_understanding(run, reply)
+        run.detail["classification_update"] = reply.classification_status
+        if reply.classification_status == "PROPOSED":
+            try:
+                update = self.capability.memory.accept_material_classification(
+                    source.material_offer, reply.material_proposal, self._experience_scope(),
+                    mode=reply.classification_mode,
+                )
+            except sqlite3.Error:
+                update = "REJECTED"
+            run.detail["classification_update"] = update
+        if reply.long_goal is not None:
+            # The admitted prompt may be valid historical evidence but must
+            # not stimulate Goals under a different currently observed scope.
+            run.detail["long_goal_status"] = (
+                "OFFERED" if source.long_goal_scope is not None
+                and source.long_goal_scope == cap.long_goal_scope()
+                and self.capability.offer_long_goal(reply) else "STALE_OR_INAPPLICABLE"
+            )
+        elif reply.next_goal is not None:
+            run.detail["next_goal_status"] = (
+                "OFFERED" if self.capability.offer_requirement(reply) else "STALE_OR_INAPPLICABLE"
+            )
+        elif reply.action_prediction is not None:
+            run.detail["experiment_status"] = (
+                "OFFERED" if self.capability.offer_action_experiment(reply) else "STALE_OR_INAPPLICABLE"
+            )
+        elif self.capability.offer_inspection(reply):
+            run.detail["inspection_offered"] = True
+        return Result(ref, "SUCCESS", "QUESTION_REGISTERED")
+
+    def _apply_question_understanding(self, run, reply):
+        run.detail["understanding_update"] = reply.delta_status
+        if reply.delta_status != "PROPOSED":
+            return
+        source, ref = reply.source, run.ref
+        cap = self.capability
+        frame = cap.perception.body_frame
+        scope = self._experience_scope()
+        subjects = cap.action_recall_subjects()
+        try:
+            # The final (possibly compact-rebuilt) request owns all references.
+            if (reply.knowledge_id not in source.knowledge_refs or scope is None or frame is None
+                    or (not (subjects and cap.memory.action_verification_knowledge(reply.knowledge_id, scope, subjects))
+                        and cap.memory.verification_knowledge(reply.knowledge_id, scope,
+                                                             frame.observed_objects) is None)):
+                raise ValueError("verification unavailable")
+            changes = self.cognition.context.state.understanding.apply_question(
+                source.revision, source.presented_ids, reply.changes,
+                dict(session_id=ref.session_id, run_id=ref.run_id, request_id=ref.request_id,
+                     opening_sequence=source.opening_sequence, input_sequence=source.input_sequence,
+                     knowledge_id=reply.knowledge_id),
+            )
+        except (ValueError, sqlite3.Error):
+            run.detail["understanding_update"] = "REJECTED"
+        else:
+            run.detail["understanding_update"] = "APPLIED" if changes else "UNCHANGED"
+            if changes:
+                run.detail["understanding_changes"] = changes
+
+    async def _imagine(self, run, candidate):
+        ref = run.ref
+        if self.cognition.stop.is_set() or run.cancel_requested:
+            return Result(ref, None, "CANCELLED")
+        reply = await self.cognition.imagine(
+            candidate, ref, on_admit=lambda: run.detail.update(think_admitted=True),
+            on_unfit=run.reject_think_input,
+        )
+        if self.cognition.stop.is_set() or run.cancel_requested:
+            return Result(ref, None, "CANCELLED")
+        if self.cognition.context.current_imagine(candidate) is None:
+            return Result(ref, None, "STALE_IMAGINE")
+        if reply is None:
+            if run.think_input_failure and not run.detail.get("think_admitted"):
+                return Result(ref, None, run.think_input_failure)
+            return Result(ref, "FAILED", "NO_IMAGINE_RESULT")
+        source, goal = reply.source, self.capability.goals[candidate.goal_id]
+        if (
+            not isinstance(source, ImagineInput) or source.ref != ref or source.goal_id != goal.goal_id
+            or source.opening_sequence != goal.sequence or source.landmark != goal.idle_landmark
+            or not source.opening_sequence <= source.input_sequence <= self.capability.perception.body_sequence
+            or reply.check is not None or len(reply.hypotheses) > IMAGINE_MAX_HYPOTHESES
+            or any(item.status != "UNTESTED" for item in reply.hypotheses)
+        ):
+            return Result(ref, "UNKNOWN", "UNMATCHED_THINK")
+        try:
+            run.detail["question_id"] = self.capability.memory.register_question(reply)
+        except sqlite3.Error:
+            return Result(ref, "FAILED", "IMAGINE_REGISTRATION_REJECTED")
+        return Result(ref, "SUCCESS", "IMAGINE_REGISTERED")
 
     def _apply_understanding(self, run, reply):
         run.detail["understanding_update"] = reply.delta_status
@@ -479,7 +1799,26 @@ class Execution:
         p = self.capability.perception
         return Ref(p.self_id, p.session_id, run_id or str(uuid4()), str(uuid4()))
 
+    def _observe_question_runs(self, frame):
+        if frame.damage is None and frame is not self.capability.perception.body_frame:
+            return  # Speech-only input isn't a new body sample; damage is independent.
+        for run in self.runs.values():
+            binding = run.question
+            # A later frame cannot repair an actual loss of this Run's evidence.
+            if binding is not None:
+                reason = ("HARD_CONTEXT_CHANGED" if frame.damage is not None else
+                          self.capability.question_invalidation(binding))
+                if reason is not None:
+                    binding.revoked = True
+                    if reason.startswith("HARD_"):
+                        binding.hard_revoked = True
+                    elif binding.historical_reason is None:
+                        binding.historical_reason = reason
+
     async def serve(self, stop):
+        retry = None
+        p = self.capability.perception
+        release_frames = p.subscribe_frames(self._observe_question_runs)
         try:
             async with asyncio.TaskGroup() as tasks:
                 while not stop.is_set():
@@ -487,37 +1826,106 @@ class Execution:
                     if stop.is_set():
                         break
                     async with self.recognition:
-                        selection = await self.cognition.decide(self.pending)
+                        epoch = p.body_epoch
+                        retry_from = retry[1] if retry is not None and retry[0] == epoch else None
+                        retry = None
+                        selection = await self.cognition.decide(self.pending, retry_from=retry_from)
+                        idle = self.capability.idle_view
+                        presentation = self.cognition.idle_presentation if idle is not None else None
                         if selection is None or stop.is_set():
+                            if idle is not None:
+                                idle.spend(presentation)
+                            if selection is None:
+                                self.cognition.recover_decision(self.pending)
                             continue
                         identifier, candidate = selection
                         if candidate is None:
+                            if idle is not None:
+                                idle.spend(presentation)
                             self.defers += 1
                             continue
                         self.defers = 0
+                        presented_skill = candidate.skill
+                        if candidate.hunt_subject is not None:
+                            candidate = self.current_hunt(candidate) or candidate
+                        elif self.refreshable_move(candidate):
+                            candidate = self.current_move(candidate) or candidate
                         skill = candidate.skill
-                        if not self.available(candidate) or self.cognition.context.blocked(
+                        if self.capability.pause_before_dispatch(candidate):
+                            if idle is not None:
+                                idle.spend(presentation)
+                            trace.emit("execution.not_applied",
+                                       decision_id=self.cognition.latest.get("decision_id"),
+                                       reason="THREAT_PAUSED_BEFORE_DISPATCH", skill=skill.skill_id)
+                            continue
+                        available = self.available(candidate) and not self.cognition.context.blocked(
                             skill.operation
-                        ):
+                        )
+                        if idle is not None:
+                            idle.spend(presentation)
+                        if not available:
+                            trace.emit("execution.not_applied",
+                                       decision_id=self.cognition.latest.get("decision_id"),
+                                       reason="RECHECK_UNAVAILABLE", skill=skill.skill_id)
+                            if (
+                                retry_from is None and epoch == p.body_epoch and p.body_available
+                                and self.cognition.context.has_replacement(candidate)
+                            ):
+                                # Wake only for a live alternative; actual compile rechecks it.
+                                # If there is no replacement, leave any independent wake alone.
+                                retry = (epoch, candidate)
+                                self.pending.set()
                             continue
                         if active_target(self.active(), skill):
+                            trace.emit("execution.not_applied",
+                                       decision_id=self.cognition.latest.get("decision_id"),
+                                       reason="DUPLICATE_ACTIVE_TARGET", skill=skill.skill_id)
                             continue
                         ref = self._ref()
+                        trace.emit("execution.apply", decision_id=self.cognition.latest.get("decision_id"),
+                                   ref=ref, skill=skill.skill_id, operation=skill.operation,
+                                   target=skill.target,
+                                   **({"presented_skill": presented_skill.skill_id,
+                                       "presented_operation": presented_skill.operation,
+                                       "presented_target": presented_skill.target}
+                                      if presented_skill != skill else {}))
                         detail = self._detail(ref, skill, candidate.goal_id, identifier)
+                        if presented_skill != skill:
+                            detail.update(presented_skill=presented_skill.skill_id,
+                                          presented_operation=presented_skill.operation,
+                                          presented_target=presented_skill.target)
                         if candidate.speech is not None:
                             detail["speech_event"] = candidate.speech.speech.sequence
+                        if candidate.question_depth is not None:
+                            detail["question_depth"] = candidate.question_depth.value
+                        if candidate.inspection is not None:
+                            detail["inspection_question_id"] = candidate.inspection.question_id
+                        if candidate.resuming:
+                            detail["resume_goal"] = RESUME_GOAL
                         for kind in ("SELECTED", "RUN_STARTED"):
                             self._record(ref, kind, detail)
                         # Still in recognition: exact applied SELECT, not a later history match.
                         self.cognition.latest["run_id"] = ref.run_id
-                        run = Run(ref, detail, speech=candidate.speech)
+                        run = Run(
+                            ref, detail, speech=candidate.speech,
+                            question=self.capability.bind_question(candidate),
+                        )
                         self.runs[ref.run_id] = run
+                        if idle is not None:
+                            idle.pause()
                         run.task = tasks.create_task(self._execute(run, candidate))
                 for run_id, run in tuple(self.runs.items()):
                     # Cognition already invalidates its wait. A second task cancellation
                     # here would interrupt the single attempt to prove inference stopped.
                     if run.action_started:
+                        drain = getattr(self.action.world, "drain_operation_on_stop", None)
+                        if callable(drain) and drain(run.detail["operation"]):
+                            # The native stop token has already closed admission.
+                            # Keep the receive owner alive for STOP/settlement
+                            # instead of cancelling this bounded physical proof.
+                            continue
                         self.cancel(run_id)
         finally:
+            release_frames()
             for dispose in tuple(self.busy.values()):
                 dispose()

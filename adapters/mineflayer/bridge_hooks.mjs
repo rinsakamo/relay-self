@@ -1,3 +1,5 @@
+import { protectedMob } from './entity_spatial.mjs'
+import { foodItems } from './food_profile.mjs'
 export function attachInventoryUpdateListenerAfterInjection (
   bot,
   listener
@@ -116,38 +118,95 @@ export function entityHurtPayload (entity, source, actorEntityId) {
 
 // Timed control is self-releasing inside the child, including when Python disappears.
 export function createControlPulse (bot, onError, schedule = setTimeout, unschedule = clearTimeout) {
+  const directions = new Set(['forward', 'back', 'left', 'right'])
   let current = null
+
   function stop () {
     const pulse = current
     if (pulse === null) return
     current = null
     unschedule(pulse.timer)
-    for (const key of pulse.slow ? [pulse.control, 'sneak'] : [pulse.control]) {
+    const errors = []
+    // For a steerable pulse, release every key which may still be asserted,
+    // including a write that changed state and then threw. A release fault
+    // must not prevent release of the remaining motion controls.
+    const keys = pulse.steerable
+      ? [...pulse.held].sort((a, b) => (a === 'sneak') - (b === 'sneak'))
+      : pulse.slow ? [pulse.control, 'sneak'] : [pulse.control]
+    for (const key of keys) {
       try {
         bot.setControlState(key, false)
       } catch (error) {
-        onError(error)
+        errors.push(error)
+      } finally {
+        // Mineflayer queues a jump independently of the control flag.
+        if (pulse.steerable && key === 'jump') bot.jumpQueued = false
       }
     }
+    for (const error of errors) onError(error)
   }
-  function start (control, ms, remaining = undefined) {
-    if (current !== null) return false
+
+  function assertControl (pulse, key) {
+    // Record first, so an exception cannot hide a partially applied write.
+    pulse.held.add(key)
+    bot.setControlState(key, true)
+  }
+
+  function start (control, ms, remaining = undefined, steerable = false) {
+    if (current !== null || typeof steerable !== 'boolean') return false
+    if (steerable && (!directions.has(control) || !Number.isFinite(ms) || ms <= 0)) return false
     const slow = remaining !== undefined && approachGait('WALK', remaining, 0.75) === 'SNEAK'
-    const pulse = { control, slow, timer: null }
+    const pulse = { control: steerable ? null : control, slow, steerable, held: new Set(), timer: null }
     current = pulse
     pulse.timer = schedule(() => {
       if (current === pulse) stop()
     }, ms)
+    // Destination steering owns the first checked physical edge. An
+    // accepted route arms the watchdog, not the direction in its proposal.
+    if (steerable) return true
     try {
-      if (slow) bot.setControlState('sneak', true)
-      bot.setControlState(control, true)
+      if (slow) assertControl(pulse, 'sneak')
+      assertControl(pulse, control)
     } catch (error) {
       stop()
       throw error
     }
     return true
   }
-  return { start, stop, active: () => current !== null }
+
+  // Only the native continuous MOVE controller may adjust its admitted pulse.
+  // No new timer, wire authority, or ability to steer a short/legacy pulse.
+  function steer (control, jump = false) {
+    const pulse = current
+    if (!pulse?.steerable || typeof jump !== 'boolean' ||
+        (control === null ? jump : !directions.has(control))) return false
+    const desired = new Set(control === null ? [] : [
+      ...(pulse.slow ? ['sneak'] : []), control, ...(jump ? ['jump'] : [])
+    ])
+    try {
+      // Disable the prior direction before acquiring a replacement. Retain
+      // jump only when requested; callers end the jump pulse on the next tick.
+      for (const key of pulse.held) {
+        if (!desired.has(key) || (key === 'jump' && control !== pulse.control)) {
+          bot.setControlState(key, false)
+          if (key === 'jump') bot.jumpQueued = false
+          pulse.held.delete(key)
+        }
+      }
+      for (const key of desired) if (!pulse.held.has(key)) assertControl(pulse, key)
+      pulse.control = control
+      return true
+    } catch (error) {
+      try {
+        stop()
+      } finally {
+        onError(error)
+      }
+      return false
+    }
+  }
+
+  return { start, stop, steer, active: () => current !== null }
 }
 
 // WB05 DEV policy for a checked target-directed pulse.
@@ -171,6 +230,49 @@ export function sameEntity (binding, entity) {
     binding.uuid === entity.uuid
 }
 
+export function attackableMob (bot, entity) {
+  return !!entity && entity !== bot.entity && entity.id !== bot.entity?.id &&
+    typeof entity.name === 'string' && entity.name.trim() !== '' &&
+    !['unknown', 'entity', 'player'].includes(entity.name) &&
+    ['hostile', 'animal', 'mob', 'passive', 'water_creature'].includes(entity.type) &&
+    entity.isValid !== false && !(Number.isFinite(entity.health) && entity.health <= 0) &&
+    (!bot.registry?.entities || bot.registry.entities[entity.entityType]?.name === entity.name) &&
+    !protectedMob(bot, entity)
+}
+
+export function observedMobs (bot, snapshot, seq, previous = new Map()) {
+  const bindings = new Map()
+  if (snapshot.readiness?.nearby === false) return bindings
+  for (const fact of snapshot.nearby_entities) {
+    const entity = bot.entities?.[fact.id]
+    if (fact.protected || fact.distance > 3 || !attackableMob(bot, entity) ||
+        fact.name !== entity.name || fact.type !== entity.type) continue
+    const since = fact.born_seq ?? seq // absent only on legacy fixture snapshots
+    if (!Number.isSafeInteger(since) || since < 1 || since > seq) continue
+    const prior = previous.get(fact.id)
+    bindings.set(fact.id, sameEntity(prior, entity) && prior.kind === fact.name && prior.type === fact.type &&
+      (fact.born_seq === undefined || since === prior.since) ? prior
+      : Object.freeze({ ...entityBinding(entity, since), kind: fact.name, type: fact.type }))
+  }
+  return bindings
+}
+
+// Positive, published entity observations, not a melee-attack allowlist.
+export function observedDamageSubjects (bot, snapshot, seq, actor, serverBirth) {
+  const subjects = new Map()
+  if (!actor || snapshot.readiness?.nearby !== true) return subjects
+  for (const fact of snapshot.nearby_entities) {
+    const entity = bot.entities?.[fact.id]
+    const birth = fact.born_seq
+    if (!entity || entity === bot.entity || entity.id !== fact.id || entity.isValid === false ||
+        !Number.isSafeInteger(birth) || birth < actor.since || birth > seq ||
+        serverBirth(entity) !== birth || fact.name !== (entity.name ?? null) ||
+        fact.type !== (entity.type ?? null)) continue
+    subjects.set(fact.id, entityBinding(entity, birth))
+  }
+  return subjects
+}
+
 export function observedNpc (bot, snapshot, seq, previous) {
   if (snapshot.readiness?.nearby === false) return null
   const fact = snapshot.nearby_entities.find(e =>
@@ -190,7 +292,7 @@ export function captureProbeWitness (bot, id, snapshot, npc = null, actor = enti
 function sameFood (bot, witness, item) {
   const count = items => items.filter(i => i.name === item).reduce((n, i) => n + i.count, 0)
   const expected = count(witness.inventory)
-  return ['bread', 'apple'].includes(item) && Number.isInteger(expected) &&
+  return foodItems.has(item) && Number.isInteger(expected) &&
     expected > 0 && expected <= 64 && count(bot.inventory.items()) === expected &&
     Number.isInteger(bot.food) && bot.food >= 0 && bot.food < 20 && bot.food === witness.food
 }
@@ -212,12 +314,17 @@ export function admitWitnessedEffect (bot, witness, command, npc = null) {
   if (witness.stage !== 'ready') throw new Error('used_body_witness')
   if (action === 'attack_entity') {
     const target = resolveAttackEntity(bot, command.entity_id)
-    if (!sameEntity(npc, target) || npc !== witness.npc || npc.since !== command.seen_since ||
-        target.name !== 'zombie' || !['hostile', 'mob'].includes(target.type) ||
+    const current = npc instanceof Map ? npc.get(target.id) : npc
+    const captured = witness.npc instanceof Map ? witness.npc.get(target.id) : witness.npc
+    if (!sameEntity(current, target) || current !== captured || current.since !== command.seen_since ||
+        !attackableMob(bot, target) || (current.kind !== undefined && current.kind !== target.name) ||
+        (current.type !== undefined && current.type !== target.type) ||
         !(bot.entity.position.distanceTo(target.position) <= 3)) throw new Error('stale_mob')
+    witness.npc = current
   } else if (action === 'equip_item') {
     if (!sameFood(bot, witness, command.item_name)) throw new Error('stale_food')
-  } else if (action !== 'set_control' || command.pulse_ms !== 200) {
+  } else if (!['craft_oak_planks', 'place_oak_plank', 'equip_head', 'unequip_head', 'equip_armor', 'unequip_armor', 'look_at_observed'].includes(action) &&
+      (action !== 'set_control' || command.pulse_ms !== 200)) {
     throw new Error('unsupported_witnessed_effect')
   }
   witness.stage = action
@@ -246,21 +353,74 @@ export function attachSelfDamage (bot, current, serverBirth, report) {
     bot._client.on('damage_event', packet => {
       const live = current()
       if (!live || live.actor.id !== packet.entityId) return
-      const { actor, npc } = live
-      const cause = packet.sourceCauseId
-      const source = npc && bot.entities?.[npc.id]
-      const bornAt = serverBirth(source)
-      const attributed = Number.isSafeInteger(cause) && cause > 0 &&
-        cause === packet.sourceDirectId && packet.sourcePosition == null &&
-        cause - 1 !== actor.id && npc?.id === cause - 1 && sameEntity(npc, source) &&
-        bornAt !== undefined && npc.since >= bornAt
+      const { actor, npc, subjects } = live
+      const cause = packet.sourceCauseId, direct = packet.sourceDirectId
+      const validId = value => Number.isSafeInteger(value) && value > 0 && value <= 2 ** 31
+      let attributed = null
+      if (sameEntity(actor, bot.entity) && bot.entities?.[actor.id] === bot.entity &&
+          validId(cause) && validId(direct) && cause - 1 !== actor.id &&
+          packet.sourcePosition == null) {
+        const subject = subjects instanceof Map ? subjects.get(cause - 1) : npc
+        const source = bot.entities?.[cause - 1]
+        const born = serverBirth(source)
+        // A separate direct entity must positively exist in the current
+        // received registry. Its ID is not the identity of the causing actor.
+        const directEntity = bot.entities?.[direct - 1]
+        const directBirth = serverBirth(directEntity)
+        const directKnown = direct === cause || (subjects instanceof Map &&
+          direct - 1 !== actor.id && directEntity?.id === direct - 1 &&
+          directEntity.isValid !== false && Number.isSafeInteger(directBirth) &&
+          directBirth >= actor.since)
+        if (subject?.id === cause - 1 && sameEntity(subject, source) && source.isValid !== false &&
+            directKnown && Number.isSafeInteger(born) &&
+            (subjects instanceof Map ? subject.since === born && born >= actor.since
+              : cause === direct && subject.since >= born)) attributed = subject
+      }
       report({
         actor: { entity_id: actor.id, spawn_seq: actor.since },
-        source_entity_id: attributed ? npc.id : null,
-        source_seen_since: attributed ? npc.since : null
+        source_entity_id: attributed?.id ?? null,
+        source_seen_since: attributed?.since ?? null
       })
     })
   })
+}
+
+// A validated shutdown is terminal input, not a job for the effect queue.
+export function queueBridgeCommands (decode, handle, open, shutdown, fail, cancelDig = null, cancelDrop = null, cancelEquipment = null, cancelAgro = null) {
+  let queue = Promise.resolve()
+  let stopped = false
+  const current = () => !stopped && open()
+  return line => {
+    if (!current()) return
+    const command = decode(line)
+    if (command.type === 'shutdown') {
+      stopped = true
+      try {
+        shutdown()
+      } catch (error) {
+        fail(error)
+      }
+      return
+    }
+    const cancel = command.type === 'cancel_dig' ? cancelDig
+      : command.type === 'cancel_drop' ? cancelDrop
+      : command.type === 'cancel_equipment' ? cancelEquipment
+      : command.type === 'cancel_agro' ? cancelAgro : null
+    if (cancel !== null) {
+      // Only request-bound cancellation may pass an awaited effect.
+      try {
+        cancel(command)
+      } catch (error) {
+        fail(error)
+      }
+      return
+    }
+    queue = queue.then(() => {
+      if (current()) return handle(command)
+    }).catch(error => {
+      if (current()) fail(error)
+    })
+  }
 }
 
 // Best effort only. Losing the parent never produces a shutdown ACK or a WAL proof.
@@ -327,18 +487,30 @@ function appliedAbsolutePosition (packet, position) {
 
 // One join/respawn barrier. A full current inventory does not imply a selected
 // hand. A fresh position does not refresh the old body's entity registry.
-export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, onLoss = () => {}, nextSequence = null) {
+export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, onLoss = () => {},
+  nextSequence = null, onOxygenChange = () => {}) {
   // Pin once at the server login. Neither an old bot.entity reference nor
   // a synthetic self entitySpawn can replace this connection's own actor.
   let identity
   let pending = null
   let hand = false
   let entities = new WeakMap()
+  let birthScope = new WeakMap()
+  let bodyFloor = 0
   let wireSpawn = null
+  let oxygenScopeOpen = false
+  let oxygen = null
+  function clearOxygen () {
+    oxygenScopeOpen = false
+    oxygen = null
+  }
   function clear () {
+    clearOxygen()
     wireSpawn = pending = null
     hand = false
     entities = new WeakMap()
+    birthScope = new WeakMap()
+    bodyFloor = 0
   }
   function lost () {
     identity = null
@@ -376,7 +548,29 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
         !Number.isFinite(bot.health) || bot.health <= 0) return
     const returning = pending.returning
     pending = null
+    oxygenScopeOpen = true
     admit(returning)
+  }
+
+  function observeOxygen (packet) {
+    // Mineflayer 4.39.0's named-metadata handler updates the global
+    // oxygenLevel even for other entities. Use the applied own packet only.
+    if (!oxygenScopeOpen || !identity || packet?.entityId !== identity.id || !currentSelf()) return
+    const keys = bot.registry?.entitiesByName?.player?.metadataKeys
+    const key = Array.isArray(keys) ? keys.indexOf('air_supply') : -1
+    if (key < 0 || !Array.isArray(packet.metadata)) return
+    const rows = packet.metadata.filter(row => row?.key === key)
+    if (rows.length === 0) return // Partial metadata: no new air evidence.
+    const ticks = rows[0].value
+    const next = rows.length === 1 && rows[0].type === 'int' && Number.isInteger(ticks) &&
+      ticks >= -2147483648 && ticks <= 2147483647 && bot.entity.metadata?.[key] === ticks
+      ? Math.max(0, ticks) / 15 : null
+    if (next === oxygen) return
+    oxygen = next
+    // Publish only a change of the applied own scoped sample, after updating
+    // the cache. Mineflayer's generic breath event can precede this handler
+    // and can refer to another entity. No unrelated event is needed.
+    onOxygenChange()
   }
 
   // plugin_loader registered its inject_allowed handler first. Check the
@@ -409,6 +603,9 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     bot._client?.on('entity_destroy', packet => {
       if (identity && packet.entityIds?.includes(identity.id)) lost()
     })
+    bot._client?.prependListener('start_configuration', clearOxygen)
+    bot._client?.prependListener('respawn', clearOxygen)
+    bot._client?.on('entity_metadata', observeOxygen)
     bot._client?.on('position', packet => {
       if (!bind()) return
       const pos = bot.entity.position
@@ -434,16 +631,35 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     return seen && seen.id === entity.id && seen.uuid === entity.uuid ? seen : undefined
   }
 
+  function scopedBirth(entity) {
+    const seen = seenEntity(entity)
+    if (seen?.bornAt === undefined) return undefined
+    if (!bodyFloor) return seen
+    if (!birthScope.has(seen)) birthScope.set(seen, Object.freeze({
+      ...seen, bornAt: Math.max(bodyFloor, seen.bornAt)
+    }))
+    return birthScope.get(seen)
+  }
+
   return {
+    admitBody(sequence) {
+      if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error('invalid body birth scope')
+      bodyFloor = sequence
+      birthScope = new WeakMap()
+    },
     ready () {
       if (!bind()) return
       pending.spawned = true
       complete()
     },
     currentSelf,
+    oxygenLevel: () => oxygenScopeOpen && oxygen !== null && currentSelf() ? oxygen : null,
     handKnown: () => hand && currentSelf() && Number.isInteger(bot.quickBarSlot) &&
       bot.quickBarSlot >= 0 && bot.quickBarSlot < 9,
     currentEntity: entity => !!seenEntity(entity),
-    serverBirth: entity => seenEntity(entity)?.bornAt
+    // Use one admitted-body-relative sequence for both approaches and hits.
+    // Unknown stays unknown; the WeakMap key is the exact raw server incarnation.
+    serverBirth: entity => scopedBirth(entity)?.bornAt,
+    serverIncarnation: scopedBirth
   }
 }

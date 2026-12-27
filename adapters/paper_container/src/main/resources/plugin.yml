@@ -1,0 +1,5 @@
+name: RelayContainerReadback
+main: relay.container.ContainerReadback
+version: "1.0"
+api-version: "1.21.8"
+description: Read-only own actor current menu and actual holder proof for isolated Paper

@@ -146,7 +146,7 @@ def test_slot_deadline_is_not_inference_timeout_and_cannot_free_another_owner(ro
             pending = asyncio.Event()
             pending.set()
             assert await cog.decide(pending) is None
-            assert await cog.reply(None, None) is None  # compile never reached
+            assert await cog.reply(None, session.execution._ref()) is None  # compile never reached
             assert not pending.is_set() and cog.slot.locked()
             assert cog.latest["status"] == "INFERENCE" and cog.wait_timeouts == 2
             assert len(backend.requests) == 1 and not backend.requests[0].stop_calls
