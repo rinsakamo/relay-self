@@ -247,7 +247,7 @@ export function parseCommand (raw, mode = undefined, creation = undefined, capab
 
   if (value.type === 'cancel_drop' || (value.type === 'effect' && value.effect === DROP_EFFECT)) {
     const fields = ['type', 'action_id', 'witness']
-    if (value.type === 'effect') fields.push('effect')
+    if (value.type === 'effect') {fields.push('effect'); if(value.target!==undefined) fields.push('target')}
     requireExactKeys('DROP command', value, fields)
     requireProbeRequestId(value.action_id)
     requireProbeRequestId(value.witness)
@@ -301,7 +301,7 @@ export function parseCommand (raw, mode = undefined, creation = undefined, capab
     }
 
     if (equipmentEffects.has(value.effect)) {
-      requireExactKeys('equipment command', value, ['type', 'action_id', 'effect', 'witness'])
+      requireExactKeys('equipment command', value, ['type', 'action_id', 'effect', 'witness', ...(value.target === undefined ? [] : ['target'])])
       requireProbeRequestId(value.witness)
       if (!admitEquipmentCommand(value, equipment)) throw new Error('unconfirmed equipment command')
       return Object.freeze({ ...value })

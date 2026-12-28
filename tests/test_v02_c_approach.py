@@ -177,7 +177,7 @@ def test_actual_runtime_native_channel_and_wal_use_one_ordinary_approach(
             ended, = events(session, "RUN_ENDED")
             assert selected["goal_id"] == APPROACH_GOAL and selected["target"] == child.target
             assert (ended["outcome"], ended["reason"]) == ("SUCCESS", "DESTINATION_ARRIVED")
-            assert session.execution.capability.exploration._approached == {ApproachSubject(37, 2)}
+            assert set(session.execution.capability.exploration._approached) == {ApproachSubject(37, 2)}
             assert journal_runs(journal.path, child) == {selected["run_id"]}
             assert child.sent == ["start", "stop"]
             assert len(backend.decisions) == 1
@@ -217,7 +217,7 @@ def test_vertical_subject_route_through_normal_runtime_and_linked_stop(
             ended, = events(session, "RUN_ENDED")
             assert selected["goal_id"] == APPROACH_GOAL and selected["target"] == child.target
             assert (ended["outcome"], ended["reason"]) == (outcome, reason)
-            assert session.execution.capability.exploration._approached == (
+            assert set(session.execution.capability.exploration._approached) == (
                 {ApproachSubject(37, 2)} if outcome == "SUCCESS" else set()
             )
             assert journal_runs(journal.path, child) == {selected["run_id"]}
@@ -292,3 +292,18 @@ def test_native_before_probe_can_still_withdraw_without_wal_or_start(tmp_path, m
             await asyncio.wait_for(worker, 3)
 
     asyncio.run(scenario())
+
+def test_approach_capacity_keeps_distinct_incarnations_and_same_recent_suppression():
+    cap = capability("MOVE")
+    for seq in range(2, 260):
+        place = replace(SHEEP, seq=seq, subject=ApproachSubject(37, seq))
+        publish(cap, seq, place)
+        option = cap.approach_candidate()
+        assert option is not None
+        cap.completed_approach(option, SimpleNamespace(
+            outcome="SUCCESS", reason="DESTINATION_ARRIVED", evidence={"destination": place.cell},
+        ))
+    assert len(cap.exploration._approached) == 256
+    for seq in range(260, 270):
+        publish(cap, seq, replace(place, seq=seq))
+        assert cap.approach_candidate() is None

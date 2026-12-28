@@ -9,8 +9,10 @@ from relay_v02.classification_profiles import (
     minecraft_food_profile,
     minecraft_materials_profile,
 )
-from relay_v02.observations import LIMITS, valid_value
+from relay_v02.observations import observed_block_name, observed_entity_kind, valid_value
 from relay_v02.perception import State
+
+from .v02_production import carried_totals
 
 GATHER_MODES = ("dig", "acquire", "both")
 _OPERATIONS = {"DIG": "dig", "ACQUIRE": "pickup"}
@@ -19,8 +21,6 @@ _LOGS = frozenset(_PROFILE["logs"])
 _BASE_MATERIALS = _LOGS | frozenset(_PROFILE["collectibles"]) | frozenset(_PROFILE["hoes"])
 _BUILDING = minecraft_building_profile()
 _WALL_DIG = {**_BUILDING['dig'], 'dirt': 'dirt', 'grass_block': 'dirt'}
-_MATERIALS = _BASE_MATERIALS | frozenset(_BUILDING['building']) | frozenset(_WALL_DIG.values())
-_SEED_PLANTS = _PROFILE["seed_plants"]
 TERRAIN_DIG = frozenset(_WALL_DIG)
 _FOODS = frozenset(minecraft_food_profile()["edible"])
 
@@ -35,7 +35,7 @@ class Collection:
         if not (
             valid_value("HostileEntity", self.entity_id) and self.entity_id is not None
             and type(self.born_seq) is int and 0 < self.born_seq < 2**53
-            and type(self.count) is int and 0 < self.count <= LIMITS["Inventory"]
+            and type(self.count) is int and 0 < self.count <= 64
         ):
             raise ValueError("invalid collection evidence")
 
@@ -50,15 +50,12 @@ class GatherObservation:
 
 
 def _count(snapshot, item):
-    slots = [i.slot for i in snapshot.inventory]
-    if not snapshot.hand_ready or len(set(slots)) != len(slots):
-        return None
-    count = sum(i.count for i in snapshot.inventory if i.name == item and 9 <= i.slot <= 44)
-    return count if 0 <= count <= LIMITS["Inventory"] else None
+    stock = carried_totals(snapshot.inventory) if snapshot.hand_ready else None
+    return stock[item] if stock is not None else None
 
 
 def gather_inventory_states(snapshot, existing):
-    """Current carried quantities for the existing pickup vocabulary.
+    """Current carried counts for observed names and legacy stock meters.
 
     A settled pickup can remove the drop from observation; the inventory
     evidence must still be projected on the linked after-frame. This is
@@ -67,13 +64,15 @@ def gather_inventory_states(snapshot, existing):
     projected = {state.subject for state in existing if state.type == "Inventory"}
     bound = snapshot.actor is not None and snapshot.health > 0
     observed = getattr(snapshot, "observed_objects", None)
-    names = _BASE_MATERIALS | _FOODS | {i.name for i in snapshot.inventory if i.name in _MATERIALS}
+    names = _BASE_MATERIALS | _FOODS | {i.name for i in snapshot.inventory if observed_entity_kind(i.name)}
     if observed is not None:
-        names |= {d.item for d in observed.drops if d.item in _MATERIALS}
+        names |= {d.item for d in observed.drops if observed_entity_kind(d.item)}
         names |= {_WALL_DIG[b.block] for b in observed.current_blocks if b.block in _WALL_DIG}
-    # A terminal linked pickup can remove the drop and carry its last item.
+    # One carried projection for every subject in this accepted frame, not
+    # one full inventory scan per possible material or food.
+    stock = carried_totals(snapshot.inventory) if bound and snapshot.hand_ready else None
     for name in sorted(names - projected):
-        yield State("Inventory", _count(snapshot, name) if bound else None, name)
+        yield State("Inventory", stock[name] if stock is not None else None, name)
 
 
 def _target(op, row, key):
@@ -102,7 +101,7 @@ def _pickup_bindings(row):
     return tuple(
         (d.item, _target("ACQUIRE", row, d.key), d.key)
         for d in sorted(objects.drops, key=lambda d: (nearby.get(d.entity_id, 99), d.entity_id))
-        if d.entity_id in nearby and d.item in (_MATERIALS | _FOODS)
+        if d.entity_id in nearby and observed_entity_kind(d.item)
         and _count(snap, d.item) is not None
     )
 
@@ -110,6 +109,15 @@ def _pickup_bindings(row):
 def food_drop_offers(row):
     return tuple((item, target) for item, target, _ in _pickup_bindings(row)
                  if item in _FOODS)
+
+
+def terrain_dig_source(row, cell, kind):
+    """A distinct, positively surveyed adjacent wall, not a material label."""
+    objects = row.snapshot.observed_objects
+    return objects is not None and kind in TERRAIN_DIG and any(
+        (block.x, block.y, block.z) == cell and block.block == kind
+        for block in objects.adjacent_walls
+    )
 
 
 def gather_bindings(operation, row, *, excluded=(), include_food=False):
@@ -123,7 +131,7 @@ def gather_bindings(operation, row, *, excluded=(), include_food=False):
     objects = snap.observed_objects
     if operation == "ACQUIRE":
         return tuple((ref, key, item) for item, ref, key in _pickup_bindings(row)
-                     if ref not in excluded and (include_food or item in _MATERIALS))
+                     if ref not in excluded and (include_food or item not in _FOODS))
     if (snap.actor is None or snap.health <= 0 or not snap.nearby_ready
             or snap.nearby_entities_coverage.truncated or objects is None):
         return ()
@@ -133,15 +141,14 @@ def gather_bindings(operation, row, *, excluded=(), include_food=False):
     # generic grant to collect every kind of block outside ordinary gaze.
     walls = tuple(b for b in objects.adjacent_walls if b.block in TERRAIN_DIG)
     for block in dict.fromkeys((*ordinary, *walls)):
-        product = block.block if block.block in _LOGS else _SEED_PLANTS.get(block.block)
-        if block.block in TERRAIN_DIG:
+        if block in walls:
             # The Body may expose a separate exact normal DIG target on a
             # neighboring wall; no underfoot excavation is permitted.
             if (abs(block.x - int(p.x // 1)) + abs(block.z - int(p.z // 1)) != 1
                     or block.y not in (int(p.y // 1), int(p.y // 1) + 1)):
                 continue
-            product = _WALL_DIG[block.block]
-        if product is None or _count(snap, product) is None:
+        if (not observed_block_name(block.block) or not snap.hand_ready
+                or (block.x == int(p.x // 1) and block.z == int(p.z // 1)) or block.y < int(p.y // 1)):
             continue
         at = (block.x, block.y, block.z)
         if dist((p.x, p.y + 1.6, p.z), tuple(n + 0.5 for n in at)) <= 4:

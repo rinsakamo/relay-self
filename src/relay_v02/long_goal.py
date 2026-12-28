@@ -34,7 +34,7 @@ class LongGoalCondition:
         if (self.kind not in KINDS or not item_name(self.subject)
                 or self.subject in {"unknown", "entity", "player"}
                 or (self.kind == "inventory" and (
-                    type(self.minimum) is not int or not 1 <= self.minimum <= 64 or self.cell is not None))
+                    type(self.minimum) is not int or not 1 <= self.minimum <= 36 * 64 or self.cell is not None))
                 or (self.kind != "inventory" and self.minimum is not None)
                 or (self.kind not in {"inventory", "fixture"} and not valid_cell(self.cell))
                 or (self.cell is not None and not valid_cell(self.cell))

@@ -42,7 +42,8 @@ def test_route_key_only_on_subject_and_preserved_as_exact_wire_fact():
         parse(row)
 
 
-def test_live_body_refusal_returns_exact_before_proof_and_retires_only_unissued_wal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["ROUTE_UNCONFIRMED", "SUBJECT_OBSERVATION_MISSING", "SUBJECT_REPLACED"])
+def test_live_body_refusal_returns_exact_before_proof_and_retires_only_unissued_wal(tmp_path, monkeypatch, reason):
     async def scenario():
         root, journal, child, _ = configured(tmp_path, monkeypatch, "arrival", route_only=True)
         prepare_world_classification(root, "minecraft")
@@ -82,7 +83,7 @@ def test_live_body_refusal_returns_exact_before_proof_and_retires_only_unissued_
             child.seq += 1
             child.inbox.put_nowait(MineflayerEffectResult(
                 "native", child.seq, key, "set_control", "rejected",
-                "move_start_ROUTE_UNCONFIRMED", "NOT_APPLIED",
+                "move_start_" + reason, "NOT_APPLIED",
             ))
 
         monkeypatch.setattr(child, "send_set_control", reject)
@@ -93,7 +94,7 @@ def test_live_body_refusal_returns_exact_before_proof_and_retires_only_unissued_
         try:
             await until(lambda: len(events(session, "RUN_ENDED")) == 1)
             result, = events(session, "RUN_ENDED")
-            assert (result["outcome"], result["reason"]) == (None, "ROUTE_UNCONFIRMED")
+            assert (result["outcome"], result["reason"]) == (None, reason)
             assert result["native_evidence"]["route_key"] == B
             assert result["move_attempt"]["route_key"] == B  # Before, not the prior A.
             assert child.sent == ["start"] and not rows(journal.path) and journal.ready()

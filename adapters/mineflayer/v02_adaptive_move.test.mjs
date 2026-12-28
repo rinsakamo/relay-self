@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import test from 'node:test'
 import { createControlPulse } from './bridge_hooks.mjs'
 import { snapshotFromBot } from './protocol.mjs'
+import { droppedObjects, enrichObservedObjects } from './v02_objects.mjs'
 import { DESTINATION_WALK_MS, observedSteps } from './v02_walk.mjs'
 
 const require = createRequire(import.meta.url)
@@ -658,12 +659,14 @@ for(const height of [2,3]) test('observed same pig safely descends '+height+' to
   assert.equal(f.self.position.y,-height)
 })
 
-test('observed pig floating two blocks under current flat floor is not reached by a guessed descent', () => {
+test('observed pig floating two blocks under current flat floor receives no impossible arrival offer', () => {
   const f=fixture({pig:new Vec3(.5,-2,-9.5)})
-  const r=f.begin('no-landing')
-  assert.notEqual(f.follow(r).status,'ARRIVED')
-  assert.notEqual(f.finish(r).status,'ARRIVED')
-  assert.equal(f.self.position.y,0)
+  const r=f.project()
+  assert.ok(r?.walk.frontiers.length)
+  assert.ok(!r.walk.destination?.subject)
+  assert.ok(!r.walk.approaches?.some(d=>d.subject.entity_id===7))
+  assert.ok(f.sample().nearby_entities.some(e=>e.id===7))
+  assert.equal(f.writes.length,0)
 })
 
 test('fixed chest location with safe descent remains a fixed destination not frontier', () => {
@@ -1544,4 +1547,324 @@ test('MOVE keeps the observed upper block coordinate instead of projecting a log
   const row=f.steps.project(snapshot,3)
   assert.ok(row.walk.fixed_destinations.some(d=>d.kind==='oak_log'&&d.x===0&&d.y===1&&d.z===-8))
   assert.ok(!row.walk.fixed_destinations.some(d=>d.kind==='trunk'||d.kind==='oak_log'&&d.y!==1))
+})
+
+
+// Fixed-seed rough terrain, with a broad observed starting region. Every
+// scenario uses the same pinned movement physics and normal MOVE entry.
+function roughTerrain(i) {
+  let seed=i+1
+  const random=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296)
+  const terrain=new Map()
+  for(let x=-6;x<=6;x++) for(let z=-15;z<=3;z++) {
+    if(z>=-1||z<=-13) continue
+    const t=random()
+    if(t<.15) terrain.set(x+':'+z,'hole')
+    else if(t<.3) terrain.set(x+':'+z,'wall')
+  }
+  const initial=new Vec3(.37+(i%3)*.13,0,.5)
+  const f=fixture({initial,blockMap:p=>{
+    const t=terrain.get(p.x+':'+p.z)
+    return t==='hole'&&p.y===-1?'air':t==='wall'&&(p.y===0||p.y===1)?'stone':undefined
+  }})
+  return {f,initial,terrain}
+}
+
+// Matched baseline case 8: the old continuation picked a grid edge whose
+// actual sweep lacked support and released the entire MOVE.
+test('actual first-edge proof and safe braking recover rough-terrain detour', () => {
+  const {f,initial,terrain}=roughTerrain(8)
+  const run=f.begin('rough',true)
+  assert.equal(f.follow(run).status,'ARRIVED')
+  assert.equal(f.finish(run).status,'ARRIVED')
+  assert.ok(f.trajectory.every(([x,y,z])=>y===0&&Math.hypot(x-initial.x,z-initial.z)<=16+1e-9))
+  assert.ok(f.trajectory.every(([x,,z])=>terrain.get(Math.floor(x)+':'+Math.floor(z))!=='hole'))
+})
+
+test('bounded local planning and actual idle controls have distinct causes', () => {
+  const {f}=roughTerrain(0)
+  const run=f.begin('no-plan',true)
+  const stopped=f.follow(run)
+  assert.equal(stopped.status,'NO_PROGRESS')
+  assert.equal(stopped.cause,'PLAN_NO_PROGRESS')
+  assert.equal(f.finish(run).cause,'PLAN_NO_PROGRESS')
+  // A matched stationary-controller fixture exercises the existing progress
+  // watchdog without an artificial change to the route.
+  const stalled=fixture()
+  const start=stalled.self.position.clone()
+  const held=stalled.begin('no-motion',true)
+  const result=stalled.follow(held,()=> {
+    stalled.self.position=start.clone()
+    stalled.self.velocity=new Vec3(0,-.0784,0)
+  })
+  assert.equal(result.status,'NO_PROGRESS')
+  assert.equal(result.cause,'CONTROL_NO_PROGRESS')
+  assert.equal(stalled.finish(held).cause,'CONTROL_NO_PROGRESS')
+})
+
+test('selected subject distinguishes current identity from a temporarily absent or ineligible approach', () => {
+  const cases = [
+    ['SUBJECT_ALREADY_REACHED', f => {f.foreign.position = new Vec3(.5,0,-1.5)}],
+    ['ROUTE_BLOCKED', f => {f.foreign.position = new Vec3(.5,2,-9.5)}],
+    ['SUBJECT_OBSERVATION_MISSING', f => {f.foreign.position = new Vec3(.5,0,-17.5)}],
+    ['SUBJECT_REPLACED', f => {f.bot.entities[7]={...f.foreign,birth:{bornAt:4},uuid:'new-pig'}}],
+    ['SUBJECT_MISSING', f => {delete f.bot.entities[7]}],
+    ['SUBJECT_INELIGIBLE', f => {f.foreign.tamed=true}]
+  ]
+  for(const [reason,change] of cases) {
+    const f=fixture({pig:new Vec3(.5,0,-9.5)})
+    const row=f.project()
+    const before={id:'classify:before',footing:f.project('classify:before')}
+    const command={witness:before.id,action_id:'classify:start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+    change(f)
+    assert.equal(f.steps.admit(f.sample(),before,command),false,reason)
+    assert.equal(f.steps.admissionFailure(),reason)
+    assert.equal(f.writes.length,0)
+  }
+})
+
+test('same incarnation moving after before-probe is re-bound from coherent latest observation', () => {
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  const row=f.project()
+  const before={id:'live:before',footing:f.project('live:before')}
+  const command={witness:before.id,action_id:'live:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+  f.foreign.position=new Vec3(4.5,0,-8.5)
+  assert.equal(f.steps.admit(f.sample(),before,command),true)
+  assert.equal(f.pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  const run={row,target:command.destination,id:'live'}
+  assert.equal(f.follow(run).status,'ARRIVED')
+  assert.equal(f.finish(run).subject.entity_id,7)
+})
+
+test('current subject without a current first-edge proof is a route refusal, not subject loss', () => {
+  let closed=false
+  const f=fixture({pig:new Vec3(.5,0,-9.5),
+    blockMap:p=>p.y===-1?'grass_block':closed&&(p.x!==0||p.z!==0)&&p.y>=0&&p.y<3?'stone':'air'})
+  const row=f.project()
+  const before={id:'route:before',footing:f.project('route:before')}
+  const command={witness:before.id,action_id:'route:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+  closed=true
+  assert.equal(f.steps.admit(f.sample(),before,command),false)
+  assert.match(f.steps.admissionFailure(),/^ROUTE_(BLOCKED|UNKNOWN|UNCONFIRMED)$/)
+  assert.ok(f.sample().nearby_entities.some(row=>row.id===7))
+  assert.equal(f.writes.length,0)
+  assert.equal(f.steps.retireUnissued(before,command),true)
+  for(let i=0;i<8;i++){
+    f.foreign.position.x=.5+i*.02
+    assert.ok(!f.project()?.walk.approaches?.some(d=>d.subject.entity_id===7))
+  }
+  closed=false
+  assert.ok(f.project().walk.approaches.some(d=>d.subject.entity_id===7&&d.subject.born_seq===1))
+})
+
+test('coordinate mismatch in the current observation cannot be repaired with unaudited registry position', () => {
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  const row=f.project()
+  const before={id:'mismatch:before',footing:f.project('mismatch:before')}
+  const command={witness:before.id,action_id:'mismatch:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+  const snapshot=f.sample()
+  f.foreign.position=new Vec3(4.5,0,-8.5)
+  assert.equal(f.steps.admit(snapshot,before,command),false)
+  assert.equal(f.steps.admissionFailure(),'SUBJECT_OBSERVATION_CHANGED')
+  assert.equal(f.writes.length,0)
+})
+
+test('legacy primary cannot retain an approach withdrawn by the current subject qualification', () => {
+  const f=fixture({pig:new Vec3(.5,0,-9.5)})
+  const row=f.project()
+  assert.ok(row.walk.destination?.subject)
+  for(let i=0;i<20;i++){
+    f.foreign.position=new Vec3(.5+i*.01,2,-9.5)
+    const next=f.project('height')
+    assert.ok(next.walk.frontiers.length)
+    assert.ok(!next.walk.destination?.subject)
+    assert.ok(!next.walk.approaches?.some(d=>d.subject.entity_id===7))
+  }
+  f.foreign.position=new Vec3(.5,0,-9.5)
+  const restored=f.project('restore')
+  assert.ok(restored.walk.approaches.some(d=>d.subject.entity_id===7&&d.subject.born_seq===1))
+})
+
+test('dropped item stays a recognised subject while current approach eligibility changes', () => {
+  const f=fixture({food:new Vec3(.5,0,-8.5)})
+  const row=f.project()
+  assert.ok(row.walk.approaches.some(d=>d.kind==='item'&&d.subject.entity_id===7))
+  const before={id:'drop:before',footing:f.project('drop:before')}
+  const command={witness:before.id,action_id:'drop:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+  f.foreign.position=new Vec3(.5,0,.15) // same item now already in pickup reach
+  const current=f.sample()
+  assert.ok(current.nearby_entities.some(e=>e.id===7&&e.name==='item'))
+  assert.equal(f.steps.admit(current,before,command),false)
+  assert.equal(f.steps.admissionFailure(),'SUBJECT_ALREADY_REACHED')
+  assert.equal(f.writes.length,0)
+  for(let i=0;i<20;i++) {
+    const next=f.project('drop-near')
+    assert.ok(next.walk.frontiers.length)
+    assert.ok(!next.walk.approaches?.some(d=>d.subject.entity_id===7))
+    assert.ok(next.walk.destination?.subject?.entity_id!==7)
+  }
+  f.foreign.position=new Vec3(.5,0,-8.3)
+  assert.ok(f.project('drop-restored').walk.approaches.some(d=>d.kind==='item'&&d.subject.entity_id===7&&d.subject.born_seq===1))
+})
+
+test('same dropped stack on a fresh coherent pose can start, but stale observation cannot', () => {
+  const f=fixture({food:new Vec3(.5,0,-8.5)})
+  const row=f.project()
+  const before={id:'drop-shift:before',footing:f.project('drop-shift:before')}
+  const command={witness:before.id,action_id:'drop-shift:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+  const stale=f.sample()
+  f.foreign.position=new Vec3(.5,0,-8.28)
+  assert.equal(f.steps.admit(stale,before,command),false)
+  assert.equal(f.steps.admissionFailure(),'SUBJECT_OBSERVATION_CHANGED')
+  assert.equal(f.writes.length,0)
+  assert.equal(f.steps.admit(f.sample(),before,command),true)
+  assert.equal(f.pulse.start(command.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  const run={row,target:command.destination,id:'drop-shift'}
+  assert.equal(f.follow(run).status,'ARRIVED')
+  assert.equal(f.finish(run).subject.entity_id,7)
+})
+
+test('a fresh obstruction at rest chooses a different verified edge before any thrust', () => {
+  let closed=false
+  const f=fixture({blockMap:p=>closed&&p.x===0&&p.z===-1&&(p.y===0||p.y===1)?'stone':undefined})
+  const run=f.begin('fresh-at-rest',true)
+  closed=true
+  assert.equal(f.follow(run).status,'ARRIVED')
+  assert.equal(f.finish(run).status,'ARRIVED')
+  assert.ok(f.trajectory.some(([x,,z])=>Math.floor(x)!==0&&Math.floor(z)===-1))
+  assert.ok(f.trajectory.every(([x,y,z])=>!(Math.floor(x)===0&&Math.floor(z)===-1)&&y===0))
+})
+
+
+// Actual support, not target elevation, qualifies a multi-rise destination.
+const multiRise=p=>{
+  if(p.y===-1)return 'grass_block'
+  if(Math.abs(p.x)>4)return undefined
+  const height=p.z<=-8?2:p.z<=-4?1:0
+  return p.y>=0&&p.y<height?'stone':undefined
+}
+for(const kind of ['pig','item','chest','home']) test('two verified rises qualify and reach '+kind,()=>{
+  const opts=kind==='pig'?{pig:new Vec3(.5,2,-12.5)}:
+    kind==='item'?{food:new Vec3(.5,2,-12.5)}:
+    kind==='chest'?{chest:new Vec3(0,2,-12)}:{home:()=>({x:0,y:2,z:-12})}
+  const f=fixture({...opts,blockMap:multiRise})
+  const row=f.project()
+  const d=kind==='pig'||kind==='item'?row.walk.approaches?.find(d=>d.subject.entity_id===7):
+    row.walk.fixed_destinations?.find(d=>d.kind===kind)
+  assert.ok(d,'missing qualified '+kind)
+  assert.equal(d.y,2)
+  const target=d.subject?'subject:7:1':key(d)
+  const id='stairs-'+kind
+  const before={id:id+':before',footing:f.project(id+':before')}
+  const cmd={witness:before.id,action_id:id+':start',step_seq:row.source_seq,pulse_ms:200,state:true,
+    remaining:1,control:row.walk.control,destination:target}
+  assert.equal(f.steps.admit(f.sample(),before,cmd),true)
+  assert.equal(f.pulse.start(cmd.control,DESTINATION_WALK_MS,1,true),true)
+  assert.equal(f.pulse.steer(null),true)
+  const run={row,target,id}
+  assert.equal(f.follow(run).status,'ARRIVED')
+  assert.equal(f.finish(run).status,'ARRIVED')
+  assert.equal(f.self.position.y,2)
+  assert.equal(f.writes.filter(w=>w.k==='jump'&&w.v).length,2)
+})
+test('known unqualified elevation reopens on current physical stair evidence, not target identity change',()=>{
+  let ready=false
+  const f=fixture({pig:new Vec3(.5,2,-12.5),blockMap:p=>ready?multiRise(p):undefined})
+  const a=f.project()
+  assert.ok(!a.walk.approaches?.length)
+  assert.ok(f.sample().nearby_entities.some(e=>e.id===7))
+  ready=true
+  const b=f.project('stair-present')
+  assert.ok(b.walk.approaches.some(d=>d.subject.entity_id===7&&d.subject.born_seq===1&&d.y===2))
+  assert.equal(f.writes.length,0)
+})
+test('unread elevated destination is not declared impossible or physically arrived',()=>{
+  const f=fixture({pig:new Vec3(.5,2,-12.5),blockMap:multiRise,columns:p=>p.z>=-7})
+  const r=f.begin('unread-upper',false,'subject:7:1')
+  const status=f.follow(r)
+  assert.notEqual(status.status,'ARRIVED')
+  assert.notEqual(f.finish(r).status,'ARRIVED')
+  assert.ok(f.self.position.y<2)
+})
+
+// A deliberately crowded current Native frame tests the selection boundary;
+// invalid candidates must not consume the fixed offer cap. The protocol's
+// normal nearby+LOOK sample below also exercises the same bounded input.
+test('seven unqualified fixed targets cannot consume slots before a current far target',()=>{
+  const blocked=[[0,-2],[2,0],[-2,0],[0,2],[2,2],[-2,2],[2,-2]].map(([x,z])=>({x,y:1,z,block:'stone'}))
+  const usable={x:0,y:0,z:-8,block:'chest'}
+  const f=fixture({chest:new Vec3(usable.x,usable.y,usable.z),blockMap:p=>
+    blocked.some(b=>b.x===p.x&&b.y===p.y&&b.z===p.z)?'stone':undefined})
+  const snapshot={...f.sample(),observed_objects:{level:'overworld',epoch:1,blocks:[...blocked,usable],drops:[]}}
+  const row=f.steps.project(snapshot,3)
+  assert.ok(row.walk.fixed_destinations.some(d=>d.kind==='chest'&&d.z===-8))
+  assert.ok(row.walk.fixed_destinations.length<=8)
+})
+test('bounded nearby and LOOK candidates share qualified fixed slots',()=>{
+  const local=[{x:0,y:1,z:-2,block:'stone'},{x:2,y:1,z:-1,block:'dirt'},{x:-2,y:1,z:-1,block:'sandstone'}]
+  const distant=[-6,-7,-8,-9].map(z=>({x:0,y:1,z,block:'stone',kind:'block'}))
+  const usable={x:0,y:0,z:-11,block:'chest',kind:'chest'}
+  const f=fixture({chest:new Vec3(0,0,-11),blockMap:p=>
+    [...local,...distant].find(b=>b.x===p.x&&b.y===p.y&&b.z===p.z)?.block})
+  const snapshot={...f.sample(),observed_objects:{level:'overworld',epoch:1,blocks:local,drops:[]},
+    look_focus:{level:'overworld',epoch:1,yaw:0,sample:{witness:'crowd:before',entities:[],terrain:[...distant,usable]}}}
+  const row=f.steps.project(snapshot,3,'crowd:after:0')
+  assert.ok(row.walk.fixed_destinations.some(d=>d.kind==='chest'&&d.z===-11&&d.source==='look'))
+  assert.ok(row.walk.fixed_destinations.length<=8)
+})
+
+
+test('primary and independent fixed offers use the same full spatial observation range',()=>{
+  // Deliberately inject an out-of-range block cue: geometry is locally
+  // traversable, but horizontal range alone must not authorize a target.
+  const point={x:0,y:8,z:-15,block:'chest'}
+  const f=fixture({chest:new Vec3(point.x,point.y,point.z),blockMap:p=>{
+    const h=Math.max(0,Math.min(8,Math.floor((-p.z+1)/2)))
+    return p.y>=-1&&p.y<h?'grass_block':undefined
+  }})
+  const snapshot={...f.sample(),observed_objects:{level:'overworld',epoch:1,blocks:[point],drops:[]}}
+  const row=f.steps.project(snapshot,3)
+  assert.ok(row?.walk.frontiers.length)
+  assert.ok(!row.walk.destination)
+  assert.ok(!row.walk.fixed_destinations?.length)
+})
+
+// Real START input used to be a bare snapshot even when the emitted before
+// probe contained a positively observed drop. Reproduce that exact boundary.
+test('bare START vs canonical sampled subject: 31 same-birth drop requests and true losses', () => {
+  for (let i=0;i<31;i++) {
+    const f=fixture({food:new Vec3(.5,0,-8.5+(i>=28?.0125:0))})
+    const row=f.project()
+    const before={id:'sample:before',footing:f.project('sample:before')}
+    const command={witness:before.id,action_id:'sample:start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,remaining:1,control:row.walk.control,destination:'subject:7:1'}
+    const raw=f.sample();delete raw.observed_objects
+    assert.equal(f.steps.admit(raw,before,command),false)
+    assert.equal(f.steps.admissionFailure(),'SUBJECT_OBSERVATION_MISSING')
+    const slot=registry.supportFeature('metadataIxOfItem'), metadata={}
+    f.foreign.metadata={[slot]:metadata}
+    f.foreign.getDroppedItem=()=>({name:'porkchop',count:1,type:registry.itemsByName.porkchop.id})
+    const observer=droppedObjects(f.bot,e=>e.birth)
+    observer.appliedMetadata({entityId:7,metadata:[{key:slot,type:'item_stack',value:metadata}]})
+    const resample=()=>{const snapshot=f.sample();delete snapshot.observed_objects;return enrichObservedObjects(snapshot,observer,row.source_seq+1,'overworld',1)}
+    if(i===0){
+      const entity=f.bot.entities[7];delete f.bot.entities[7]
+      const absent={...raw,nearby_entities:raw.nearby_entities.filter(e=>e.id!==7),
+        nearby_entities_coverage:{...raw.nearby_entities_coverage,candidate_count:0}}
+      enrichObservedObjects(absent,observer,row.source_seq+1,'overworld',1)
+      assert.equal(f.steps.admit(absent,before,command),false)
+      assert.equal(f.steps.admissionFailure(),'SUBJECT_MISSING')
+      f.bot.entities[7]=entity
+    }
+    assert.equal(f.steps.admit(resample(),before,command),true)
+    assert.equal(f.writes.length,0) // Admission alone never actuates.
+  }
 })

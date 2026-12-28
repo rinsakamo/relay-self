@@ -24,9 +24,10 @@ from adapters.mineflayer.python_protocol import (
     MineflayerSelfDamage,
 )
 from adapters.mineflayer.v02_body_epoch import BodyObservationFence, BodyPhase
+from adapters.mineflayer.v02_production import carried_totals
 from adapters.mineflayer.v02_return import known_daylight
 from relay_v02.classification_profiles import minecraft_food_profile
-from relay_v02.observations import LIMITS
+from relay_v02.observations import WATER_ESCAPE_STATUS
 from relay_v02.perception import Frame, State
 from relay_v02.plugins import BodyTransportLost, PaperUnavailable, Receipt, Ref
 
@@ -52,13 +53,10 @@ def _meters(snapshot):
         yield State("BodyInWater", None if water.in_water is None else int(water.in_water))
         yield State("WaterGrounded", None if water.grounded is None else int(water.grounded))
         yield State("WaterEscape", {"surface": 1, "shore": 2}.get(water.escape))
-    slots = {item.slot for item in snapshot.inventory}
+        yield State("WaterEscapeStatus", WATER_ESCAPE_STATUS.get(water.escape_status))
+    stock = carried_totals(snapshot.inventory)
     for name in _FOODS:
-        if len(slots) != len(snapshot.inventory):
-            yield State("Inventory", None, name)
-            continue
-        count = sum(item.count for item in snapshot.inventory if item.name == name)
-        yield State("Inventory", count if count <= LIMITS["Inventory"] else None, name)
+        yield State("Inventory", stock[name] if stock is not None else None, name)
 
 
 class MineflayerObservationBody:

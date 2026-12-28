@@ -163,9 +163,9 @@ class Backend(MockBackend):
                 self.first_dispatched.set()
                 if self.hold:
                     await self.release.wait()
-            result={"question":"何が必要条件だろうか？","hypotheses":[]}
+            result={"intent":{"kind":"REFLECT"},"question":"何が必要条件だろうか？","hypotheses":[]}
             if len(self.questions)==1 and refs and not self.no_alias:
-                result["next_goal_ref"]="unpresented" if self.invented else next(iter(refs))
+                result["intent"]={"kind":"NEXT_GOAL","ref":"unpresented" if self.invented else next(iter(refs))}
             return json.dumps({"result":result},ensure_ascii=False)
         return MockInference(asyncio.create_task(run()))
 
@@ -193,7 +193,9 @@ def test_normal_runtime_requirement_picked_and_completed(tmp_path,spec):
             assert view=={"basis":body.rule.rule_id,"product":body.product,"operation":body.rule.operation,
                           "requires":{"item":body.ingredient,"at_least":body.minimum},
                           "observed":spec[3],"missing":body.minimum-spec[3]}
-            assert schema["properties"]["result"]["properties"]["next_goal_ref"]["anyOf"][1]["enum"]==[alias]
+            choice = next(row for row in schema["properties"]["result"]["properties"]["intent"]["anyOf"]
+                          if row["properties"]["kind"]["const"] == "NEXT_GOAL")
+            assert choice["properties"]["ref"]["enum"] == [alias]
             await until(lambda: sum(e["skill_id"]=="PICKUP" for e in events(s,"RUN_ENDED"))==body.minimum-spec[3])
             await until(lambda: not requirement_goals(s))
             assert body.counts[body.ingredient]==body.minimum

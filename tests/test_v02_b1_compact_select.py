@@ -36,7 +36,8 @@ def observed():
         Sample("SELECT", length, 100 + i * 100, ms)
         for i, (length, ms) in enumerate(zip((487, 975, 2141), (100, 300, 600), strict=True))
     )
-    return Measurements(500, ("A", "B", "C"), (*samples, Sample("THINK", 532, 150, 100)))
+    return Measurements(500, ("A", "B", "C"), (*samples, Sample("THINK", 532, 150, 100),
+                         Sample("QUESTION", 1000, 150, 100)), 500)
 
 
 @pytest.mark.parametrize("seconds,limit", [(0.2, 487), (0.4, 975), (1, 2141)])

@@ -22,6 +22,10 @@ const sameItem=(a,b)=>a?.id===b?.id&&a?.count===b?.count&&a?.plain===b?.plain
 export const menuEffects = new Set(['menu_open','menu_close','menu_withdraw','menu_deposit','menu_craft'])
 const pause = ms => new Promise(resolve => setTimeout(resolve,ms))
 const prefix = r => `${r.local_generation}:${r.generation}:${r.window}`
+// Variant identity is the actual input multiset and output amount. Different
+// geometric encodings of the same consumption are one choice.
+const recipeVariant = r => [r.produced,...Object.entries(r.inputs.reduce((a,p)=>(a[p.id]=(a[p.id]??0)+p.count,a),{})).sort((a,b)=>Number(a[0])-Number(b[0])).flat()].join('-')
+const craftOffer = (r,recipe) => `craft:${prefix(r)}:${r.state}:${recipe.name}${recipe.variant?'~'+recipe.variant:''}`
 const physical = {'menu_open':'open','menu_close':'close','menu_withdraw':'withdraw','menu_deposit':'deposit','menu_craft':'craft'}
 const openRx = /^open:(chest|table|furnace):([a-z0-9_.-]+:[a-z0-9_./-]+)@([1-9][0-9]*):(-?\d+):(-?\d+):(-?\d+)$/
 export function admitMenuCommand(command,enabled) {
@@ -57,7 +61,7 @@ function choices(r,registry,extended=false) {
   // Current registry-backed recipe plus actual slot evidence, never a
   // prefilled-grid item-name special case.
   if(extended)for(const recipe of loadRecipes(r,registry).filter(x=>currentStockIds(r,registry)[x.name]===x.output_id))
-    opts.push(`craft:${prefix(r)}:${r.state}:${recipe.name}`)
+    opts.push(craftOffer(r,recipe))
   return opts.slice(0,64)
 }
 // Exact registered vanilla 3x3 recipes with one-result input quantities.
@@ -100,12 +104,14 @@ function deriveRecipes(r,registry) {
         // Bound offered products by held stack count and legacy stock facts.
         const knownIds=new Set([...observedIds,...out.map(x=>x.output_id)])
         if(!knownIds.has(Number(id))&&knownIds.size>=64)continue
-        out.push({name:item.name,inputs:fields,output_id:Number(id),produced:v.result.count,loaded:true})
-        break
+        const candidate={name:item.name,inputs:fields,output_id:Number(id),produced:v.result.count,loaded:true}
+        if(!out.some(old=>old.name===candidate.name&&recipeVariant(old)===recipeVariant(candidate)))out.push(candidate)
+        if(out.length>=63)break
       }
       if(out.length>=63)break
     }
-    return out
+    return out.map(recipe=>out.filter(other=>other.name===recipe.name).length>1
+      ? {...recipe,variant:recipeVariant(recipe)}:recipe)
   }
   return []
 }
@@ -161,7 +167,7 @@ export function nativeMenu(bot,columns,owner,readback=undefined,extended=false, 
         if(Number.isSafeInteger(b?.stateId)&&b.stateId>=0&&b.stateId<2**31)result.open_states[target]=b.stateId
       }
     }
-    if(extended){result.stock_ids=current||closeOnly?currentStockIds(current??closeOnly,bot.registry,result.proof?.before):null;if(bot.registry.recipes)result.recipe_offers=current?loadRecipes(current,bot.registry).filter(x=>result.offers.some(t=>t===`craft:${prefix(current)}:${current.state}:${x.name}`)):[];result.owned_container=!!current&&owns(current)}
+    if(extended){result.stock_ids=current||closeOnly?currentStockIds(current??closeOnly,bot.registry,result.proof?.before):null;if(bot.registry.recipes)result.recipe_offers=current?loadRecipes(current,bot.registry).filter(x=>result.offers.some(t=>t===craftOffer(current,x))):[];result.owned_container=!!current&&owns(current)}
     return result
   }
   async function fresh(source,current) {
@@ -267,7 +273,7 @@ export function nativeMenu(bot,columns,owner,readback=undefined,extended=false, 
           lease=null;proof={witness:witness.id,effect,target,before,after:null,closed};return
         }
         const slot=effect==='menu_craft'?0:Number(target.split(':')[5])
-        const recipe=effect==='menu_craft'?(extended?loadRecipes(before,bot.registry).find(r=>target.endsWith(':'+r.name)):null):null
+        const recipe=effect==='menu_craft'?(extended?loadRecipes(before,bot.registry).find(r=>target===craftOffer(before,r)):null):null
         if(recipe?.loaded){
           const after=await loadedCraft(before,recipe,current,markDispatched)
           lease=after;proof={witness:witness.id,effect,target,before,after,closed:null,recipe};return

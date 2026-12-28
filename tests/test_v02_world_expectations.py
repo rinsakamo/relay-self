@@ -94,5 +94,25 @@ def test_pending_and_confirmed_sites_have_one_fixed_memory_ceiling():
         near = replace(OAK, x=index)
         assert world.observe(sample(index * 2 + 1, near), 0) is None
         assert world.observe(sample(index * 2 + 2, near, (1, 64, 0)), 0) is None
-    assert world.observe(sample(81, replace(CHEST, x=0)), 0) is not None
-    assert world.observe(sample(82, replace(CHEST, x=39)), 0) is None
+    assert len(world._expected) == 32
+    assert world.observe(sample(81, replace(CHEST, x=0)), 0) is None
+    latest = world.observe(sample(82, replace(CHEST, x=39)), 0)
+    assert latest is not None
+    assert world.observe(sample(83, replace(CHEST, x=39)), 0) is None
+    assert world.matches(latest, sample(83, replace(CHEST, x=39)), 0, 83)
+
+
+def test_mismatch_saturation_needs_two_fresh_vantages_to_relearn():
+    world = WorkingWorld()
+    learn(world)
+    for i in range(64):
+        now = sample(i+3, replace(OAK, block=f"block_{i}"))
+        assert world.observe(now, 0) is not None
+    assert len(world._emitted) == 64
+    last = replace(OAK, block="block_new")
+    assert world.observe(sample(67, last), 0) is None
+    for seq in range(68, 170):
+        assert world.observe(sample(seq, last), 0) is None
+    assert not world._expected and not world._emitted
+    assert world.observe(sample(170, last, (1,64,0)), 0) is None
+    assert world.observe(sample(171, OAK), 0).view()["expected"] == last.block

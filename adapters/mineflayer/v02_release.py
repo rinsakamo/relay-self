@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from math import dist
 
 from relay_v02.perception import State
-from relay_v02.release import valid_drop_slot
+from relay_v02.release import drop_parts, valid_drop_slot
 
 
 @dataclass(frozen=True)
@@ -14,12 +14,15 @@ class DropReadback:
     slot: int
     entity_id: int
     born_seq: int
+    item: str = "dirt"
+    count: int = 1
 
     def __post_init__(self):
         if (
             type(self.witness) is not str
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}:before", self.witness)
             or not valid_drop_slot(self.slot)
+            or drop_parts(f"{self.item}:{self.slot}:{self.count}") is None
             or not all(type(n) is int and 0 < n < 2**53 for n in (self.entity_id, self.born_seq))
         ):
             raise ValueError("invalid DROP readback")
@@ -31,6 +34,7 @@ class DropView:
     epoch: int
     slot: int | None
     readback: DropReadback | None
+    offers: tuple[str, ...] | None = None
 
     def __post_init__(self):
         if (
@@ -38,6 +42,9 @@ class DropView:
             or type(self.epoch) is not int or not 0 < self.epoch < 2**53
             or self.slot is not None and not valid_drop_slot(self.slot)
             or self.readback is not None and type(self.readback) is not DropReadback
+            or self.offers is not None and (type(self.offers) is not tuple or len(self.offers) > 27
+                or any(drop_parts(target) is None or target.count(":") != 2 for target in self.offers)
+                or len({drop_parts(target)[1] for target in self.offers}) != len(self.offers))
         ):
             raise ValueError("invalid DROP view")
 
@@ -64,15 +71,18 @@ def _local_scope(snapshot, *, empty=False):
 
 
 def drop_binding(row, target):
-    if row is None or (view := row.snapshot.release) is None or view.slot is None:
+    if row is None or (view := row.snapshot.release) is None or (parts := drop_parts(target)) is None:
+        return None
+    item, slot, count = parts
+    if view.offers is not None and target not in view.offers or view.offers is None and target != f"dirt:{view.slot}":
         return None
     inventory = _inventory(row.snapshot)
     if (
         _local_scope(row.snapshot, empty=True) and inventory is not None
         and set(inventory) == set(range(9, 45))
-        and inventory.get(view.slot) == ("dirt", 1) and target == f"dirt:{view.slot}"
+        and inventory.get(slot) == (item, count)
     ):
-        return view.scope, row.snapshot.actor, view.slot, inventory, row.snapshot.position
+        return view.scope, row.snapshot.actor, slot, inventory, row.snapshot.position
     return None
 
 
@@ -91,6 +101,15 @@ def same_drop_binding(before, latest, target):
 
 def drop_states(row):
     view = row.snapshot.release
+    if view is not None and view.offers is not None:
+        eligible = tuple(target for target in view.offers if drop_binding(row, target))
+        yield State("DropPressure", int(bool(eligible)))
+        for target in eligible:
+            yield State("DropOffer", drop_parts(target)[2], target)
+        if view.readback is not None:
+            proof = view.readback
+            yield State("DroppedOffer", proof.count, f"{proof.item}:{proof.slot}:{proof.count}")
+        return
     slot = view.slot if view is not None and drop_binding(row, f"dirt:{view.slot}") else None
     proof = view.readback if view is not None else None
     yield State("DropDirtSlot", slot)
@@ -108,12 +127,15 @@ def drop_effect_evidence(target, before, after):
     ):
         return None
     scope, actor, slot, inventory, first = bound
+    item, _, count = drop_parts(target)
+    if (proof.item, proof.count) != (item, count):
+        return None
     objects = after.snapshot.observed_objects
     nearby = after.snapshot.nearby_entities
     if (
         view.scope != scope or after.snapshot.actor != actor or proof.slot != slot
         or objects is None or objects.scope != scope
-        or not any(d.key == (proof.entity_id, proof.born_seq) and d.item == "dirt" for d in objects.drops)
+        or not any(d.key == (proof.entity_id, proof.born_seq) and d.item == item for d in objects.drops)
         or len(nearby) != 1 or nearby[0].entity_id != proof.entity_id
         or nearby[0].name != "item" or nearby[0].distance > 3
     ):
@@ -124,4 +146,4 @@ def drop_effect_evidence(target, before, after):
     expected = {s: value for s, value in inventory.items() if s != slot}
     if _inventory(after.snapshot) != expected:
         return None
-    return dict(slot=slot, item="dirt", count=[1, 0], drop=proof.entity_id, born_seq=proof.born_seq)
+    return dict(slot=slot, item=item, count=[count, 0], drop=proof.entity_id, born_seq=proof.born_seq)

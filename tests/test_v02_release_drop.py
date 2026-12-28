@@ -211,3 +211,63 @@ def test_exact_release_stream_negotiation_refuses_legacy_or_unbound_results():
     assert json.loads(encode_drop("a:drop_dirt", witness="a:before"))["effect"] == "drop_dirt"
     with pytest.raises(MineflayerAdapterProtocolError):
         encode_drop("a:drop_dirt", witness="b:before")
+
+
+def test_generic_drop_actual_runtime_chooses_stack_with_exact_quantity(tmp_path, monkeypatch):
+    root = tmp_path / "self"
+    journal = EffectJournal.create(root / "world.sqlite3", create(root, "fixture", []))
+    target = "cobblestone:9:64"
+
+    class GenericChild(DropChild):
+        async def receive(self):
+            row = await super().receive()
+            if not isinstance(row, MineflayerObservation):
+                return row
+            snap = row.snapshot
+            if not self.attempted:
+                release = DropView(LEVEL, 1, SLOT, None, (target, "dirt:11:1"))
+                items = FULL
+            else:
+                proof = None if snap.release.readback is None else DropReadback(
+                    self.before, 9, 17, self.birth, "cobblestone", 64)
+                release = DropView(LEVEL, 1, None, proof, ())
+                items = tuple(i for i in FULL if i.slot != 9)
+            objects = snap.observed_objects
+            if objects is not None:
+                objects = replace(objects, drops=(ObservedDrop(17, self.birth, "cobblestone"),))
+            return replace(row, snapshot=replace(snap, release=release, inventory=items, observed_objects=objects))
+
+        async def send_drop(self, key, *, witness, target=None, cancel=False):
+            assert not cancel and target == "cobblestone:9:64"
+            assert records(self.journal)[0][:3] == ("DROP", target, "PREPARED_UNRESOLVED")
+            self.attempted = True
+            self.before = witness
+            self.birth = self.seq + 1
+            self.sent.append("drop_dirt")
+            self.ack(key, "drop_dirt")
+
+    class ChooseStack(MockBackend):
+        async def select(self, prompt, identifiers):
+            options = json.loads(prompt)["options"]
+            choices = {k: v["skill"]["target"] for k, v in options.items() if isinstance(v, dict)}
+            assert set(choices.values()) == {target, "dirt:11:1"}
+            return next(k for k, v in choices.items() if v == target)
+
+    child = GenericChild(journal, "valid")
+    async def launch(*_args, **_kwargs):
+        return child
+    monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+    body = LiveBody(child.started.config, journal=journal, operations=frozenset({"DROP"}))
+
+    async def run():
+        stop, worker, session = await started(root, ChooseStack(), body)
+        try:
+            await until(lambda: len(events(session, "RUN_ENDED")) == 1)
+            result, = events(session, "RUN_ENDED")
+            assert result["reason"] == "OBSERVED_DROP" and result["target"] == target
+            assert journal.ready() and child.sent == ["drop_dirt"]
+            assert json.loads(records(journal)[0][-1])["facts"]["count"] == [64, 0]
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 2)
+    asyncio.run(run())

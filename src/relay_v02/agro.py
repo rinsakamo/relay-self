@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 
 from .classification_profiles import minecraft_materials_profile
+from .prerequisites import item_name
 
 CROPS = minecraft_materials_profile()["crops"]
 HOES = frozenset(minecraft_materials_profile()["hoes"])
@@ -15,7 +16,7 @@ AGRO_REASONS = {"SOW": "OBSERVED_SOW", "HARVEST": "OBSERVED_HARVEST",
                 "PREPARE_HAND": "OBSERVED_FARM_HAND", "TILL": "OBSERVED_TILLED"}
 LEGACY_AGRO_OPERATIONS = frozenset({"SOW", "HARVEST"})
 AGRO_GOALS = {
-    "PREPARE_HAND": ("reproduction:PREPARE_HAND:self", "観測した畑の作業に必要な種や道具を手に持ちたい", 0.1),
+    "PREPARE_HAND": ("reproduction:PREPARE_HAND:self", "観測した道具や作業に必要な物を手に持ちたい", 0.1),
     "TILL": ("reproduction:TILL:soil", "手元のクワで観測した土を耕したい", 0.1),
     "SOW": (
         "reproduction:INCREASE:crop", "空いた畑に手元の種をまきたい", 0.1,
@@ -49,15 +50,19 @@ class HandTransfer:
     count: int
     carried: str | None
     carried_count: int
+    generic: bool = False
+    damage: int | None = None
+    carried_damage: int | None = None
 
     def __post_init__(self):
-        if (not valid_cell(self.cell) or type(self.source) is not int or not 9 <= self.source <= 35
+        if (type(self.generic) is not bool or not valid_cell(self.cell)
+            or any(v is not None and (not self.generic or type(v) is not int or not 0 <= v < 2**31) for v in (self.damage,self.carried_damage)) or type(self.source) is not int or not 9 <= self.source <= 35
             or type(self.hand) is not int or not 36 <= self.hand <= 44
-            or self.item not in TOOLS or type(self.count) is not int or not 1 <= self.count <= 64
+            or not item_name(self.item) or not self.generic and self.item not in TOOLS or type(self.count) is not int or not 1 <= self.count <= 64
             or (self.item in HOES and self.count != 1)
             or type(self.carried_count) is not int or not 0 <= self.carried_count <= 64
             or (self.carried is None) != (self.carried_count == 0)
-            or self.carried is not None and (self.carried not in TOOLS or self.carried == self.item
+            or self.carried is not None and (not item_name(self.carried) or self.carried == self.item
                 or self.carried in HOES and self.carried_count != 1)):
             raise ValueError("invalid hand transfer")
 
@@ -116,7 +121,7 @@ class AgroView:
             or self.tool is not None and not valid_tool(self.tool)
             or CROPS[self.crop]["seed"] == CROPS[self.crop]["product"] and self.seeds != self.wheat
             or self.readback is not None and (type(self.readback) is not AgroProof or self.readback.crop != self.crop)
-            or type(self.alternatives) is not tuple or len(self.alternatives) > 2 * len(CROPS)
+            or type(self.alternatives) is not tuple or len(self.alternatives) > 2 * len(CROPS) + 27
             or any(type(v) is not AgroView or v.scope != self.scope or v.alternatives or v.readback is not None
                    for v in self.alternatives)
         ):

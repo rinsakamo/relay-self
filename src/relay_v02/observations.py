@@ -220,6 +220,10 @@ def valid_environment_features(value):
     ) and len({row.kind for row in value}) == len(value)
 
 
+# Local escape qualification evidence, never itself movement authority.
+WATER_ESCAPE_STATUS = {"CLEAR": 1, "UNKNOWN": 2, "STANCE": 3, "UNQUALIFIED": 4,
+                       "OBSTRUCTED": 5, "BOUNDED": 6, "INAPPLICABLE": 7}
+
 LIMITS = {
     "BodyHealth": 20,
     "BodyOxygen": 20,
@@ -227,6 +231,7 @@ LIMITS = {
     "BodyInWater": 1,
     "WaterGrounded": 1,
     "WaterEscape": 2,
+    "WaterEscapeStatus": 7,
     "MenuOffer": 1,
     "MenuProof": 1,
     "MenuState": 2**31 - 1,
@@ -250,7 +255,7 @@ LIMITS = {
     "PositionY": 2_048,
     "PositionZ": 30_000_000,
     "NearbyCount": 16,
-    "Inventory": 64,
+    "Inventory": 36 * 64,
     "Stationary": 1,
     "BodyBusy": 1,
     "Threat": 1,
@@ -263,6 +268,9 @@ LIMITS = {
     "AtStep": 1,
     "CraftReady": 1,
     "PlaceCell": 1,
+    "DropPressure": 1,
+    "DropOffer": 64,
+    "DroppedOffer": 64,
     "DropDirtSlot": 35,
     "DroppedDirtSlot": 35,
 }

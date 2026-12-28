@@ -14,39 +14,44 @@ function cell(bot,columns,p){
   if(bot.registry?.blocksByStateId?.[b.stateId]?.name!==b.name || b.missingStateShape)return null
   if(AIR.has(b.name)&&b.shapes.length===0)return 'air'
   if(b.name==='water'&&b.shapes.length===0&&[0,'0'].includes(b.getProperties?.().level))return 'water'
-  return 'blocked'
+  return b.shapes.length?'solid':'blocked'
 }
-function volume(bot,columns,p,minY,maxY,dx=0,dz=0){
+function volumeReason(bot,columns,p,minY,maxY,dx=0,dz=0){
   const v=bot.entity.velocity
-  if(!valid(v)||Math.abs(v.x)>.15||Math.abs(v.z)>.15||Math.abs(v.y)>.5)return false
+  if(!valid(v)||Math.abs(v.x)>.15||Math.abs(v.z)>.15||Math.abs(v.y)>.5)return 'STANCE'
   // Include residual horizontal velocity and the requested short sweep.
   for(let x=Math.floor(Math.min(p.x,p.x+dx,p.x+v.x*5)-radius);x<=Math.floor(Math.max(p.x,p.x+dx,p.x+v.x*5)+radius);x++)
     for(let z=Math.floor(Math.min(p.z,p.z+dz,p.z+v.z*5)-radius);z<=Math.floor(Math.max(p.z,p.z+dz,p.z+v.z*5)+radius);z++)
       for(let y=Math.floor(minY);y<=Math.floor(maxY);y++){
         const k=cell(bot,columns,p.floored().offset(x-Math.floor(p.x),y-Math.floor(p.y),z-Math.floor(p.z)))
-        if(k!=='water'&&k!=='air')return false
+        if(k!=='water'&&k!=='air')return k===null?'UNKNOWN':k==='solid'?'OBSTRUCTED':'UNQUALIFIED'
       }
   // Current received registry, unknown/overlapping bodies fail closed.
   const entities=bot.entities
-  if(!entities||typeof entities!=='object')return false
+  if(!entities||typeof entities!=='object')return 'UNKNOWN'
   let count=0
   for(const e of Object.values(entities)){
-    if(++count>256)return false
+    if(++count>256)return 'UNKNOWN'
     if(e===bot.entity)continue
-    if(!valid(e?.position))return false
+    if(!valid(e?.position))return 'UNKNOWN'
     const w=Number.isFinite(e.width)&&e.width>0?e.width/2:1
     const h=Number.isFinite(e.height)&&e.height>0?e.height:3
     if(e.position.y+h>=minY&&e.position.y<=maxY&&
       e.position.x+w>=Math.min(p.x,p.x+dx)-radius&&e.position.x-w<=Math.max(p.x,p.x+dx)+radius&&
-      e.position.z+w>=Math.min(p.z,p.z+dz)-radius&&e.position.z-w<=Math.max(p.z,p.z+dz)+radius)return false
+      e.position.z+w>=Math.min(p.z,p.z+dz)-radius&&e.position.z-w<=Math.max(p.z,p.z+dz)+radius)return 'OBSTRUCTED'
   }
-  return true
+  return 'CLEAR'
 }
-function footing(bot,columns,p){
-  return !!terrain(bot,at=>columns.has(at),true).standing(p)
-    &&cell(bot,columns,p)==='air'&&cell(bot,columns,p.offset(0,1,0))==='air'
-
+function volume(...args){return volumeReason(...args)==='CLEAR'}
+function footingReason(bot,columns,p){
+  const map=terrain(bot,at=>columns.has(at),true)
+  const standing=map.standing(p)
+  const rows=[cell(bot,columns,p),cell(bot,columns,p.offset(0,1,0))]
+  if(standing&&rows.every(k=>k==='air'))return 'CLEAR'
+  if(rows.includes(null)||map.incomplete())return 'UNKNOWN'
+  return rows.includes('solid')?'OBSTRUCTED':'UNQUALIFIED'
 }
+function footing(...args){return footingReason(...args)==='CLEAR'}
 function vectors(yaw){
   const s=Math.sin(yaw),c=Math.cos(yaw)
   return [['forward',-s,-c],['left',-c,s],['right',c,-s],['back',s,c]]
@@ -58,30 +63,42 @@ function readSwimView(bot,columns){
   const headCell=cell(bot,columns,head)
   const footCell=cell(bot,columns,p.floored())
   const submerged=headCell==='water'?true:headCell==='air'?false:null
-  const inWater=typeof e.isInWater==='boolean'&&footCell!==null&&footCell!=='blocked'?e.isInWater:null
-  let plan=null
+  const inWater=typeof e.isInWater==='boolean'&&(footCell==='air'||footCell==='water')?e.isInWater:null
+  let plan=null, reason=headCell===null||footCell===null?'UNKNOWN':
+    headCell==='solid'||footCell==='solid'?'OBSTRUCTED':
+    headCell==='blocked'||footCell==='blocked'?'UNQUALIFIED':
+    inWater===null||submerged===null?'UNKNOWN':'INAPPLICABLE'
   if(inWater===true&&submerged===true){
     // Known continuous source-water column and breathing space, local bound.
+    reason='BOUNDED'
     for(let n=1;n<=6;n++){
       const top=head.offset(0,n,0),k=cell(bot,columns,top)
       if(k==='water')continue
-      if(k==='air'&&cell(bot,columns,top.offset(0,1,0))==='air'&&volume(bot,columns,p,p.y,top.y+1.8))
-        plan={kind:'surface',aimY:top.y}
+      const clearance=k==='air'?cell(bot,columns,top.offset(0,1,0)):k
+      reason=k===null||clearance===null?'UNKNOWN':k==='solid'||clearance==='solid'?'OBSTRUCTED':k!=='air'||clearance!=='air'?'UNQUALIFIED':volumeReason(bot,columns,p,p.y,top.y+1.8)
+      if(reason==='CLEAR')plan={kind:'surface',aimY:top.y}
       break
     }
   }else if(inWater===true&&submerged===false&&Number.isFinite(e.yaw)){
+    // No qualifying adjacent shore is not proof that no shoreline exists.
+    reason='UNQUALIFIED'
     for(const [control,dx,dz] of vectors(e.yaw)){
       // Only directly reachable dry adjacent shore, never a guessed route.
       if(Math.max(Math.abs(dx),Math.abs(dz))<.98)continue
       const q=p.offset(dx*1.0,0,dz*1.0).floored()
       if(q.x===Math.floor(p.x)&&q.z===Math.floor(p.z))continue
       const reserve=q.offset(Math.round(dx),0,Math.round(dz))
-      if(footing(bot,columns,q)&&footing(bot,columns,reserve)&&volume(bot,columns,p,p.y,p.y+1.8,dx*1.2,dz*1.2)){
+      const checks=[footingReason(bot,columns,q),footingReason(bot,columns,reserve)]
+      if(checks.every(k=>k==='CLEAR'))checks.push(volumeReason(bot,columns,p,p.y,p.y+1.8,dx*1.2,dz*1.2))
+      if(checks.every(k=>k==='CLEAR')){
         plan={kind:'shore',control,dx,dz,cell:q};break
       }
+      if(checks.includes('UNKNOWN'))reason='UNKNOWN'
+      else if(reason!=='UNKNOWN'&&checks.includes('STANCE'))reason='STANCE'
     }
   }
-  return {submerged,in_water:inWater,escape:plan?.kind??null,plan}
+  if(inWater===true&&submerged===false&&!Number.isFinite(e.yaw))reason='STANCE'
+  return {submerged,in_water:inWater,escape:plan?.kind??null,escape_status:plan?'CLEAR':reason,plan}
 }
 // An ordinary horizontal MOVE is different from an emergency ascent.
 // These positive, local checks do not infer a destination or a dry route
@@ -121,7 +138,7 @@ export function swimView(bot,columns){
 }
 export function swimWire(bot,columns){
   const view=swimView(bot,columns)
-  return view?{submerged:view.submerged,in_water:view.in_water,grounded:typeof bot.entity.onGround==="boolean"?bot.entity.onGround:null,escape:view.escape}:null
+  return view?{submerged:view.submerged,in_water:view.in_water,grounded:typeof bot.entity.onGround==="boolean"?bot.entity.onGround:null,escape:view.escape,escape_status:view.escape_status}:null
 }
 // A physicsTick callback owns all writes, is removed in every terminal path,
 // and never issues a delayed write after the exact body is retired.

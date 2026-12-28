@@ -1,14 +1,15 @@
 """Bounded B1 boot probes for the existing profile store and shared backend."""
 
 import asyncio
+import json
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
-from .calibration import calibration_inputs
+from .calibration import calibration_inputs, question_calibration_inputs
 from .llama_backend import BUILD, CONTEXT, THINK_DEV_TOKENS
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
-from .think import parse_reply
+from .think import parse_question, parse_reply
 
 
 async def _sample(handle):
@@ -25,6 +26,7 @@ async def measure_llama_profile(backend, configuration):
         raise ValueError("calibration context differs from the backend")
     samples = []
     observed_span = 0
+    question_span = 0
 
     def record(kind, prompt, usage):
         nonlocal observed_span
@@ -44,12 +46,20 @@ async def measure_llama_profile(backend, configuration):
             raise ValueError("invalid calibration THINK result")
         record("THINK", request.prompt, usage)
 
+    for request in question_calibration_inputs():
+        raw, usage = await _sample(backend.begin_question(request))
+        if (parse_question(request, raw) is None or
+                "intent" not in json.loads(raw)["result"]):
+            raise ValueError("invalid calibration QUESTION result")
+        samples.append(Sample("QUESTION", len(request.prompt), usage.input_tokens, usage.response_ms))
+        question_span = max(question_span, usage.input_tokens + usage.output_tokens)
+
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
     # Only report labels actually boundary-checked by these probes. Each later
     # SELECT independently validates its own complete label set at dispatch.
     identifiers = tuple(dict.fromkeys(label for _, ids in selections for label in ids))
-    return Measurements(observed_span, identifiers, tuple(samples))
+    return Measurements(observed_span, identifiers, tuple(samples), question_span)
 
 
 def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
@@ -78,10 +88,10 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = f"llama-profile-b-only-v4:{THINK_DEV_TOKENS}:{configuration.settings_sha256}"
+    signature = f"llama-profile-v7-question-measured:{THINK_DEV_TOKENS}:{configuration.settings_sha256}"
     configuration = replace(configuration, settings_sha256=sha256(signature.encode()).hexdigest())
 
     async def identify(_):
         return configuration
 
-    return ProfilePreparation(ProfileStore(directory), identify, measure_llama_profile, force)
+    return ProfilePreparation(ProfileStore(directory), identify, measure_llama_profile, force, require_question=True)

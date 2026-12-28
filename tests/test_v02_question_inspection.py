@@ -199,13 +199,16 @@ def test_observed_question_can_offer_only_the_existing_verified_step(tmp_path, m
             context = json.loads(post["messages"][1]["content"])
             observation = context["observed_objects"][0]
             assert observation["observed_block"] == "oak_log"
-            props = (post["response_format"]["schema"]["properties"]["result"]["properties"]
-                     ["hypotheses"]["items"]["properties"])
+            props = post["response_format"]["schema"]["properties"]["result"]["properties"]
+            test = next((row for row in props["intent"]["anyOf"]
+                         if row["properties"]["kind"]["const"] == "TEST"), None)
+            inspection_refs = [row for row in test["properties"]["check"]["anyOf"]
+                               if row["properties"]["kind"]["const"] == "INSPECT_NEAR"] if test else []
             if mode in ("no-footing", "off-route"):
-                assert "ref" not in observation and "check" not in props
+                assert "ref" not in observation and not inspection_refs
             else:
                 assert observation == {"observed_block": "oak_log", "ref": "obs:1"}
-                assert props["check"]["anyOf"][1]["properties"]["observation_ref"]["enum"] == ["obs:1"]
+                assert inspection_refs[0]["properties"]["observation_ref"]["enum"] == ["obs:1"]
             if mode != "stale-world":
                 memory = session.memory.inspect(question["question_id"])
                 assert memory["payload"]["result"]["hypotheses"][0]["status"] == "UNTESTED"
@@ -271,7 +274,8 @@ def test_optional_verification_preserves_shared_step_rank_against_other_goals():
                              classified=lambda category: ("bread", "apple") if category == "Food" else (),
                              recent_experience=lambda *args: (), retrieve=lambda *args, **kwargs: (),
                              retrieve_historical=lambda *args, **kwargs: (),
-                             retrieve_questions=lambda *args, **kwargs: (), verification_candidates=lambda *args: ())
+                             retrieve_questions=lambda *args, **kwargs: (), verification_candidates=lambda *args: (),
+                             action_verification_candidates=lambda *args, **kwargs: ())
     cap = Capability(p, memory)
     schema = Schema(cap.replace)
     cap.exploration = schema

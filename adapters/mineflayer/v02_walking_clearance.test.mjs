@@ -135,7 +135,8 @@ test('dry same-height top surfaces support the step without a block-name allowli
     const f = fixture()
     f.put(floor, support)
     assert.equal(f.project().walk.control, 'forward')
-    assert.equal(terrain(f.bot, f.columns.has).standing(feet), null)
+    const fullySolid = support.shapes.length === 1 && support.shapes[0].every((n,i)=>n===[0,0,0,1,1,1][i])
+    assert.equal(Boolean(terrain(f.bot, f.columns.has).standing(feet)), fullySolid)
   }
 })
 

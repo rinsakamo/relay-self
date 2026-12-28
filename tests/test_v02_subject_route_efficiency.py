@@ -4,6 +4,8 @@ import json
 from dataclasses import replace
 from hashlib import sha256
 
+import pytest
+
 from relay_v02.storage import create
 from relay_v02.walk import ApproachSubject, WalkDestination, WalkView
 from test_v02_a2 import until
@@ -126,7 +128,8 @@ def test_unconfirmed_writer_hold_is_not_retired_as_definite_route_refusal(tmp_pa
 
 
 
-def test_definite_first_route_refusal_stays_closed_for_13_subjects_until_new_proof(tmp_path):
+@pytest.mark.parametrize("reason", ["ROUTE_UNCONFIRMED", "SUBJECT_OBSERVATION_MISSING"])
+def test_definite_first_route_refusal_stays_closed_for_13_subjects_until_new_proof(tmp_path, reason):
     from relay_v02.plugins import MoveRouteRefusal
     from test_v02_b1_stop import events
 
@@ -134,7 +137,7 @@ def test_definite_first_route_refusal_stays_closed_for_13_subjects_until_new_pro
         async def operate(self, operation, target, ref):
             assert operation == "MOVE" and target.startswith("subject:")
             self.operations.append((operation, target))
-            return MoveRouteRefusal(ref, None, "ROUTE_UNCONFIRMED",
+            return MoveRouteRefusal(ref, None, reason,
                                     route_key=self.route_key(int(target.split(":")[1])))
 
     async def scenario():
@@ -154,7 +157,7 @@ def test_definite_first_route_refusal_stays_closed_for_13_subjects_until_new_pro
                 await until(lambda: len(events(session, "RUN_ENDED")) >= 2 * (count + 1))
                 assert world.operations[-1] == ("MOVE", f"subject:{ident}:1")
             assert len(world.operations) == 13
-            assert all(row["outcome"] is None and row["reason"] == "ROUTE_UNCONFIRMED"
+            assert all(row["outcome"] is None and row["reason"] == reason
                        for row in events(session, "RUN_ENDED"))
 
             # Latest prompt history is much shorter than this interleaving;
@@ -187,4 +190,59 @@ def test_definite_first_route_refusal_stays_closed_for_13_subjects_until_new_pro
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)
+    asyncio.run(scenario())
+
+
+def test_same_route_subject_reacquires_only_after_complete_observed_absence(tmp_path):
+    from relay_v02.perception import NearbySubject
+    from relay_v02.plugins import MoveRouteRefusal
+    from test_v02_b1_stop import events
+
+    class Scoped(Subjects):
+        sample = "present"
+        def publish(self, **kwargs):
+            seq = super().publish(**kwargs)
+            frame = self.frames.get_nowait()
+            rows = (NearbySubject(7, None if self.sample=="unknown-birth" else 1, "salmon", (0.,0.,8.), False),) if self.sample in ("present", "unknown-birth") else ()
+            self.frames.put_nowait(replace(frame, nearby_subjects=rows, nearby_subjects_complete=self.sample != "partial",
+                nearby_subjects_range=16, subject_origin=(0.,64.,float(self.cell)), subject_scope=("minecraft:overworld",1)))
+            return seq
+        async def operate(self, operation, target, ref):
+            self.operations.append((operation,target))
+            return MoveRouteRefusal(ref,None,"SUBJECT_OBSERVATION_MISSING",route_key=self.route_key(7))
+
+    async def scenario():
+        root=tmp_path/"self"
+        create(root,"食料を探して周囲を探索する。",[],world="minecraft")
+        world,model=Scoped(),SelectSubject()
+        stop,worker,session=await started(root,model,world,explore_regions=True)
+        ctx=session.execution.cognition.context
+        try:
+            await until(lambda:session.execution.defers>=1)
+            world.qualified=(7,)
+            await session.perception.wait_through(world.publish())
+            await until(lambda:len(events(session,"RUN_ENDED"))>=2)
+            for status in ("partial","unknown-birth"):
+                world.qualified=()
+                world.sample=status
+                await session.perception.wait_through(world.publish())
+                world.qualified=(7,)
+                world.sample="present"
+                await session.perception.wait_through(world.publish())
+                assert not any(c.approach for c in ctx.presentable())
+            assert len(world.operations)==1
+            world.qualified=()
+            world.sample="absent"
+            await session.perception.wait_through(world.publish())
+            world.qualified=(7,)
+            world.sample="present"
+            await session.perception.wait_through(world.publish())
+            await until(lambda:len(events(session,"RUN_ENDED"))>=4)
+            assert len(world.operations)==2
+            for _ in range(10):
+                await session.perception.wait_through(world.publish())
+            assert len(world.operations)==2
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker,3)
     asyncio.run(scenario())

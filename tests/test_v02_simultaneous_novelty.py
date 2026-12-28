@@ -235,3 +235,32 @@ def test_observed_feature_does_not_vanish_after_first_entity_question(tmp_path):
             await asyncio.wait_for(worker, 2)
 
     asyncio.run(exercise())
+
+
+def test_late_observed_type_remains_eligible_after_bounded_novelty_history():
+    from relay_v02.decision import Schema
+    from relay_v02.observations import ObservedBlock, ObservedObjects
+    from relay_v02.perception import Frame, State
+
+    for mode in ("entity", "terrain"):
+        emitted = []
+        schema = Schema(lambda goal: emitted.append(goal))
+        def observed(seq, kind):
+            frame = Frame("self", "run", seq, seq,
+                          (State("BodyHealth", 20), State("BodyHunger", 20)),
+                          observed_entity_kinds=(kind,) if mode == "entity" else (),
+                          observed_objects=ObservedObjects("world", 1,
+                              (ObservedBlock(0, 64, 0, kind),), ()) if mode == "terrain" else None)
+            schema.observe_surroundings(frame)
+        for seq in range(1, 262):
+            observed(seq, f"unfamiliar_{seq}")
+            goal = schema._novelty
+            assert goal is not None
+            assert (goal.observed_kind if mode == "entity" else goal.observed_block.block.block) == f"unfamiliar_{seq}"
+            schema.finish_novelty(goal.sequence)
+        table = schema._entity_novelty if mode == "entity" else schema._feature_novelty
+        assert len(table) == 256
+        prior = len(emitted)
+        for seq in range(262, 300):
+            observed(seq, "unfamiliar_261")
+        assert len(emitted) == prior

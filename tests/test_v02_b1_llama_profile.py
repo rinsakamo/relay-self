@@ -55,6 +55,8 @@ class FakeLlama(LlamaBackend):
         if not select and self.lose_think:
             raise ConnectionError("test lost completion")
         answer = "A" if select else '{"result":{"reply":"OK"},"understanding_delta":null}'
+        if context["profile"] == "THINK_QUESTION":
+            answer = '{"result":{"question":"Is the evidence sufficient?","hypotheses":[],"intent":{"kind":"REFLECT"}}}'
         return {
             "model": self.model,
             "choices": [
@@ -87,18 +89,18 @@ def test_startup_measures_then_reuses_across_individuals_and_recalibrates(tmp_pa
     async def all_cases():
         await case(roots[0], profile)
         await case(roots[1], profile)
-        assert len(backend.probes) == 7
+        assert len(backend.probes) == 10
         await case(roots[1], replace(profile, force=True))
-        assert len(backend.probes) == 14
+        assert len(backend.probes) == 20
         await case(
             roots[1], llama_profile_preparation(tmp_path / "profiles", {**RIG, "gpu": "other"})
         )
-        assert len(backend.probes) == 21
+        assert len(backend.probes) == 30
 
     asyncio.run(all_cases())
     assert measured[0] == measured[1]
     assert measured[0].stable_context_tokens == 74
-    assert [s.kind for s in measured[0].samples] == ["SELECT"] * 3 + ["THINK"] * 4
+    assert [s.kind for s in measured[0].samples] == ["SELECT"] * 3 + ["THINK"] * 4 + ["QUESTION"] * 3
     assert all(s.response_ms > 0 for s in measured[0].samples)
     assert "not in calibration" not in str(backend.probes)
     assert len(list((tmp_path / "profiles").glob("*.json"))) == 2
@@ -264,7 +266,7 @@ def test_representative_calibration_uses_real_context_and_the_exact_presented_la
         assert all(key in json.dumps(body["response_format"]) for key in request.presented_ids)
 
 
-@pytest.mark.parametrize("revision", [1, 2, 3])
+@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6])
 def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revision):
     from hashlib import sha256
 
@@ -276,7 +278,10 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         backend = FakeLlama()
         await backend.connect()
         current = await profile.identify(backend)
-        old_key = f"llama-profile-v{revision}:{THINK_DEV_TOKENS}:{RIG['settings_sha256']}"
+        old_tag = {4: "llama-profile-b-only-v4", 6: "llama-profile-b-only-v6-question-relevance"}.get(
+            revision, f"llama-profile-v{revision}"
+        )
+        old_key = f"{old_tag}:{THINK_DEV_TOKENS}:{RIG['settings_sha256']}"
         old = replace(current, settings_sha256=sha256(old_key.encode()).hexdigest())
         stale = Measurements(
             100,
@@ -286,8 +291,8 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         profile.store.save(old, stale)
         previous_bytes = profile.store.path(old).read_bytes()
         result = await profile.prepare(backend)
-        assert len(backend.probes) == 7 and await profile.prepare(backend) == result
-        assert len(backend.probes) == 7 and result.select_identifiers == ("A", "B", "C")
+        assert len(backend.probes) == 10 and await profile.prepare(backend) == result
+        assert len(backend.probes) == 10 and result.select_identifiers == ("A", "B", "C")
         assert profile.store.load(old) == stale
         assert profile.store.path(old).read_bytes() == previous_bytes
         assert profile.store.path(old) != profile.store.path(current)
@@ -309,7 +314,7 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
             response = super()._http(path, payload)
             if path == "/v1/chat/completions":
                 # Explicit synthetic counters, never estimates based on characters.
-                counts = (180, 360, 690, 240, 450, 1000, 1340)
+                counts = (180, 360, 690, 240, 450, 1000, 1340, 300, 1200, 2000)
                 response["usage"]["prompt_tokens"] = counts[len(self.probes) - 1]
             return response
 
@@ -323,16 +328,100 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
 
     measured = asyncio.run(case())
     assert measured.stable_context_tokens == 1340 + 14
-    short, complete, longest = measured.samples[-3:]
+    short, complete, longest = measured.samples[4:7]
     targets = BudgetTargets(60, 60, THINK_DEV_TOKENS)
     assert complete.input_tokens + THINK_DEV_TOKENS <= measured.stable_context_tokens
     assert longest.input_tokens + THINK_DEV_TOKENS > measured.stable_context_tokens
     assert targets.resolve(measured).think.max_input_chars == complete.input_chars
+    assert targets.resolve(measured).question.max_input_chars == measured.samples[-2].input_chars
     # Remove the last successful observation. The first long sample's 14
     # generated tokens cannot be promoted into a 256-token reservation.
     reduced = replace(
-        measured, samples=measured.samples[:-1], stable_context_tokens=1000 + 14
+        measured, samples=measured.samples[:6] + measured.samples[7:], stable_context_tokens=1000 + 14
     )
     assert targets.resolve(reduced).think.max_input_chars == short.input_chars
     with pytest.raises(ValueError, match="insufficient observed THINK"):
         BudgetTargets(60, 60, 1355).resolve(measured)
+
+
+def test_question_probes_use_ordinary_bound_refs_and_are_deterministic(monkeypatch):
+    from relay_v02.calibration import question_calibration_inputs
+    from relay_v02.decision import Context
+    from relay_v02.llama_think import question_payload
+    from relay_v02.think import parse_question
+
+    actual_compile = Context.compile_question
+    calls = []
+    def compile_question(self, *args, **kwargs):
+        request = actual_compile(self, *args, **kwargs)
+        calls.append(request)
+        return request
+
+    monkeypatch.setattr(Context, "compile_question", compile_question)
+    monkeypatch.setattr("sqlite3.connect", lambda *_a, **_k: pytest.fail("live catalog"))
+    requests = question_calibration_inputs()
+    assert tuple(calls) == requests
+    assert requests == question_calibration_inputs()
+    assert len(requests) == 3
+    short, medium, large = requests
+    assert len(short.prompt) < len(medium.prompt) < len(large.prompt)
+    assert short.missing_target is not None and short.next_goal_refs
+    assert medium.action_refs and medium.next_goal_refs and medium.long_goal_options
+    assert large.action_refs and large.next_goal_refs and large.long_goal_options
+    for request in requests:
+        wire = question_payload(request, model="calibration", max_tokens=256)
+        assert wire["max_tokens"] == 256 and wire["chat_template_kwargs"] == {"enable_thinking": False}
+        assert wire["cache_prompt"] is False and wire["stream"] is False
+        data = json.loads(request.prompt)
+        assert data["profile"] == "THINK_QUESTION"
+        for key, pairs in (("action_options", request.action_refs), ("next_goal_options", request.next_goal_refs),
+                           ("long_goal_options", request.long_goal_options)):
+            assert set(data.get(key, ())) == {alias for alias, _ in pairs}
+            assert all(alias in json.dumps(wire["response_format"]) for alias, _ in pairs)
+        valid = '{"result":{"question":"What can I establish?","hypotheses":[],"intent":{"kind":"REFLECT"}}}'
+        assert parse_question(request, valid) is not None
+        invalid = '{"result":{"question":"What can I establish?","hypotheses":[],"intent":{"kind":"NEXT_GOAL","ref":"req:999"}}}'
+        assert parse_question(request, invalid) is None
+
+
+def test_incomplete_new_profile_never_reuses_legacy_question_ceiling(tmp_path):
+    from relay_v02.profile import Measurements, Sample
+
+    async def case():
+        backend = FakeLlama()
+        await backend.connect()
+        try:
+            profile = llama_profile_preparation(tmp_path, RIG)
+            current = await profile.identify(backend)
+            missing = Measurements(100, ("A",), (Sample("SELECT", 20, 9, 1), Sample("THINK", 12, 8, 1)))
+            profile.store.save(current, missing)
+            measured = await profile.prepare(backend)
+            assert len(backend.probes) == 10 and measured.question_context_tokens is not None
+            assert profile.store.load(current) == measured
+        finally:
+            await backend.close()
+    asyncio.run(case())
+
+
+def test_question_invalid_explicit_wire_blocks_startup_and_profile_publish(tmp_path):
+    class NoWorld(MockWorldBody):
+        async def connect(self, *_args):
+            pytest.fail("WorldBody connected before calibrated QUESTION protocol")
+
+    class OldWire(FakeLlama):
+        def _http(self, path, payload=None):
+            reply = super()._http(path, payload)
+            if path == "/v1/chat/completions" and self.probes[-1]["profile"] == "THINK_QUESTION":
+                reply["choices"][0]["message"]["content"] = '{"result":{"question":"old","hypotheses":[]}}'
+            return reply
+
+    async def case():
+        root = tmp_path / "self"
+        create(root, "fixture", [])
+        backend = OldWire()
+        with pytest.raises(ValueError, match="invalid calibration QUESTION"):
+            await start(root, backend, NoWorld(), asyncio.Event(), pytest.fail,
+                        profile_preparation=llama_profile_preparation(tmp_path / "profiles", RIG))
+        assert len(backend.probes) == 8
+        assert not (tmp_path / "profiles").exists()
+    asyncio.run(case())

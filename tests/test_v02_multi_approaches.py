@@ -54,11 +54,17 @@ def test_same_cell_two_food_sources_and_horse_keep_independent_current_candidate
         stop, worker, session = await started(root, model, mood, explore_regions=True)
         try:
             await until(lambda: session.execution.defers == 1)
-            initial = {c.skill.target: c for c in session.execution.cognition.context.presentable()}
-            assert {k for k,c in initial.items() if c.goal_id == HUNGER_GOAL and c.approach is not None} == {"subject:8:1", "subject:9:1"}
-            assert initial["subject:8:1"].approach.place.cell == initial["subject:9:1"].approach.place.cell
-            assert initial["subject:7:1"].goal_id != HUNGER_GOAL
-            prior = initial["subject:8:1"]
+            # AUTOmatic hunting and DIRECT investigation are distinct presets.
+            # Key by both; a target-only map overwrites the hunting option.
+            initial = {(c.skill.target, c.skill.profile): c
+                       for c in session.execution.cognition.context.presentable()}
+            assert {k for k,c in initial.items() if c.goal_id == HUNGER_GOAL and c.approach is not None} == {
+                ("subject:8:1", "AUTOMATIC"), ("subject:9:1", "AUTOMATIC") }
+            prior = initial["subject:8:1", "AUTOMATIC"]
+            assert prior.approach.place.cell == initial["subject:9:1", "AUTOMATIC"].approach.place.cell
+            assert initial["subject:7:1", "DIRECT"].goal_id != HUNGER_GOAL
+            assert initial["subject:8:1", "DIRECT"].goal_id != HUNGER_GOAL
+            assert initial["subject:9:1", "DIRECT"].goal_id != HUNGER_GOAL
             mood.move = 2
             await session.perception.wait_through(mood.publish())
             rebound = session.execution.current_move(prior)

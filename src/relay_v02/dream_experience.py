@@ -5,8 +5,9 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from .creation import RECIPES, corroborates_creation, placement_product, recipe_product
-from .observations import observed_entity_kind
+from .creation import corroborates_creation, placement_product
+from .observations import LIMITS, observed_entity_kind
+from .observed_effects import measured_effect
 from .walk import FRONTIER_DISTANCE, MOVE_DESTINATION_MAX_SEGMENTS, frontier_control, subject_target
 
 
@@ -44,7 +45,7 @@ _PLACE = re.compile(r"[a-z0-9_.:/-]{1,128}@[1-9][0-9]{0,15}:-?[0-9]{1,9}:-?[0-9]
 def _bounded_pair(value):
     if (type(value) is list and len(value) == 2
             and all(type(pair) is list and len(pair) == 2 and all(
-                type(n) is int and 0 <= n <= 64 for n in pair) for pair in value)):
+                type(n) is int and 0 <= n <= LIMITS["Inventory"] for n in pair) for pair in value)):
         return tuple(tuple(pair) for pair in value)
     return ()
 
@@ -63,6 +64,10 @@ def dream_projection(record_id, event, skill, outcome, reason, at, session_id, r
         return None
     row = event["payload"]
     operation = _OPERATIONS.get(skill, skill)
+    if skill == "EQUIP":
+        operation = "PREPARE_HAND" if reason == "OBSERVED_FARM_HAND" else "USE"
+    elif skill == "UNEQUIP":
+        operation = "UNUSE"
     if row.get("operation", operation) != operation:
         return None
     raw = row.get("target")
@@ -87,12 +92,30 @@ def dream_projection(record_id, event, skill, outcome, reason, at, session_id, r
             if all(type(n) in (int, float) and math.isfinite(n) and
                    abs(n) <= FRONTIER_DISTANCE for n in (progress, distance)) and distance >= abs(progress):
                 facts += (("progress_blocks", progress), ("horizontal_blocks", distance))
-    elif skill == "CRAFT" and isinstance(raw, str) and raw in RECIPES:
-        target = (("material", RECIPES[raw]["material"]), ("product", recipe_product(raw)))
-        readings = _bounded_pair(evidence.get("craft_quantities"))
-        if readings and _ordered_native_evidence(evidence) and corroborates_creation("CRAFT", *readings, raw):
-            facts = (("material_before", readings[0][0]), ("product_before", readings[0][1]),
-                     ("material_after", readings[1][0]), ("product_after", readings[1][1]))
+    elif operation in {"CRAFT", "TABLE_CRAFT", "DEPOSIT", "WITHDRAW", "USE", "UNUSE", "PREPARE_HAND"} and outcome == "SUCCESS":
+        effect = measured_effect(operation, raw, evidence, row.get("request_id"))
+        if effect is not None:
+            if operation in {"CRAFT", "TABLE_CRAFT"}:
+                product, ingredients = effect["product"], effect["ingredients"]
+                before, after = effect["before"], effect["after"]
+                if len(ingredients) == 1:
+                    material = ingredients[0][0]
+                    target = (("material", material), ("product", product))
+                    facts = (("material_before", before[material]), ("product_before", before[product]),
+                             ("material_after", after[material]), ("product_after", after[product]))
+                else:
+                    target = (("product", product),)
+                    facts = (("ingredients", tuple((name, before[name], after[name]) for name, _ in ingredients)),
+                             ("product_before", before[product]), ("product_after", after[product]))
+            elif operation in {"DEPOSIT", "WITHDRAW"}:
+                target = (("item", effect["item"]), ("transfer_role", effect["role"]))
+                facts = (("inventory_before", effect["before"]), ("inventory_after", effect["after"]))
+            elif operation == "PREPARE_HAND":
+                target = (("item", effect["item"]), ("equipment_role", "hand"))
+                facts = tuple((k, effect[k]) for k in ("count", "hand_slot", "source_slot", "returned", "returned_count"))
+            else:
+                target = (("item", effect["item"]), ("equipment_role", effect["role"]))
+                facts = (("equipped", effect["equipped"]),)
     elif skill == "PLACE" and isinstance(raw, str) and _PLACE.fullmatch(raw):
         item = placement_product(raw)
         if item is not None:

@@ -15,11 +15,9 @@ from relay_v02.equipment import (
     EQUIPMENT_REASONS,
     equipment_confirmed,
     equipment_effect,
-    offer,
-    offer_target,
+    selected_offer,
 )
 from relay_v02.look import LOOK_REASON
-from relay_v02.observations import LIMITS
 from relay_v02.persistence import joined_io
 from relay_v02.plugins import ObservedReceipt, Receipt
 from relay_v02.release import DROP_EFFECT, DROP_REASON
@@ -48,6 +46,7 @@ from .v02_move import (
     reserve_before_dispatch,
     settle_confirmed,
 )
+from .v02_production import carried_totals
 from .v02_release import drop_effect_evidence, same_drop_binding
 
 
@@ -56,11 +55,8 @@ class StaleTarget(Exception):
 
 
 def food_count(row, target):
-    items = row.snapshot.inventory
-    if len({item.slot for item in items}) != len(items):
-        return None
-    count = sum(i.count for i in items if i.name == target)
-    return count if 0 <= count <= LIMITS["Inventory"] else None
+    stock = carried_totals(row.snapshot.inventory)
+    return stock[target] if stock is not None else None
 
 
 def food_binding(row, target):
@@ -93,8 +89,8 @@ def equipment_view(row):
 
 def equipment_binding(row, operation, target):
     view = equipment_view(row)
-    bound = offer(operation, view)
-    if bound is None or offer_target(bound) != target:
+    bound = selected_offer(operation, view, target)
+    if bound is None:
         return None
     return row.snapshot.actor, view.slots
 
@@ -460,7 +456,7 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
         ):
             await unissued(StaleBeforeDispatch("equipment binding changed after reservation"))
         effect = equipment_effect(operation, before.snapshot.equipment)
-        steps = ((effect, child.send_equipment, dict(effect_name=effect)),)
+        steps = ((effect, child.send_equipment, dict(effect_name=effect, **({"target": target} if before.snapshot.equipment.generalized else {}))),)
     elif operation in MENU_EFFECTS:
         if menu_binding(before,operation,target) != menu_binding(channel.latest,operation,target):
             await unissued(StaleBeforeDispatch("menu binding changed before dispatch"))
@@ -479,7 +475,7 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
     elif operation == "DROP":
         if not same_drop_binding(before, channel.latest, target):
             await unissued(StaleBeforeDispatch("DROP binding changed after reservation"))
-        steps = ((DROP_EFFECT, child.send_drop, {}),)
+        steps = ((DROP_EFFECT, child.send_drop, {"target": target} if target.count(":") == 2 else {}),)
     elif operation == "LOOK":
         if not channel.unforced_since(epoch, before.seq):
             await unissued(StaleBeforeDispatch("LOOK pose corrected before dispatch"))

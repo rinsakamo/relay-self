@@ -1,0 +1,5132 @@
+{
+  "granite#mix1": {
+    "product": "granite",
+    "ingredients": [
+      [
+        "diorite",
+        1
+      ],
+      [
+        "quartz",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "polished_granite#mix1": {
+    "product": "polished_granite",
+    "ingredients": [
+      [
+        "granite",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "diorite#mix1": {
+    "product": "diorite",
+    "ingredients": [
+      [
+        "cobblestone",
+        2
+      ],
+      [
+        "quartz",
+        2
+      ]
+    ],
+    "produced": 2
+  },
+  "polished_diorite#mix1": {
+    "product": "polished_diorite",
+    "ingredients": [
+      [
+        "diorite",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "andesite#mix1": {
+    "product": "andesite",
+    "ingredients": [
+      [
+        "cobblestone",
+        1
+      ],
+      [
+        "diorite",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "polished_andesite#mix1": {
+    "product": "polished_andesite",
+    "ingredients": [
+      [
+        "andesite",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "polished_deepslate#mix1": {
+    "product": "polished_deepslate",
+    "ingredients": [
+      [
+        "cobbled_deepslate",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "chiseled_tuff#mix1": {
+    "product": "chiseled_tuff",
+    "ingredients": [
+      [
+        "tuff_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "polished_tuff#mix1": {
+    "product": "polished_tuff",
+    "ingredients": [
+      [
+        "tuff",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "tuff_bricks#mix1": {
+    "product": "tuff_bricks",
+    "ingredients": [
+      [
+        "polished_tuff",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "chiseled_tuff_bricks#mix1": {
+    "product": "chiseled_tuff_bricks",
+    "ingredients": [
+      [
+        "tuff_brick_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "dripstone_block#mix1": {
+    "product": "dripstone_block",
+    "ingredients": [
+      [
+        "pointed_dripstone",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "coarse_dirt#mix1": {
+    "product": "coarse_dirt",
+    "ingredients": [
+      [
+        "dirt",
+        2
+      ],
+      [
+        "gravel",
+        2
+      ]
+    ],
+    "produced": 4
+  },
+  "bamboo_planks#mix1": {
+    "product": "bamboo_planks",
+    "ingredients": [
+      [
+        "bamboo_block",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "crimson_planks#mix1": {
+    "product": "crimson_planks",
+    "ingredients": [
+      [
+        "crimson_stem",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "warped_planks#mix1": {
+    "product": "warped_planks",
+    "ingredients": [
+      [
+        "warped_stem",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "bamboo_mosaic#mix1": {
+    "product": "bamboo_mosaic",
+    "ingredients": [
+      [
+        "bamboo_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "amethyst_block#mix1": {
+    "product": "amethyst_block",
+    "ingredients": [
+      [
+        "amethyst_shard",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "chiseled_copper#mix1": {
+    "product": "chiseled_copper",
+    "ingredients": [
+      [
+        "cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "exposed_chiseled_copper#mix1": {
+    "product": "exposed_chiseled_copper",
+    "ingredients": [
+      [
+        "exposed_cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "weathered_chiseled_copper#mix1": {
+    "product": "weathered_chiseled_copper",
+    "ingredients": [
+      [
+        "weathered_cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "oxidized_chiseled_copper#mix1": {
+    "product": "oxidized_chiseled_copper",
+    "ingredients": [
+      [
+        "oxidized_cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "cut_copper#mix1": {
+    "product": "cut_copper",
+    "ingredients": [
+      [
+        "copper_block",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "exposed_cut_copper#mix1": {
+    "product": "exposed_cut_copper",
+    "ingredients": [
+      [
+        "exposed_copper",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "weathered_cut_copper#mix1": {
+    "product": "weathered_cut_copper",
+    "ingredients": [
+      [
+        "weathered_copper",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "oxidized_cut_copper#mix1": {
+    "product": "oxidized_cut_copper",
+    "ingredients": [
+      [
+        "oxidized_copper",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "waxed_copper_block#mix1": {
+    "product": "waxed_copper_block",
+    "ingredients": [
+      [
+        "copper_block",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_copper#mix1": {
+    "product": "waxed_exposed_copper",
+    "ingredients": [
+      [
+        "exposed_copper",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_copper#mix1": {
+    "product": "waxed_weathered_copper",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_copper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_copper#mix1": {
+    "product": "waxed_oxidized_copper",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_copper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_chiseled_copper#mix1": {
+    "product": "waxed_chiseled_copper",
+    "ingredients": [
+      [
+        "waxed_cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_chiseled_copper#mix2": {
+    "product": "waxed_chiseled_copper",
+    "ingredients": [
+      [
+        "chiseled_copper",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_chiseled_copper#mix1": {
+    "product": "waxed_exposed_chiseled_copper",
+    "ingredients": [
+      [
+        "waxed_exposed_cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_chiseled_copper#mix2": {
+    "product": "waxed_exposed_chiseled_copper",
+    "ingredients": [
+      [
+        "exposed_chiseled_copper",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_chiseled_copper#mix1": {
+    "product": "waxed_weathered_chiseled_copper",
+    "ingredients": [
+      [
+        "waxed_weathered_cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_chiseled_copper#mix2": {
+    "product": "waxed_weathered_chiseled_copper",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_chiseled_copper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_chiseled_copper#mix1": {
+    "product": "waxed_oxidized_chiseled_copper",
+    "ingredients": [
+      [
+        "waxed_oxidized_cut_copper_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_chiseled_copper#mix2": {
+    "product": "waxed_oxidized_chiseled_copper",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_chiseled_copper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_cut_copper#mix1": {
+    "product": "waxed_cut_copper",
+    "ingredients": [
+      [
+        "waxed_copper_block",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "waxed_cut_copper#mix2": {
+    "product": "waxed_cut_copper",
+    "ingredients": [
+      [
+        "cut_copper",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_cut_copper#mix1": {
+    "product": "waxed_exposed_cut_copper",
+    "ingredients": [
+      [
+        "waxed_exposed_copper",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "waxed_exposed_cut_copper#mix2": {
+    "product": "waxed_exposed_cut_copper",
+    "ingredients": [
+      [
+        "exposed_cut_copper",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_cut_copper#mix1": {
+    "product": "waxed_weathered_cut_copper",
+    "ingredients": [
+      [
+        "waxed_weathered_copper",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "waxed_weathered_cut_copper#mix2": {
+    "product": "waxed_weathered_cut_copper",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_cut_copper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_cut_copper#mix1": {
+    "product": "waxed_oxidized_cut_copper",
+    "ingredients": [
+      [
+        "waxed_oxidized_copper",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "waxed_oxidized_cut_copper#mix2": {
+    "product": "waxed_oxidized_cut_copper",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_cut_copper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_cut_copper_stairs#mix1": {
+    "product": "waxed_cut_copper_stairs",
+    "ingredients": [
+      [
+        "cut_copper_stairs",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_cut_copper_stairs#mix1": {
+    "product": "waxed_exposed_cut_copper_stairs",
+    "ingredients": [
+      [
+        "exposed_cut_copper_stairs",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_cut_copper_stairs#mix1": {
+    "product": "waxed_weathered_cut_copper_stairs",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_cut_copper_stairs",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_cut_copper_stairs#mix1": {
+    "product": "waxed_oxidized_cut_copper_stairs",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_cut_copper_stairs",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_cut_copper_slab#mix1": {
+    "product": "waxed_cut_copper_slab",
+    "ingredients": [
+      [
+        "cut_copper_slab",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_cut_copper_slab#mix1": {
+    "product": "waxed_exposed_cut_copper_slab",
+    "ingredients": [
+      [
+        "exposed_cut_copper_slab",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_cut_copper_slab#mix1": {
+    "product": "waxed_weathered_cut_copper_slab",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_cut_copper_slab",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_cut_copper_slab#mix1": {
+    "product": "waxed_oxidized_cut_copper_slab",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_cut_copper_slab",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "muddy_mangrove_roots#mix1": {
+    "product": "muddy_mangrove_roots",
+    "ingredients": [
+      [
+        "mangrove_roots",
+        1
+      ],
+      [
+        "mud",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "stripped_oak_wood#mix1": {
+    "product": "stripped_oak_wood",
+    "ingredients": [
+      [
+        "stripped_oak_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_spruce_wood#mix1": {
+    "product": "stripped_spruce_wood",
+    "ingredients": [
+      [
+        "stripped_spruce_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_birch_wood#mix1": {
+    "product": "stripped_birch_wood",
+    "ingredients": [
+      [
+        "stripped_birch_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_jungle_wood#mix1": {
+    "product": "stripped_jungle_wood",
+    "ingredients": [
+      [
+        "stripped_jungle_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_acacia_wood#mix1": {
+    "product": "stripped_acacia_wood",
+    "ingredients": [
+      [
+        "stripped_acacia_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_cherry_wood#mix1": {
+    "product": "stripped_cherry_wood",
+    "ingredients": [
+      [
+        "stripped_cherry_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_dark_oak_wood#mix1": {
+    "product": "stripped_dark_oak_wood",
+    "ingredients": [
+      [
+        "stripped_dark_oak_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_pale_oak_wood#mix1": {
+    "product": "stripped_pale_oak_wood",
+    "ingredients": [
+      [
+        "stripped_pale_oak_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_mangrove_wood#mix1": {
+    "product": "stripped_mangrove_wood",
+    "ingredients": [
+      [
+        "stripped_mangrove_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_crimson_hyphae#mix1": {
+    "product": "stripped_crimson_hyphae",
+    "ingredients": [
+      [
+        "stripped_crimson_stem",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "stripped_warped_hyphae#mix1": {
+    "product": "stripped_warped_hyphae",
+    "ingredients": [
+      [
+        "stripped_warped_stem",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "oak_wood#mix1": {
+    "product": "oak_wood",
+    "ingredients": [
+      [
+        "oak_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "spruce_wood#mix1": {
+    "product": "spruce_wood",
+    "ingredients": [
+      [
+        "spruce_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "birch_wood#mix1": {
+    "product": "birch_wood",
+    "ingredients": [
+      [
+        "birch_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "jungle_wood#mix1": {
+    "product": "jungle_wood",
+    "ingredients": [
+      [
+        "jungle_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "acacia_wood#mix1": {
+    "product": "acacia_wood",
+    "ingredients": [
+      [
+        "acacia_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "cherry_wood#mix1": {
+    "product": "cherry_wood",
+    "ingredients": [
+      [
+        "cherry_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "pale_oak_wood#mix1": {
+    "product": "pale_oak_wood",
+    "ingredients": [
+      [
+        "pale_oak_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "dark_oak_wood#mix1": {
+    "product": "dark_oak_wood",
+    "ingredients": [
+      [
+        "dark_oak_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "mangrove_wood#mix1": {
+    "product": "mangrove_wood",
+    "ingredients": [
+      [
+        "mangrove_log",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "crimson_hyphae#mix1": {
+    "product": "crimson_hyphae",
+    "ingredients": [
+      [
+        "crimson_stem",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "warped_hyphae#mix1": {
+    "product": "warped_hyphae",
+    "ingredients": [
+      [
+        "warped_stem",
+        4
+      ]
+    ],
+    "produced": 3
+  },
+  "sandstone#mix1": {
+    "product": "sandstone",
+    "ingredients": [
+      [
+        "sand",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "chiseled_sandstone#mix1": {
+    "product": "chiseled_sandstone",
+    "ingredients": [
+      [
+        "sandstone_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "cut_sandstone#mix1": {
+    "product": "cut_sandstone",
+    "ingredients": [
+      [
+        "sandstone",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "white_wool#mix1": {
+    "product": "white_wool",
+    "ingredients": [
+      [
+        "string",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "white_wool#mix2": {
+    "product": "white_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_wool#mix1": {
+    "product": "orange_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "orange_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "magenta_wool#mix1": {
+    "product": "magenta_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "magenta_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_blue_wool#mix1": {
+    "product": "light_blue_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "light_blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "yellow_wool#mix1": {
+    "product": "yellow_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "yellow_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "lime_wool#mix1": {
+    "product": "lime_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "lime_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_wool#mix1": {
+    "product": "pink_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "pink_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "gray_wool#mix1": {
+    "product": "gray_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_wool#mix1": {
+    "product": "light_gray_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "light_gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cyan_wool#mix1": {
+    "product": "cyan_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "cyan_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "purple_wool#mix1": {
+    "product": "purple_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "purple_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "blue_wool#mix1": {
+    "product": "blue_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "brown_wool#mix1": {
+    "product": "brown_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "brown_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "green_wool#mix1": {
+    "product": "green_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "green_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_wool#mix1": {
+    "product": "red_wool",
+    "ingredients": [
+      [
+        "black_wool",
+        1
+      ],
+      [
+        "red_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "black_wool#mix1": {
+    "product": "black_wool",
+    "ingredients": [
+      [
+        "black_dye",
+        1
+      ],
+      [
+        "blue_wool",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "moss_carpet#mix1": {
+    "product": "moss_carpet",
+    "ingredients": [
+      [
+        "moss_block",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "pale_moss_carpet#mix1": {
+    "product": "pale_moss_carpet",
+    "ingredients": [
+      [
+        "pale_moss_block",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "bricks#mix1": {
+    "product": "bricks",
+    "ingredients": [
+      [
+        "brick",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "mossy_cobblestone#mix1": {
+    "product": "mossy_cobblestone",
+    "ingredients": [
+      [
+        "cobblestone",
+        1
+      ],
+      [
+        "moss_block",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "mossy_cobblestone#mix2": {
+    "product": "mossy_cobblestone",
+    "ingredients": [
+      [
+        "cobblestone",
+        1
+      ],
+      [
+        "vine",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "torch#mix1": {
+    "product": "torch",
+    "ingredients": [
+      [
+        "charcoal",
+        1
+      ],
+      [
+        "stick",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "torch#mix2": {
+    "product": "torch",
+    "ingredients": [
+      [
+        "coal",
+        1
+      ],
+      [
+        "stick",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "end_rod#mix1": {
+    "product": "end_rod",
+    "ingredients": [
+      [
+        "blaze_rod",
+        1
+      ],
+      [
+        "popped_chorus_fruit",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "purpur_block#mix1": {
+    "product": "purpur_block",
+    "ingredients": [
+      [
+        "popped_chorus_fruit",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "purpur_pillar#mix1": {
+    "product": "purpur_pillar",
+    "ingredients": [
+      [
+        "purpur_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "crafting_table#mix1": {
+    "product": "crafting_table",
+    "ingredients": [
+      [
+        "bamboo_planks",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "crafting_table#mix2": {
+    "product": "crafting_table",
+    "ingredients": [
+      [
+        "warped_planks",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "crafting_table#mix3": {
+    "product": "crafting_table",
+    "ingredients": [
+      [
+        "crimson_planks",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "snow_block#mix1": {
+    "product": "snow_block",
+    "ingredients": [
+      [
+        "snowball",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "clay#mix1": {
+    "product": "clay",
+    "ingredients": [
+      [
+        "clay_ball",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "jack_o_lantern#mix1": {
+    "product": "jack_o_lantern",
+    "ingredients": [
+      [
+        "carved_pumpkin",
+        1
+      ],
+      [
+        "torch",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "polished_basalt#mix1": {
+    "product": "polished_basalt",
+    "ingredients": [
+      [
+        "basalt",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "glowstone#mix1": {
+    "product": "glowstone",
+    "ingredients": [
+      [
+        "glowstone_dust",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "stone_bricks#mix1": {
+    "product": "stone_bricks",
+    "ingredients": [
+      [
+        "stone",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "mossy_stone_bricks#mix1": {
+    "product": "mossy_stone_bricks",
+    "ingredients": [
+      [
+        "moss_block",
+        1
+      ],
+      [
+        "stone_bricks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "mossy_stone_bricks#mix2": {
+    "product": "mossy_stone_bricks",
+    "ingredients": [
+      [
+        "stone_bricks",
+        1
+      ],
+      [
+        "vine",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "chiseled_stone_bricks#mix1": {
+    "product": "chiseled_stone_bricks",
+    "ingredients": [
+      [
+        "stone_brick_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "packed_mud#mix1": {
+    "product": "packed_mud",
+    "ingredients": [
+      [
+        "mud",
+        1
+      ],
+      [
+        "wheat",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "mud_bricks#mix1": {
+    "product": "mud_bricks",
+    "ingredients": [
+      [
+        "packed_mud",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "deepslate_bricks#mix1": {
+    "product": "deepslate_bricks",
+    "ingredients": [
+      [
+        "polished_deepslate",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "deepslate_tiles#mix1": {
+    "product": "deepslate_tiles",
+    "ingredients": [
+      [
+        "deepslate_bricks",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "chiseled_deepslate#mix1": {
+    "product": "chiseled_deepslate",
+    "ingredients": [
+      [
+        "cobbled_deepslate_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "resin_clump#mix1": {
+    "product": "resin_clump",
+    "ingredients": [
+      [
+        "resin_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "resin_bricks#mix1": {
+    "product": "resin_bricks",
+    "ingredients": [
+      [
+        "resin_brick",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "chiseled_resin_bricks#mix1": {
+    "product": "chiseled_resin_bricks",
+    "ingredients": [
+      [
+        "resin_brick_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "nether_bricks#mix1": {
+    "product": "nether_bricks",
+    "ingredients": [
+      [
+        "nether_brick",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "chiseled_nether_bricks#mix1": {
+    "product": "chiseled_nether_bricks",
+    "ingredients": [
+      [
+        "nether_brick_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "end_stone_bricks#mix1": {
+    "product": "end_stone_bricks",
+    "ingredients": [
+      [
+        "end_stone",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "chiseled_quartz_block#mix1": {
+    "product": "chiseled_quartz_block",
+    "ingredients": [
+      [
+        "quartz_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "quartz_block#mix1": {
+    "product": "quartz_block",
+    "ingredients": [
+      [
+        "quartz",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "quartz_bricks#mix1": {
+    "product": "quartz_bricks",
+    "ingredients": [
+      [
+        "quartz_block",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "quartz_pillar#mix1": {
+    "product": "quartz_pillar",
+    "ingredients": [
+      [
+        "quartz_block",
+        2
+      ]
+    ],
+    "produced": 2
+  },
+  "white_carpet#mix1": {
+    "product": "white_carpet",
+    "ingredients": [
+      [
+        "white_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "white_carpet#mix2": {
+    "product": "white_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_carpet#mix1": {
+    "product": "orange_carpet",
+    "ingredients": [
+      [
+        "orange_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "orange_carpet#mix2": {
+    "product": "orange_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "orange_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "magenta_carpet#mix1": {
+    "product": "magenta_carpet",
+    "ingredients": [
+      [
+        "magenta_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "magenta_carpet#mix2": {
+    "product": "magenta_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "magenta_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_blue_carpet#mix1": {
+    "product": "light_blue_carpet",
+    "ingredients": [
+      [
+        "light_blue_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "light_blue_carpet#mix2": {
+    "product": "light_blue_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "light_blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "yellow_carpet#mix1": {
+    "product": "yellow_carpet",
+    "ingredients": [
+      [
+        "yellow_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "yellow_carpet#mix2": {
+    "product": "yellow_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "yellow_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "lime_carpet#mix1": {
+    "product": "lime_carpet",
+    "ingredients": [
+      [
+        "lime_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "lime_carpet#mix2": {
+    "product": "lime_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "lime_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_carpet#mix1": {
+    "product": "pink_carpet",
+    "ingredients": [
+      [
+        "pink_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "pink_carpet#mix2": {
+    "product": "pink_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "pink_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "gray_carpet#mix1": {
+    "product": "gray_carpet",
+    "ingredients": [
+      [
+        "gray_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "gray_carpet#mix2": {
+    "product": "gray_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_carpet#mix1": {
+    "product": "light_gray_carpet",
+    "ingredients": [
+      [
+        "light_gray_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "light_gray_carpet#mix2": {
+    "product": "light_gray_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "light_gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cyan_carpet#mix1": {
+    "product": "cyan_carpet",
+    "ingredients": [
+      [
+        "cyan_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "cyan_carpet#mix2": {
+    "product": "cyan_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "cyan_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "purple_carpet#mix1": {
+    "product": "purple_carpet",
+    "ingredients": [
+      [
+        "purple_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "purple_carpet#mix2": {
+    "product": "purple_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "purple_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "blue_carpet#mix1": {
+    "product": "blue_carpet",
+    "ingredients": [
+      [
+        "blue_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "blue_carpet#mix2": {
+    "product": "blue_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "brown_carpet#mix1": {
+    "product": "brown_carpet",
+    "ingredients": [
+      [
+        "brown_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "brown_carpet#mix2": {
+    "product": "brown_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "brown_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "green_carpet#mix1": {
+    "product": "green_carpet",
+    "ingredients": [
+      [
+        "green_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "green_carpet#mix2": {
+    "product": "green_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "green_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_carpet#mix1": {
+    "product": "red_carpet",
+    "ingredients": [
+      [
+        "red_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "red_carpet#mix2": {
+    "product": "red_carpet",
+    "ingredients": [
+      [
+        "black_carpet",
+        1
+      ],
+      [
+        "red_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "black_carpet#mix1": {
+    "product": "black_carpet",
+    "ingredients": [
+      [
+        "black_wool",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "black_carpet#mix2": {
+    "product": "black_carpet",
+    "ingredients": [
+      [
+        "black_dye",
+        1
+      ],
+      [
+        "blue_carpet",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "prismarine#mix1": {
+    "product": "prismarine",
+    "ingredients": [
+      [
+        "prismarine_shard",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "red_sandstone#mix1": {
+    "product": "red_sandstone",
+    "ingredients": [
+      [
+        "red_sand",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "chiseled_red_sandstone#mix1": {
+    "product": "chiseled_red_sandstone",
+    "ingredients": [
+      [
+        "red_sandstone_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "cut_red_sandstone#mix1": {
+    "product": "cut_red_sandstone",
+    "ingredients": [
+      [
+        "red_sandstone",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "magma_block#mix1": {
+    "product": "magma_block",
+    "ingredients": [
+      [
+        "magma_cream",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "red_nether_bricks#mix1": {
+    "product": "red_nether_bricks",
+    "ingredients": [
+      [
+        "nether_brick",
+        2
+      ],
+      [
+        "nether_wart",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "redstone#mix1": {
+    "product": "redstone",
+    "ingredients": [
+      [
+        "redstone_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "redstone_torch#mix1": {
+    "product": "redstone_torch",
+    "ingredients": [
+      [
+        "redstone",
+        1
+      ],
+      [
+        "stick",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "sticky_piston#mix1": {
+    "product": "sticky_piston",
+    "ingredients": [
+      [
+        "piston",
+        1
+      ],
+      [
+        "slime_ball",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "honey_block#mix1": {
+    "product": "honey_block",
+    "ingredients": [
+      [
+        "honey_bottle",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "lever#mix1": {
+    "product": "lever",
+    "ingredients": [
+      [
+        "cobblestone",
+        1
+      ],
+      [
+        "stick",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "trapped_chest#mix1": {
+    "product": "trapped_chest",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "tripwire_hook",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "stone_button#mix1": {
+    "product": "stone_button",
+    "ingredients": [
+      [
+        "stone",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "polished_blackstone_button#mix1": {
+    "product": "polished_blackstone_button",
+    "ingredients": [
+      [
+        "polished_blackstone",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "oak_button#mix1": {
+    "product": "oak_button",
+    "ingredients": [
+      [
+        "oak_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "spruce_button#mix1": {
+    "product": "spruce_button",
+    "ingredients": [
+      [
+        "spruce_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "birch_button#mix1": {
+    "product": "birch_button",
+    "ingredients": [
+      [
+        "birch_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "jungle_button#mix1": {
+    "product": "jungle_button",
+    "ingredients": [
+      [
+        "jungle_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "acacia_button#mix1": {
+    "product": "acacia_button",
+    "ingredients": [
+      [
+        "acacia_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cherry_button#mix1": {
+    "product": "cherry_button",
+    "ingredients": [
+      [
+        "cherry_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "dark_oak_button#mix1": {
+    "product": "dark_oak_button",
+    "ingredients": [
+      [
+        "dark_oak_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pale_oak_button#mix1": {
+    "product": "pale_oak_button",
+    "ingredients": [
+      [
+        "pale_oak_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "mangrove_button#mix1": {
+    "product": "mangrove_button",
+    "ingredients": [
+      [
+        "mangrove_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "bamboo_button#mix1": {
+    "product": "bamboo_button",
+    "ingredients": [
+      [
+        "bamboo_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "crimson_button#mix1": {
+    "product": "crimson_button",
+    "ingredients": [
+      [
+        "crimson_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "warped_button#mix1": {
+    "product": "warped_button",
+    "ingredients": [
+      [
+        "warped_planks",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "stone_pressure_plate#mix1": {
+    "product": "stone_pressure_plate",
+    "ingredients": [
+      [
+        "stone",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "polished_blackstone_pressure_plate#mix1": {
+    "product": "polished_blackstone_pressure_plate",
+    "ingredients": [
+      [
+        "polished_blackstone",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "light_weighted_pressure_plate#mix1": {
+    "product": "light_weighted_pressure_plate",
+    "ingredients": [
+      [
+        "gold_ingot",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "heavy_weighted_pressure_plate#mix1": {
+    "product": "heavy_weighted_pressure_plate",
+    "ingredients": [
+      [
+        "iron_ingot",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "oak_pressure_plate#mix1": {
+    "product": "oak_pressure_plate",
+    "ingredients": [
+      [
+        "oak_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "spruce_pressure_plate#mix1": {
+    "product": "spruce_pressure_plate",
+    "ingredients": [
+      [
+        "spruce_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "birch_pressure_plate#mix1": {
+    "product": "birch_pressure_plate",
+    "ingredients": [
+      [
+        "birch_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "jungle_pressure_plate#mix1": {
+    "product": "jungle_pressure_plate",
+    "ingredients": [
+      [
+        "jungle_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "acacia_pressure_plate#mix1": {
+    "product": "acacia_pressure_plate",
+    "ingredients": [
+      [
+        "acacia_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "cherry_pressure_plate#mix1": {
+    "product": "cherry_pressure_plate",
+    "ingredients": [
+      [
+        "cherry_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "dark_oak_pressure_plate#mix1": {
+    "product": "dark_oak_pressure_plate",
+    "ingredients": [
+      [
+        "dark_oak_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "pale_oak_pressure_plate#mix1": {
+    "product": "pale_oak_pressure_plate",
+    "ingredients": [
+      [
+        "pale_oak_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "mangrove_pressure_plate#mix1": {
+    "product": "mangrove_pressure_plate",
+    "ingredients": [
+      [
+        "mangrove_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "bamboo_pressure_plate#mix1": {
+    "product": "bamboo_pressure_plate",
+    "ingredients": [
+      [
+        "bamboo_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "crimson_pressure_plate#mix1": {
+    "product": "crimson_pressure_plate",
+    "ingredients": [
+      [
+        "crimson_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "warped_pressure_plate#mix1": {
+    "product": "warped_pressure_plate",
+    "ingredients": [
+      [
+        "warped_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_copper_door#mix1": {
+    "product": "waxed_copper_door",
+    "ingredients": [
+      [
+        "copper_door",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_copper_door#mix1": {
+    "product": "waxed_exposed_copper_door",
+    "ingredients": [
+      [
+        "exposed_copper_door",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_copper_door#mix1": {
+    "product": "waxed_weathered_copper_door",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_copper_door",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_copper_door#mix1": {
+    "product": "waxed_oxidized_copper_door",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_copper_door",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "iron_trapdoor#mix1": {
+    "product": "iron_trapdoor",
+    "ingredients": [
+      [
+        "iron_ingot",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_copper_trapdoor#mix1": {
+    "product": "waxed_copper_trapdoor",
+    "ingredients": [
+      [
+        "copper_trapdoor",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_copper_trapdoor#mix1": {
+    "product": "waxed_exposed_copper_trapdoor",
+    "ingredients": [
+      [
+        "exposed_copper_trapdoor",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_copper_trapdoor#mix1": {
+    "product": "waxed_weathered_copper_trapdoor",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_copper_trapdoor",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_copper_trapdoor#mix1": {
+    "product": "waxed_oxidized_copper_trapdoor",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_copper_trapdoor",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "white_harness#mix1": {
+    "product": "white_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_harness#mix1": {
+    "product": "orange_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "orange_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "magenta_harness#mix1": {
+    "product": "magenta_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "magenta_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_blue_harness#mix1": {
+    "product": "light_blue_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "light_blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "yellow_harness#mix1": {
+    "product": "yellow_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "yellow_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "lime_harness#mix1": {
+    "product": "lime_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "lime_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_harness#mix1": {
+    "product": "pink_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "pink_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "gray_harness#mix1": {
+    "product": "gray_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_harness#mix1": {
+    "product": "light_gray_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "light_gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cyan_harness#mix1": {
+    "product": "cyan_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "cyan_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "purple_harness#mix1": {
+    "product": "purple_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "purple_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "blue_harness#mix1": {
+    "product": "blue_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "brown_harness#mix1": {
+    "product": "brown_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "brown_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "green_harness#mix1": {
+    "product": "green_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "green_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_harness#mix1": {
+    "product": "red_harness",
+    "ingredients": [
+      [
+        "black_harness",
+        1
+      ],
+      [
+        "red_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "black_harness#mix1": {
+    "product": "black_harness",
+    "ingredients": [
+      [
+        "black_dye",
+        1
+      ],
+      [
+        "blue_harness",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "chest_minecart#mix1": {
+    "product": "chest_minecart",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "minecart",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "furnace_minecart#mix1": {
+    "product": "furnace_minecart",
+    "ingredients": [
+      [
+        "furnace",
+        1
+      ],
+      [
+        "minecart",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "tnt_minecart#mix1": {
+    "product": "tnt_minecart",
+    "ingredients": [
+      [
+        "minecart",
+        1
+      ],
+      [
+        "tnt",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "hopper_minecart#mix1": {
+    "product": "hopper_minecart",
+    "ingredients": [
+      [
+        "hopper",
+        1
+      ],
+      [
+        "minecart",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "carrot_on_a_stick#mix1": {
+    "product": "carrot_on_a_stick",
+    "ingredients": [
+      [
+        "carrot",
+        1
+      ],
+      [
+        "fishing_rod",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "warped_fungus_on_a_stick#mix1": {
+    "product": "warped_fungus_on_a_stick",
+    "ingredients": [
+      [
+        "fishing_rod",
+        1
+      ],
+      [
+        "warped_fungus",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "oak_chest_boat#mix1": {
+    "product": "oak_chest_boat",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "oak_boat",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "spruce_chest_boat#mix1": {
+    "product": "spruce_chest_boat",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "spruce_boat",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "birch_chest_boat#mix1": {
+    "product": "birch_chest_boat",
+    "ingredients": [
+      [
+        "birch_boat",
+        1
+      ],
+      [
+        "chest",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "jungle_chest_boat#mix1": {
+    "product": "jungle_chest_boat",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "jungle_boat",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "acacia_chest_boat#mix1": {
+    "product": "acacia_chest_boat",
+    "ingredients": [
+      [
+        "acacia_boat",
+        1
+      ],
+      [
+        "chest",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cherry_chest_boat#mix1": {
+    "product": "cherry_chest_boat",
+    "ingredients": [
+      [
+        "cherry_boat",
+        1
+      ],
+      [
+        "chest",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "dark_oak_chest_boat#mix1": {
+    "product": "dark_oak_chest_boat",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "dark_oak_boat",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pale_oak_chest_boat#mix1": {
+    "product": "pale_oak_chest_boat",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "pale_oak_boat",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "mangrove_chest_boat#mix1": {
+    "product": "mangrove_chest_boat",
+    "ingredients": [
+      [
+        "chest",
+        1
+      ],
+      [
+        "mangrove_boat",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "bamboo_chest_raft#mix1": {
+    "product": "bamboo_chest_raft",
+    "ingredients": [
+      [
+        "bamboo_raft",
+        1
+      ],
+      [
+        "chest",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "flint_and_steel#mix1": {
+    "product": "flint_and_steel",
+    "ingredients": [
+      [
+        "flint",
+        1
+      ],
+      [
+        "iron_ingot",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "coal#mix1": {
+    "product": "coal",
+    "ingredients": [
+      [
+        "coal_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "diamond#mix1": {
+    "product": "diamond",
+    "ingredients": [
+      [
+        "diamond_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "emerald#mix1": {
+    "product": "emerald",
+    "ingredients": [
+      [
+        "emerald_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "lapis_lazuli#mix1": {
+    "product": "lapis_lazuli",
+    "ingredients": [
+      [
+        "lapis_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "raw_iron#mix1": {
+    "product": "raw_iron",
+    "ingredients": [
+      [
+        "raw_iron_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "iron_ingot#mix1": {
+    "product": "iron_ingot",
+    "ingredients": [
+      [
+        "iron_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "raw_copper#mix1": {
+    "product": "raw_copper",
+    "ingredients": [
+      [
+        "raw_copper_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "copper_ingot#mix1": {
+    "product": "copper_ingot",
+    "ingredients": [
+      [
+        "copper_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "copper_ingot#mix2": {
+    "product": "copper_ingot",
+    "ingredients": [
+      [
+        "waxed_copper_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "raw_gold#mix1": {
+    "product": "raw_gold",
+    "ingredients": [
+      [
+        "raw_gold_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "gold_ingot#mix1": {
+    "product": "gold_ingot",
+    "ingredients": [
+      [
+        "gold_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "netherite_ingot#mix1": {
+    "product": "netherite_ingot",
+    "ingredients": [
+      [
+        "netherite_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "stick#mix1": {
+    "product": "stick",
+    "ingredients": [
+      [
+        "bamboo_planks",
+        2
+      ]
+    ],
+    "produced": 4
+  },
+  "stick#mix2": {
+    "product": "stick",
+    "ingredients": [
+      [
+        "warped_planks",
+        2
+      ]
+    ],
+    "produced": 4
+  },
+  "stick#mix3": {
+    "product": "stick",
+    "ingredients": [
+      [
+        "crimson_planks",
+        2
+      ]
+    ],
+    "produced": 4
+  },
+  "stick#mix4": {
+    "product": "stick",
+    "ingredients": [
+      [
+        "bamboo",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "mushroom_stew#mix1": {
+    "product": "mushroom_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "wheat#mix1": {
+    "product": "wheat",
+    "ingredients": [
+      [
+        "hay_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "leather#mix1": {
+    "product": "leather",
+    "ingredients": [
+      [
+        "rabbit_hide",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "book#mix1": {
+    "product": "book",
+    "ingredients": [
+      [
+        "leather",
+        1
+      ],
+      [
+        "paper",
+        3
+      ]
+    ],
+    "produced": 1
+  },
+  "slime_ball#mix1": {
+    "product": "slime_ball",
+    "ingredients": [
+      [
+        "slime_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "bundle#mix1": {
+    "product": "bundle",
+    "ingredients": [
+      [
+        "leather",
+        1
+      ],
+      [
+        "string",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "white_dye#mix1": {
+    "product": "white_dye",
+    "ingredients": [
+      [
+        "bone_meal",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "white_dye#mix2": {
+    "product": "white_dye",
+    "ingredients": [
+      [
+        "lily_of_the_valley",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_dye#mix1": {
+    "product": "orange_dye",
+    "ingredients": [
+      [
+        "open_eyeblossom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_dye#mix2": {
+    "product": "orange_dye",
+    "ingredients": [
+      [
+        "orange_tulip",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_dye#mix3": {
+    "product": "orange_dye",
+    "ingredients": [
+      [
+        "red_dye",
+        1
+      ],
+      [
+        "yellow_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "orange_dye#mix4": {
+    "product": "orange_dye",
+    "ingredients": [
+      [
+        "torchflower",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "magenta_dye#mix1": {
+    "product": "magenta_dye",
+    "ingredients": [
+      [
+        "allium",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "magenta_dye#mix2": {
+    "product": "magenta_dye",
+    "ingredients": [
+      [
+        "blue_dye",
+        1
+      ],
+      [
+        "pink_dye",
+        1
+      ],
+      [
+        "red_dye",
+        1
+      ]
+    ],
+    "produced": 3
+  },
+  "magenta_dye#mix3": {
+    "product": "magenta_dye",
+    "ingredients": [
+      [
+        "blue_dye",
+        1
+      ],
+      [
+        "red_dye",
+        2
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "magenta_dye#mix4": {
+    "product": "magenta_dye",
+    "ingredients": [
+      [
+        "lilac",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "magenta_dye#mix5": {
+    "product": "magenta_dye",
+    "ingredients": [
+      [
+        "pink_dye",
+        1
+      ],
+      [
+        "purple_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "light_blue_dye#mix1": {
+    "product": "light_blue_dye",
+    "ingredients": [
+      [
+        "blue_orchid",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_blue_dye#mix2": {
+    "product": "light_blue_dye",
+    "ingredients": [
+      [
+        "blue_dye",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "yellow_dye#mix1": {
+    "product": "yellow_dye",
+    "ingredients": [
+      [
+        "dandelion",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "yellow_dye#mix2": {
+    "product": "yellow_dye",
+    "ingredients": [
+      [
+        "sunflower",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "yellow_dye#mix3": {
+    "product": "yellow_dye",
+    "ingredients": [
+      [
+        "wildflowers",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "lime_dye#mix1": {
+    "product": "lime_dye",
+    "ingredients": [
+      [
+        "green_dye",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "pink_dye#mix1": {
+    "product": "pink_dye",
+    "ingredients": [
+      [
+        "cactus_flower",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_dye#mix2": {
+    "product": "pink_dye",
+    "ingredients": [
+      [
+        "peony",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "pink_dye#mix3": {
+    "product": "pink_dye",
+    "ingredients": [
+      [
+        "pink_petals",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_dye#mix4": {
+    "product": "pink_dye",
+    "ingredients": [
+      [
+        "pink_tulip",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_dye#mix5": {
+    "product": "pink_dye",
+    "ingredients": [
+      [
+        "red_dye",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "gray_dye#mix1": {
+    "product": "gray_dye",
+    "ingredients": [
+      [
+        "black_dye",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "gray_dye#mix2": {
+    "product": "gray_dye",
+    "ingredients": [
+      [
+        "closed_eyeblossom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_dye#mix1": {
+    "product": "light_gray_dye",
+    "ingredients": [
+      [
+        "azure_bluet",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_dye#mix2": {
+    "product": "light_gray_dye",
+    "ingredients": [
+      [
+        "black_dye",
+        1
+      ],
+      [
+        "white_dye",
+        2
+      ]
+    ],
+    "produced": 3
+  },
+  "light_gray_dye#mix3": {
+    "product": "light_gray_dye",
+    "ingredients": [
+      [
+        "gray_dye",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "light_gray_dye#mix4": {
+    "product": "light_gray_dye",
+    "ingredients": [
+      [
+        "oxeye_daisy",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_dye#mix5": {
+    "product": "light_gray_dye",
+    "ingredients": [
+      [
+        "white_tulip",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cyan_dye#mix1": {
+    "product": "cyan_dye",
+    "ingredients": [
+      [
+        "blue_dye",
+        1
+      ],
+      [
+        "green_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "cyan_dye#mix2": {
+    "product": "cyan_dye",
+    "ingredients": [
+      [
+        "pitcher_plant",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "purple_dye#mix1": {
+    "product": "purple_dye",
+    "ingredients": [
+      [
+        "blue_dye",
+        1
+      ],
+      [
+        "red_dye",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "blue_dye#mix1": {
+    "product": "blue_dye",
+    "ingredients": [
+      [
+        "lapis_lazuli",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "blue_dye#mix2": {
+    "product": "blue_dye",
+    "ingredients": [
+      [
+        "cornflower",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "brown_dye#mix1": {
+    "product": "brown_dye",
+    "ingredients": [
+      [
+        "cocoa_beans",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_dye#mix1": {
+    "product": "red_dye",
+    "ingredients": [
+      [
+        "beetroot",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_dye#mix2": {
+    "product": "red_dye",
+    "ingredients": [
+      [
+        "poppy",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_dye#mix3": {
+    "product": "red_dye",
+    "ingredients": [
+      [
+        "rose_bush",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "red_dye#mix4": {
+    "product": "red_dye",
+    "ingredients": [
+      [
+        "red_tulip",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "black_dye#mix1": {
+    "product": "black_dye",
+    "ingredients": [
+      [
+        "ink_sac",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "black_dye#mix2": {
+    "product": "black_dye",
+    "ingredients": [
+      [
+        "wither_rose",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "bone_meal#mix1": {
+    "product": "bone_meal",
+    "ingredients": [
+      [
+        "bone",
+        1
+      ]
+    ],
+    "produced": 3
+  },
+  "bone_meal#mix2": {
+    "product": "bone_meal",
+    "ingredients": [
+      [
+        "bone_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "sugar#mix1": {
+    "product": "sugar",
+    "ingredients": [
+      [
+        "honey_bottle",
+        1
+      ]
+    ],
+    "produced": 3
+  },
+  "sugar#mix2": {
+    "product": "sugar",
+    "ingredients": [
+      [
+        "sugar_cane",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "white_bed#mix1": {
+    "product": "white_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_bed#mix1": {
+    "product": "orange_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "orange_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "magenta_bed#mix1": {
+    "product": "magenta_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "magenta_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_blue_bed#mix1": {
+    "product": "light_blue_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "light_blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "yellow_bed#mix1": {
+    "product": "yellow_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "yellow_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "lime_bed#mix1": {
+    "product": "lime_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "lime_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_bed#mix1": {
+    "product": "pink_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "pink_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "gray_bed#mix1": {
+    "product": "gray_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_bed#mix1": {
+    "product": "light_gray_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "light_gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cyan_bed#mix1": {
+    "product": "cyan_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "cyan_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "purple_bed#mix1": {
+    "product": "purple_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "purple_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "blue_bed#mix1": {
+    "product": "blue_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "brown_bed#mix1": {
+    "product": "brown_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "brown_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "green_bed#mix1": {
+    "product": "green_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "green_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_bed#mix1": {
+    "product": "red_bed",
+    "ingredients": [
+      [
+        "black_bed",
+        1
+      ],
+      [
+        "red_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "black_bed#mix1": {
+    "product": "black_bed",
+    "ingredients": [
+      [
+        "black_dye",
+        1
+      ],
+      [
+        "blue_bed",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "shears#mix1": {
+    "product": "shears",
+    "ingredients": [
+      [
+        "iron_ingot",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "dried_kelp#mix1": {
+    "product": "dried_kelp",
+    "ingredients": [
+      [
+        "dried_kelp_block",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "pumpkin_seeds#mix1": {
+    "product": "pumpkin_seeds",
+    "ingredients": [
+      [
+        "pumpkin",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "melon_seeds#mix1": {
+    "product": "melon_seeds",
+    "ingredients": [
+      [
+        "melon_slice",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "gold_nugget#mix1": {
+    "product": "gold_nugget",
+    "ingredients": [
+      [
+        "gold_ingot",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "fermented_spider_eye#mix1": {
+    "product": "fermented_spider_eye",
+    "ingredients": [
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "spider_eye",
+        1
+      ],
+      [
+        "sugar",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "blaze_powder#mix1": {
+    "product": "blaze_powder",
+    "ingredients": [
+      [
+        "blaze_rod",
+        1
+      ]
+    ],
+    "produced": 2
+  },
+  "magma_cream#mix1": {
+    "product": "magma_cream",
+    "ingredients": [
+      [
+        "blaze_powder",
+        1
+      ],
+      [
+        "slime_ball",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "ender_eye#mix1": {
+    "product": "ender_eye",
+    "ingredients": [
+      [
+        "blaze_powder",
+        1
+      ],
+      [
+        "ender_pearl",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "fire_charge#mix1": {
+    "product": "fire_charge",
+    "ingredients": [
+      [
+        "blaze_powder",
+        1
+      ],
+      [
+        "coal",
+        1
+      ],
+      [
+        "gunpowder",
+        1
+      ]
+    ],
+    "produced": 3
+  },
+  "wind_charge#mix1": {
+    "product": "wind_charge",
+    "ingredients": [
+      [
+        "breeze_rod",
+        1
+      ]
+    ],
+    "produced": 4
+  },
+  "writable_book#mix1": {
+    "product": "writable_book",
+    "ingredients": [
+      [
+        "book",
+        1
+      ],
+      [
+        "feather",
+        1
+      ],
+      [
+        "ink_sac",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "mace#mix1": {
+    "product": "mace",
+    "ingredients": [
+      [
+        "breeze_rod",
+        1
+      ],
+      [
+        "heavy_core",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "glow_item_frame#mix1": {
+    "product": "glow_item_frame",
+    "ingredients": [
+      [
+        "glow_ink_sac",
+        1
+      ],
+      [
+        "item_frame",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pumpkin_pie#mix1": {
+    "product": "pumpkin_pie",
+    "ingredients": [
+      [
+        "egg",
+        1
+      ],
+      [
+        "pumpkin",
+        1
+      ],
+      [
+        "sugar",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "firework_rocket#mix1": {
+    "product": "firework_rocket",
+    "ingredients": [
+      [
+        "gunpowder",
+        1
+      ],
+      [
+        "paper",
+        1
+      ]
+    ],
+    "produced": 3
+  },
+  "iron_nugget#mix1": {
+    "product": "iron_nugget",
+    "ingredients": [
+      [
+        "iron_ingot",
+        1
+      ]
+    ],
+    "produced": 9
+  },
+  "suspicious_stew#mix1": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "allium",
+        1
+      ],
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix2": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "azure_bluet",
+        1
+      ],
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix3": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "blue_orchid",
+        1
+      ],
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix4": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "closed_eyeblossom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix5": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "cornflower",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix6": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "dandelion",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix7": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "lily_of_the_valley",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix8": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "open_eyeblossom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix9": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "orange_tulip",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix10": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "oxeye_daisy",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix11": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "pink_tulip",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix12": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "poppy",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix13": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ],
+      [
+        "red_tulip",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix14": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ],
+      [
+        "torchflower",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix15": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ],
+      [
+        "white_tulip",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "suspicious_stew#mix16": {
+    "product": "suspicious_stew",
+    "ingredients": [
+      [
+        "bowl",
+        1
+      ],
+      [
+        "brown_mushroom",
+        1
+      ],
+      [
+        "red_mushroom",
+        1
+      ],
+      [
+        "wither_rose",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix1": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "cherry_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix2": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "bamboo_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix3": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "mangrove_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix4": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "string",
+        2
+      ],
+      [
+        "warped_planks",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix5": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "crimson_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix6": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "pale_oak_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix7": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "dark_oak_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix8": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "acacia_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix9": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "jungle_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix10": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "birch_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix11": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "spruce_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "loom#mix12": {
+    "product": "loom",
+    "ingredients": [
+      [
+        "oak_planks",
+        2
+      ],
+      [
+        "string",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "flower_banner_pattern#mix1": {
+    "product": "flower_banner_pattern",
+    "ingredients": [
+      [
+        "oxeye_daisy",
+        1
+      ],
+      [
+        "paper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "creeper_banner_pattern#mix1": {
+    "product": "creeper_banner_pattern",
+    "ingredients": [
+      [
+        "creeper_head",
+        1
+      ],
+      [
+        "paper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "skull_banner_pattern#mix1": {
+    "product": "skull_banner_pattern",
+    "ingredients": [
+      [
+        "paper",
+        1
+      ],
+      [
+        "wither_skeleton_skull",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "mojang_banner_pattern#mix1": {
+    "product": "mojang_banner_pattern",
+    "ingredients": [
+      [
+        "enchanted_golden_apple",
+        1
+      ],
+      [
+        "paper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "field_masoned_banner_pattern#mix1": {
+    "product": "field_masoned_banner_pattern",
+    "ingredients": [
+      [
+        "bricks",
+        1
+      ],
+      [
+        "paper",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "bordure_indented_banner_pattern#mix1": {
+    "product": "bordure_indented_banner_pattern",
+    "ingredients": [
+      [
+        "paper",
+        1
+      ],
+      [
+        "vine",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "honeycomb_block#mix1": {
+    "product": "honeycomb_block",
+    "ingredients": [
+      [
+        "honeycomb",
+        4
+      ]
+    ],
+    "produced": 1
+  },
+  "polished_blackstone#mix1": {
+    "product": "polished_blackstone",
+    "ingredients": [
+      [
+        "blackstone",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "chiseled_polished_blackstone#mix1": {
+    "product": "chiseled_polished_blackstone",
+    "ingredients": [
+      [
+        "polished_blackstone_slab",
+        2
+      ]
+    ],
+    "produced": 1
+  },
+  "polished_blackstone_bricks#mix1": {
+    "product": "polished_blackstone_bricks",
+    "ingredients": [
+      [
+        "polished_blackstone",
+        4
+      ]
+    ],
+    "produced": 4
+  },
+  "candle#mix1": {
+    "product": "candle",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "string",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "white_candle#mix1": {
+    "product": "white_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "white_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "orange_candle#mix1": {
+    "product": "orange_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "orange_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "magenta_candle#mix1": {
+    "product": "magenta_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "magenta_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_blue_candle#mix1": {
+    "product": "light_blue_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "light_blue_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "yellow_candle#mix1": {
+    "product": "yellow_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "yellow_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "lime_candle#mix1": {
+    "product": "lime_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "lime_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "pink_candle#mix1": {
+    "product": "pink_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "pink_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "gray_candle#mix1": {
+    "product": "gray_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "light_gray_candle#mix1": {
+    "product": "light_gray_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "light_gray_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "cyan_candle#mix1": {
+    "product": "cyan_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "cyan_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "purple_candle#mix1": {
+    "product": "purple_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "purple_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "blue_candle#mix1": {
+    "product": "blue_candle",
+    "ingredients": [
+      [
+        "blue_dye",
+        1
+      ],
+      [
+        "candle",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "brown_candle#mix1": {
+    "product": "brown_candle",
+    "ingredients": [
+      [
+        "brown_dye",
+        1
+      ],
+      [
+        "candle",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "green_candle#mix1": {
+    "product": "green_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "green_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "red_candle#mix1": {
+    "product": "red_candle",
+    "ingredients": [
+      [
+        "candle",
+        1
+      ],
+      [
+        "red_dye",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "black_candle#mix1": {
+    "product": "black_candle",
+    "ingredients": [
+      [
+        "black_dye",
+        1
+      ],
+      [
+        "candle",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_copper_grate#mix1": {
+    "product": "waxed_copper_grate",
+    "ingredients": [
+      [
+        "copper_grate",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_copper_grate#mix1": {
+    "product": "waxed_exposed_copper_grate",
+    "ingredients": [
+      [
+        "exposed_copper_grate",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_copper_grate#mix1": {
+    "product": "waxed_weathered_copper_grate",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_copper_grate",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_copper_grate#mix1": {
+    "product": "waxed_oxidized_copper_grate",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_copper_grate",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_copper_bulb#mix1": {
+    "product": "waxed_copper_bulb",
+    "ingredients": [
+      [
+        "copper_bulb",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_exposed_copper_bulb#mix1": {
+    "product": "waxed_exposed_copper_bulb",
+    "ingredients": [
+      [
+        "exposed_copper_bulb",
+        1
+      ],
+      [
+        "honeycomb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_weathered_copper_bulb#mix1": {
+    "product": "waxed_weathered_copper_bulb",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "weathered_copper_bulb",
+        1
+      ]
+    ],
+    "produced": 1
+  },
+  "waxed_oxidized_copper_bulb#mix1": {
+    "product": "waxed_oxidized_copper_bulb",
+    "ingredients": [
+      [
+        "honeycomb",
+        1
+      ],
+      [
+        "oxidized_copper_bulb",
+        1
+      ]
+    ],
+    "produced": 1
+  }
+}

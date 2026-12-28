@@ -188,3 +188,59 @@ def test_equipment_normal_select_exact_owner_and_hold(tmp_path, monkeypatch, fau
             await asyncio.wait_for(worker, 2)
 
     asyncio.run(run())
+
+
+def test_generic_armor_runtime_exposes_alternatives_and_respects_selected_slot(tmp_path, monkeypatch):
+    root = tmp_path / "self"
+    journal = EffectJournal.create(root / "world.sqlite3", create(root, "test", []))
+    selected = "armor:head:leather_helmet:10"
+
+    class Child(EquipmentChild):
+        def __init__(self):
+            super().__init__(journal, None)
+            self.gear = [0] * 40
+            self.gear[4:6] = [4, 1]  # iron and leather, exact wire IDs
+
+        async def receive(self):
+            row = await ScriptedChild.receive(self)
+            if not isinstance(row, MineflayerObservation):
+                return row
+            inventory = tuple(MineflayerInventoryItem({1: "leather_helmet", 4: "iron_helmet"}[code], 1, slot)
+                              for slot, code in enumerate(self.gear[4:], 9) if code)
+            return replace(row, snapshot=replace(row.snapshot, inventory=inventory,
+                                                   equipment=EquipmentView(tuple(self.gear), self.proof)))
+
+        async def send_equipment(self, key, *, witness, effect_name, target=None):
+            assert target == selected and effect_name == "equip_armor"
+            assert records(self.journal)[-1][2:] == ("PREPARED_UNRESOLVED", None)
+            self.gear[0], self.gear[5] = self.gear[5], 0
+            self.proof = key
+            self.sent.append(effect_name)
+            self.ack(key, effect_name)
+
+    class Choose(MockBackend):
+        async def select(self, prompt, identifiers):
+            rows = {k: v["skill"]["target"] for k,v in json.loads(prompt)["options"].items()
+                    if isinstance(v, dict) and v["skill"]["operation"] == "USE"}
+            if selected not in rows.values():
+                return next(k for k in identifiers if json.loads(prompt)["options"][k] == "DEFER")
+            assert set(rows.values()) == {selected, "armor:head:iron_helmet:9"}
+            return next(k for k, target in rows.items() if target == selected)
+
+    child = Child()
+    async def launch(*args, **kwargs):
+        return child
+    monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+    body = LiveBody(child.started.config, journal=journal, operations=frozenset({"USE", "UNUSE"}))
+
+    async def run():
+        stop, worker, session = await started(root, Choose(), body)
+        try:
+            await until(lambda: bool(events(session, "RUN_ENDED")))
+            assert events(session, "RUN_ENDED")[0]["target"] == selected
+            assert events(session, "RUN_ENDED")[0]["reason"] == "OBSERVED_EQUIPPED"
+            assert child.sent == ["equip_armor"] and child.gear[0] == 1 and journal.ready()
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 2)
+    asyncio.run(run())

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from relay_v02.menu import menu_item
 from relay_v02.perception import State
+from relay_v02.prerequisites import production_delta_matches
 
 MENU_EFFECTS = {
     "OPEN": "menu_open",
@@ -29,7 +30,7 @@ _SLOT = re.compile(
     r"(withdraw|deposit):([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*):(\d+):(\d+):(\d+):([1-9][0-9]*):([a-z0-9_]+)(?::(input|fuel))?"
 )
 _CLOSE = re.compile(r"close:([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*)")
-_CRAFT = re.compile(r"craft:([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*):(\d+):([a-z][a-z0-9_]{0,63})")
+_CRAFT = re.compile(r"craft:([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*):(\d+):([a-z][a-z0-9_]{0,63})(?:~([0-9]+(?:-[0-9]+){2,18}))?")
 
 
 # Actual loaded-menu readback contract. Production knowledge derives from this same layout.
@@ -242,7 +243,7 @@ def decode_menu(row, *, extended=False):
     if recipes is not None:
         _require(type(recipes) is list and len(recipes) <= 64 and all(
             _generic_recipe(v, stock_ids) for v in recipes
-        ) and len({v["name"] for v in recipes}) == len(recipes))
+        ) and len({(v["name"], v.get("variant")) for v in recipes}) == len(recipes))
     offers = row["offers"]
     _require(
         type(offers) is list
@@ -265,7 +266,7 @@ def decode_menu(row, *, extended=False):
         else:
             _require(_binding(x, r, stock_ids))
             if recipes is not None and x.startswith("craft:"):
-                _require(any(v["name"] == menu_item(x) for v in recipes))
+                _require(any(_recipe_bound(v, x) for v in recipes))
     open_states = row.get("open_states")
     if open_states is not None:
         _require(type(open_states) is dict and len(open_states) <= 8
@@ -429,7 +430,7 @@ def proof_valid(p, lease, stock_ids=None, *, generic=False):
 
 def _generic_recipe(recipe, ids):
     return bool(ids is not None and type(recipe) is dict
-                and set(recipe) == {"name","inputs","output_id","produced","loaded"}
+                and set(recipe) in ({"name","inputs","output_id","produced","loaded"},{"name","inputs","output_id","produced","loaded","variant"})
                 and recipe["loaded"] is True and type(recipe["name"]) is str
                 and recipe["name"] in ids and recipe["output_id"] == ids[recipe["name"]]
                 and type(recipe["produced"]) is int and 1 <= recipe["produced"] <= 64
@@ -439,22 +440,35 @@ def _generic_recipe(recipe, ids):
                         and type(p["id"]) is int and p["id"] in ids.values()
                         and type(p["count"]) is int and p["count"] == 1
                         for p in recipe["inputs"])
-                and len({p["slot"] for p in recipe["inputs"]}) == len(recipe["inputs"]))
+                and len({p["slot"] for p in recipe["inputs"]}) == len(recipe["inputs"])
+                and ("variant" not in recipe or recipe["variant"] == _recipe_variant(recipe)))
+
+
+def _recipe_variant(recipe):
+    return "-".join(map(str, (recipe["produced"], *(v for key, n in sorted(Counter(
+        p["id"] for p in recipe["inputs"]).items()) for v in (key,n)))))
+
+
+def _recipe_bound(recipe, target):
+    return (menu_item(target) == recipe["name"] and
+            (target.rpartition("~")[2] if "~" in target else None) == recipe.get("variant"))
 
 
 def _generic_loaded_craft(recipe, target, before, after, ids):
-    if (not _generic_recipe(recipe, ids) or menu_item(target) != recipe["name"]
+    if (not _generic_recipe(recipe, ids) or not _recipe_bound(recipe, target)
             or any(s["count"] for s in (*before[:10], *after[:10]))):
         return False
-    delta = Counter()
-    for a,b in zip(before[10:],after[10:],strict=True):
-        if a["count"]:
-            delta[a["id"]] -= a["count"]
-        if b["count"]:
-            delta[b["id"]] += b["count"]
-    expected = Counter({recipe["output_id"]: recipe["produced"]})
-    expected.subtract(p["id"] for p in recipe["inputs"])
-    return delta == expected
+    def counts(slots):
+        result = Counter()
+        for slot in slots:
+            if slot["count"]:
+                result[slot["id"]] += slot["count"]
+        return result
+    return production_delta_matches(
+        counts(before[10:]), counts(after[10:]),
+        tuple(Counter(p["id"] for p in recipe["inputs"]).items()),
+        recipe["output_id"], recipe["produced"],
+    )
 
 
 def _loaded_craft(recipe, target, before, after, stock_ids):
@@ -513,7 +527,7 @@ def menu_binding(row, operation, target):
         if lease["shape"]["kind"] == "chest" and not menu.owned_container:
             return None
     if operation == "TABLE_CRAFT" and menu.recipe_offers is not None and not any(
-        r["name"] == menu_item(target) for r in menu.recipe_offers
+        _recipe_bound(r, target) for r in menu.recipe_offers
     ):
         return None
     if lease is not None and lease["actor"] != row.snapshot.actor.entity_id:

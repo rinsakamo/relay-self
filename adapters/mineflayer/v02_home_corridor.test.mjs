@@ -27,11 +27,15 @@ function scenario (homeCorridor, start = 0.5) {
   const bot = new EventEmitter()
   const entity = { id: 4, type: 'player', uuid: 'actor', yaw: Math.PI,
     position: new Point(0.5, -60, start), velocity: new Point(0, 0, 0), effects: {}, onGround: true }
-  Object.assign(bot, { entity, entities: { 4: entity }, game: { gameMode: 'survival' }, world: {},
+  const palette = ['air', 'oak_planks', 'stone']
+  const shapes = [[0, 0, 0, 1, 1, 1]]
+  const registry = { blocksByStateId: Object.fromEntries(palette.map((name, i) =>
+    [i, { name, shapes: name === 'air' ? [] : shapes }])) }
+  Object.assign(bot, { registry, entity, entities: { 4: entity }, game: { gameMode: 'survival' }, world: {},
     health: 20, physicsEnabled: true, _client: Object.assign(new EventEmitter(), {state: 'play'}),
     getControlState: () => false, blockAt: p => ({
       name: p.y !== -61 ? 'air' : p.z === 1 ? 'oak_planks' : 'stone',
-      position: p, stateId: 1, shapes: p.y === -61 ? [[0, 0, 0, 1, 1, 1]] : []
+      position: p, stateId: p.y !== -61 ? 0 : p.z === 1 ? 1 : 2, shapes: p.y === -61 ? shapes : []
     }) })
   const snap = () => ({
     actor: { entity_id: 4, spawn_seq: 1 }, position: entity.position, health: 20,

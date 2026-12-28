@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from .recent import remember_recent
+
 _RESUME_MAX_AGE = 256
 _MAX_BURNED = 64
 
@@ -27,7 +29,7 @@ class ResumeBook:
 
     def __init__(self):
         self._pending: tuple[ResumeTarget, int] | None = None
-        self._burned: set[ResumeTarget] = set()
+        self._burned: dict[ResumeTarget, None] = {}
         self._scope = None
 
     @property
@@ -40,9 +42,11 @@ class ResumeBook:
         if self._scope != target.scope:
             self.clear()
             self._scope = target.scope
-        if target in self._burned or len(self._burned) >= _MAX_BURNED:
+        if target in self._burned:
+            # The same positive recent interruption cannot reopen its motive.
+            remember_recent(self._burned, target, None, _MAX_BURNED)
             return False
-        self._burned.add(target)
+        remember_recent(self._burned, target, None, _MAX_BURNED)
         self._pending = (target, sequence)
         return True
 

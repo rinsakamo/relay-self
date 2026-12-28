@@ -117,7 +117,7 @@ def test_observation_removal_and_unknown_have_distinct_values(monkeypatch, tmp_p
             ("BodyHealth", "self"): None,
             ("BodyHunger", "self"): None,
             ("BodyOxygen", "self"): 20,
-            **{("Inventory", name): None if name == "apple" else 0
+            **{("Inventory", name): 70 if name == "apple" else 0
                for name in minecraft_food_profile()["edible"]},
         }
         ref = Ref("self", "runtime-session", "run", "request")

@@ -232,3 +232,18 @@ test('drop stale origin before click is unissued, independent readback failure a
  assert.equal(a.clicks.length,0)
  assert.equal(b.clicks.length,1)
 })
+
+test('explicit ordinary stack choice binds count and slot without a material preference',async()=>{
+  const s=fixture()
+  assert.ok(s.witness.release.offers.includes('cobblestone:9:64'))
+  assert.ok(s.witness.release.offers.includes('dirt:11:1'))
+  const selected={...s.command,target:'cobblestone:9:64'}
+  await s.release.perform(selected,s.witness,()=>true)
+  assert.deepEqual(s.clicks,[[9,1,4]])
+  assert.equal(s.release.read(s.snapshot,'r:after:0',9).readback,null)
+  s.snapshot.observed_objects.drops[0].item='cobblestone'
+  s.drop.getDroppedItem=()=>({name:'cobblestone',type:4,count:64,metadata:0,nbt:null,components:[],removedComponents:[]})
+  assert.deepEqual(s.release.read(s.snapshot,'r:after:0',9).readback,{
+    witness:'r:before',slot:9,entity_id:19,born_seq:5,item:'cobblestone',count:64
+  })
+})

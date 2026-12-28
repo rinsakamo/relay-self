@@ -46,11 +46,12 @@ export function nativeAgro (bot, columns, RaycastIterator, playerWindow, ready, 
   const farmSeeds=new Set(Object.values(crops).map(c=>c.seed))
   const ordinaryTool = item=>{
     const nbt=item?.nbt
+    const registered=bot.registry.itemsByName[item?.name]
+    const durable=hoes.has(item?.name)||Number.isSafeInteger(registered?.maxDurability)&&registered.maxDurability>0
     const damageOnly=nbt?.type==='compound'&&Object.keys(nbt.value??{}).length===1&&nbt.value.Damage?.type==='int'
     return item&&bot.registry.itemsByName[item.name]?.id===item.type&&item.metadata===0&&
-      (nbt==null||hoes.has(item.name)&&damageOnly)&&(item.components?.length===0||hoes.has(item.name)&&item.components?.length===1&&item.components[0]?.type==='damage'&&Number.isSafeInteger(item.components[0].data)&&item.components[0].data>=0)&&item.removedComponents?.length===0&&
-      Number.isSafeInteger(item.count)&&item.count>0&&item.count<=64&&(!hoes.has(item.name)||item.count===1)&&
-      (hoes.has(item.name)||farmSeeds.has(item.name))
+      (nbt==null||durable&&damageOnly)&&(item.components?.length===0||durable&&item.components?.length===1&&item.components[0]?.type==='damage'&&Number.isSafeInteger(item.components[0].data)&&item.components[0].data>=0)&&item.removedComponents?.length===0&&
+      Number.isSafeInteger(item.count)&&item.count>0&&item.count<=Math.min(64,registered.stackSize??64)&&(!durable||item.count===1)
   }
   const selected=()=>36+bot.quickBarSlot
   const plainSlot=slot=>{
@@ -130,6 +131,19 @@ export function nativeAgro (bot, columns, RaycastIterator, playerWindow, ready, 
     }).flat()
     // Stable profile order, not a preference for stock/harvest. Each row
     // supplies a current physical offer for each independent operation.
+    // Hand swaps are ordinary equipment operations, independent of a farm.
+    // Only a real, distinct registered durable item in main storage is offered;
+    // the selected slot and the exact source are rechecked before the write.
+    const carried=plainSlot(selected())
+    if(carried)for(let source=9;source<=35;source++){
+      const i=bot.inventory.slots[source],row=plainSlot(source)
+      if(!row?.[0]||row[0]===carried[0]||choices.some(v=>v.prepare?.source===source)||
+         !Number.isSafeInteger(bot.registry.itemsByName[row[0]]?.maxDurability)||
+         bot.registry.itemsByName[row[0]].maxDurability<=0)continue
+      const base=choices[0]
+      choices.push({...base,sow:null,harvest:null,till:undefined,tool:undefined,
+        prepare:{generic:true,cell:[x,y,z],source,hand:selected(),item:row[0],count:row[1],carried:carried[0],carried_count:carried[1],damage:i.durabilityUsed??null,carried_damage:bot.inventory.slots[selected()]?.durabilityUsed??null}})
+    }
     const available=choices.filter(v=>v.sow||v.harvest||v.till||v.prepare)
     const primary=forced?choices.find(v=>(v.crop??'wheat')===forced):available[0]??choices[0]
     const alternatives=available.filter(v=>v!==primary)
@@ -372,7 +386,9 @@ export function nativeAgro (bot, columns, RaycastIterator, playerWindow, ready, 
         if(mark.effect===PREPARE){
           const plan=mark.prepare
           return selected()===plan.hand&&equalSignature(plainSlot(plan.hand),[plan.item,plan.count])&&
-            equalSignature(plainSlot(plan.source),[plan.carried,plan.carried_count])
+            equalSignature(plainSlot(plan.source),[plan.carried,plan.carried_count])&&
+            (!plan.generic||(bot.inventory.slots[plan.hand]?.durabilityUsed??null)===plan.damage&&
+              (bot.inventory.slots[plan.source]?.durabilityUsed??null)===plan.carried_damage)
         }
         if(!isFarmland(at(soil(mark.cell))))return false
         if(mark.effect===TILL)return empty(at(mark.cell))&&selected()===mark.tool[1]&&plainSlot(selected())?.[0]===mark.tool[0]&&bot.heldItem===bot.inventory.slots[selected()]

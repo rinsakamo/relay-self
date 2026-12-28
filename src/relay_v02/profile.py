@@ -88,7 +88,7 @@ class Sample:
     response_ms: float
 
     def __post_init__(self):
-        require(self.kind in ("SELECT", "THINK"), "invalid sample kind")
+        require(self.kind in ("SELECT", "THINK", "QUESTION"), "invalid sample kind")
         for count in (self.input_chars, self.input_tokens):
             require(type(count) is int and count > 0, "invalid sample input count")
         require(
@@ -104,6 +104,7 @@ class Measurements:
     stable_context_tokens: int
     select_identifiers: tuple[str, ...]
     samples: tuple[Sample, ...]
+    question_context_tokens: int | None = None
 
     def __post_init__(self):
         require(
@@ -123,12 +124,17 @@ class Measurements:
         )
         require(
             isinstance(self.samples, tuple)
-            and all(
-                isinstance(s, Sample) and s.input_tokens <= self.stable_context_tokens
-                for s in self.samples
-            )
-            and {s.kind for s in self.samples} == {"SELECT", "THINK"},
+            and all(isinstance(s, Sample) for s in self.samples)
+            and {s.kind for s in self.samples} in ({"SELECT", "THINK"}, {"SELECT", "THINK", "QUESTION"})
+            and all(s.input_tokens <= self.stable_context_tokens for s in self.samples if s.kind != "QUESTION"),
             "invalid calibration samples",
+        )
+        questions = [s for s in self.samples if s.kind == "QUESTION"]
+        require(
+            (not questions and self.question_context_tokens is None) or
+            (bool(questions) and type(self.question_context_tokens) is int and self.question_context_tokens > 0
+             and all(s.input_tokens <= self.question_context_tokens for s in questions)),
+            "invalid QUESTION calibration span",
         )
 
 
@@ -176,7 +182,9 @@ class ProfileStore:
     def _validate(configuration, measurements):
         require(isinstance(measurements, Measurements), "missing calibration measurements")
         require(
-            measurements.stable_context_tokens <= configuration.context_tokens,
+            measurements.stable_context_tokens <= configuration.context_tokens
+            and (measurements.question_context_tokens is None or
+                 measurements.question_context_tokens <= configuration.context_tokens),
             "stable context exceeds configured capacity",
         )
 
@@ -209,13 +217,16 @@ class ProfilePreparation:
     identify: Callable[[Backend], Awaitable[ProfileConfiguration]]
     measure: Callable[[Backend, ProfileConfiguration], Awaitable[Measurements]]
     force: bool = False
+    require_question: bool = False
 
     async def prepare(self, backend: Backend) -> Measurements:
         configuration = await self.identify(backend)
         if not self.force:
             cached = await joined_io(self.store.load, configuration)
-            if cached is not None:
+            if cached is not None and (not self.require_question or cached.question_context_tokens is not None):
                 return cached
         measurements = await self.measure(backend, configuration)
+        require(not self.require_question or measurements.question_context_tokens is not None,
+                "missing QUESTION calibration measurements")
         await joined_io(self.store.save, configuration, measurements)
         return measurements

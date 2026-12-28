@@ -35,7 +35,8 @@ def test_complete_stock_rejects_unknown_and_duplicates():
     assert view(item("wheat",1,9)).count("cocoa_beans") == 0
     assert view(item("wheat",1,9), item("stick",1,9)) is None
     assert view(item("unknown",1,9)) is None
-    assert view(item("wheat",64,9),item("wheat",64,10)).count("wheat") is None
+    assert view(item("wheat",64,9),item("wheat",64,10)).count("wheat") == 128
+    assert view(item("wheat",65,9)) is None
     assert view(hand=False) is None
 
 

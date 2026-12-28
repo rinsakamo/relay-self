@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 from .observations import valid_value
+from .recent import remember_recent
 from .sleep import bed_target
 
 
@@ -106,7 +107,7 @@ class HomeMaintenance:
 
     def __init__(self):
         self._scope = None
-        self._placements = set()
+        self._placements = {}
         self.targets = ()
 
     def _current(self, frame, epoch, home, scope):
@@ -132,8 +133,7 @@ class HomeMaintenance:
                 or not any(row.type == "PlaceCell" and row.subject == target and row.value == 1
                            for row in frame.percepts)):
             return
-        if len(self._placements) < 64:
-            self._placements.add((home.cell, target))
+        remember_recent(self._placements, (home.cell, target), None, 64)
 
     def observe(self, frame, epoch, home, scope, offers):
         previous = self.targets

@@ -1,14 +1,28 @@
 """Review repeated physical failures or unproductive exploration; no action authority."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 _FAILURES = frozenset((
     "DESTINATION_BLOCKED", "DESTINATION_NO_PROGRESS", "NO_OBSERVED_PROGRESS",
 ))
 SEARCH_NO_PROGRESS = "SEARCH_REVISIT_NO_GOAL_PROGRESS"
+PURPOSE_PROGRESS_STAGES = frozenset((
+    "RESOURCE_NOT_OBSERVED", "RESOURCE_RECOGNIZED", "APPROACH_UNFINISHED",
+    "APPROACH_REACHED", "ACQUIRED", "GOAL_MET",
+))
 _MAX_STRATEGIES = 64
 _PAIR_WINDOW = 128
 _EVIDENCE_TTL = 64
+
+
+@dataclass(frozen=True)
+class Purpose:
+    goal_id: str
+    episode: int
+    items: tuple[str, ...]
+    minimum: int
+    before_count: int
+    method: str
 
 
 @dataclass(frozen=True)
@@ -20,6 +34,7 @@ class Strategy:
     goal_id: str
     skill: str
     recipe: tuple[int | str, ...]
+    purposes: tuple[Purpose, ...] = field(default=(), compare=False)
 
     @property
     def scope(self) -> tuple[str, str, int, tuple[str, int]]:
@@ -46,6 +61,8 @@ def _text(value):
 class _Failure:
     sequence: int
     reason: str
+    stage: str | None = None
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,9 +73,19 @@ class FailureEvidence:
 
     @property
     def search_stalled(self):
-        return self.first.reason == self.second.reason == SEARCH_NO_PROGRESS
+        return self.strategy.recipe[0] == "purpose" or self.first.reason == self.second.reason == SEARCH_NO_PROGRESS
 
     def view(self):
+        if self.strategy.recipe[0] == "purpose":
+            return {
+                "skill": self.strategy.skill,
+                "goal_id": self.strategy.goal_id,
+                "purpose_progress_review": True,
+                "unproductive_searches": [
+                    {"sequence": row.sequence, "reason": row.reason, "outcome": row.outcome,
+                     "stage": row.stage} for row in (self.first, self.second)
+                ],
+            }
         return {
             "skill": self.strategy.skill,
             ("unproductive_searches" if self.search_stalled else "failures"): [
@@ -84,6 +111,7 @@ class FailureReview:
         self._scope = None
         self._latest_sequence = -1
         self._runs: dict[str, None] = {}
+        self._purpose_runs: dict[tuple[str, Strategy], None] = {}
         self._tracks: dict[Strategy, _Track] = {}
 
     def complete(self, strategy, sequence, run_id, proof, outcome, reason, *, search_stalled=False):
@@ -144,15 +172,65 @@ class FailureReview:
         track.first = None
         return track.evidence
 
+    def complete_purpose(self, strategy, sequence, run_id, *, stage, outcome, reason):
+        """Matched purpose observations are not assertions of physical failure."""
+        ranks = {"RESOURCE_NOT_OBSERVED": 0, "RESOURCE_RECOGNIZED": 1,
+                 "APPROACH_UNFINISHED": 1, "APPROACH_REACHED": 2}
+        if (type(strategy) is not Strategy or strategy.recipe[0] != "purpose"
+                or type(sequence) is not int or not 0 <= sequence < 2**53 or not _text(run_id)
+                or self._scope is not None and self._scope != strategy.scope
+                or stage not in PURPOSE_PROGRESS_STAGES
+                or (run_id, strategy) in self._purpose_runs):
+            return None
+        # The caller has independently witnessed a current acquisition;
+        # do not make a review of an already progressed purpose.
+        if stage in {"ACQUIRED", "GOAL_MET"}:
+            self._tracks.pop(strategy, None)
+            return None
+        if (outcome, reason) not in {("SUCCESS", "DESTINATION_ARRIVED"), ("UNKNOWN", "DESTINATION_LIMIT"),
+                                         ("UNKNOWN", "DESTINATION_TARGET_LOST")}:
+            return None
+        if outcome == "UNKNOWN" and stage != "APPROACH_UNFINISHED":
+            return None
+        self._scope = strategy.scope
+        self._purpose_runs[run_id, strategy] = None
+        if len(self._purpose_runs) > _MAX_STRATEGIES:
+            del self._purpose_runs[next(iter(self._purpose_runs))]
+        if strategy not in self._tracks:
+            if len(self._tracks) >= _MAX_STRATEGIES:
+                del self._tracks[next(iter(self._tracks))]
+            self._tracks[strategy] = _Track()
+        track = self._tracks[strategy]
+        prior = track.evidence.second if track.evidence is not None else track.first
+        if prior is not None and sequence <= prior.sequence:
+            return None
+        current = _Failure(sequence, reason, stage, outcome)
+        if prior is None or ranks[stage] > ranks[prior.stage]:
+            track.first = current
+            track.evidence = None
+            track.reviewed = False
+            return None
+        if track.evidence is not None:
+            return None  # One review per unchanged purpose and attained stage.
+        track.evidence = FailureEvidence(strategy, prior, current)
+        track.first = None
+        return track.evidence
+
     def matches(self, evidence, sequence, scope):
         if (
             type(evidence) is not FailureEvidence or type(sequence) is not int
             or scope != self._scope or scope != evidence.strategy.scope
-            or not 0 <= sequence - evidence.second.sequence <= _EVIDENCE_TTL
+            or sequence < evidence.second.sequence
+            or evidence.strategy.recipe[0] != "purpose" and sequence - evidence.second.sequence > _EVIDENCE_TTL
         ):
             return False
         track = self._tracks.get(evidence.strategy)
         return track is not None and not track.reviewed and track.evidence == evidence
+
+    def pending_purposes(self):
+        """Unconsumed bounded evidence; caller validates current motive/scope."""
+        return tuple(track.evidence for strategy, track in self._tracks.items()
+                     if strategy.recipe[0] == "purpose" and track.evidence is not None and not track.reviewed)
 
     def search_exhausted(self, strategy):
         track = self._tracks.get(strategy)

@@ -125,3 +125,43 @@ def test_stock_and_observed_drop_do_not_remove_other_physical_bindings():
     assert len(physical) == 2 and len(gather_bindings("ACQUIRE", before)) == 1
     second = physical[1]
     assert gather_binding("DIG", before, second[0]) == second[:2]
+
+
+@pytest.mark.parametrize("item", ("wooden_pickaxe", "iron_sword", "iron_ingot", "coal", "torch"))
+def test_newly_observed_non_food_inventory_uses_same_pickup_proof(item):
+    before = row(block=False, drop=True, item=item)
+    target, _ = gather_binding("ACQUIRE", before)
+    proof = GatherObservation("x:before", "minecraft:overworld", 1, None, (Collection(8, 5, 1),))
+    after = row(block=False, count=1, item=item, proof=proof, seq=12)
+    assert gather_evidence("ACQUIRE", target, before, after)["count"] == [0, 1]
+    assert food_drop_offers(before) == ()
+    before.snapshot.observed_objects = replace(before.snapshot.observed_objects, drops=(ObservedDrop(8, 5, None),))
+    assert gather_binding("ACQUIRE", before) is None
+
+
+def test_unlisted_visible_block_can_offer_removal_not_unobserved_reward():
+    before = row()
+    before.snapshot.observed_objects = replace(before.snapshot.observed_objects, blocks=(
+        ObservedBlock(0, 1, 2, "iron_ore"),
+    ))
+    target, cell = gather_binding("DIG", before)
+    assert cell == (0, 1, 2)
+    assert gather_evidence("DIG", target, before, row(block=False, seq=12)) is None
+    for cell in (ObservedBlock(0, 0, 0, "iron_ore"), ObservedBlock(0, 1, 0, "iron_ore")):
+        before.snapshot.observed_objects = replace(before.snapshot.observed_objects, blocks=(cell,))
+        assert gather_binding("DIG", before) is None
+
+
+def test_stone_ordinary_sight_is_not_automatically_a_wall_review_target():
+    from adapters.mineflayer.v02_gather import terrain_dig_source
+    before = row()
+    stone = ObservedBlock(0, 1, 2, "stone")
+    before.snapshot.observed_objects = replace(before.snapshot.observed_objects, blocks=(stone,))
+    assert gather_binding("DIG", before)[1] == (0, 1, 2)
+    assert not terrain_dig_source(before, (0, 1, 2), "stone")
+    before.snapshot.observed_objects = replace(before.snapshot.observed_objects, blocks=(), adjacent_walls=(stone,))
+    assert gather_binding("DIG", before) is None
+    near = ObservedBlock(0, 1, 1, "stone")
+    before.snapshot.observed_objects = replace(before.snapshot.observed_objects, adjacent_walls=(near,))
+    assert gather_binding("DIG", before)[1] == (0, 1, 1)
+    assert terrain_dig_source(before, (0, 1, 1), "stone")

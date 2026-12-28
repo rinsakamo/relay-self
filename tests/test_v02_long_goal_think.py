@@ -49,16 +49,18 @@ def test_exact_reference_count_and_cancellation():
     schema = question_payload(source,model="fixture",max_tokens=256)
     result = schema["response_format"]["schema"]["properties"]["result"]
     assert schema["max_tokens"]==256 and "long_goal" not in result["required"]
-    choices=result["properties"]["long_goal"]["anyOf"]
-    refs=choices[1]["properties"]["steps"]["items"]["anyOf"]
+    intent_choices = result["properties"]["intent"]["anyOf"]
+    assert [c["properties"]["kind"]["const"] for c in intent_choices] == ["LONG_GOAL", "REFLECT"]
+    choices=intent_choices[0]["properties"]["proposal"]["anyOf"]
+    refs=choices[0]["properties"]["steps"]["items"]["anyOf"]
     assert refs[0]["properties"]["ref"]["enum"]==["lg:1","lg:2","lg:3"]
     assert refs[1]["properties"]["ref"]["enum"]==["lg:1"]
-    assert choices[2]["properties"]["replace_id"]["enum"]==["lg:3"]
+    assert choices[1]["properties"]["replace_id"]["enum"]==["lg:3"]
 
 
 @pytest.mark.parametrize("steps",[
     [{"ref":"lg:9"}],[{"ref":"lg:1","count":True}],[{"ref":"lg:1","count":0}],
-    [{"ref":"lg:1","count":65}],[{"ref":"lg:2","count":1}],[],
+    [{"ref":"lg:1","count":36*64+1}],[{"ref":"lg:2","count":1}],[],
     [{"ref":"lg:1"},{"ref":"lg:1"}],[{"ref":"lg:1","cell":[0,1,2]}],
     [{"ref":"lg:1"}]*13,[{"ref":"lg:1","count":"2"}],
 ])
@@ -150,3 +152,10 @@ def test_selected_condition_provenance_is_captured_before_terminal_observation()
     assert detail["long_goal_selection"][0]["index"]==0
     assert detail["long_goal_selection"][0]["state"]=="ACTIVE"
     assert "long_goal_selection" not in Execution._detail(executor,REF,skill,"other","A")
+
+
+def test_long_goal_inventory_quantity_can_exceed_a_stack():
+    parsed = parse_question(bound(), answer([{"ref": "lg:1", "count": 65}]))
+    assert parsed is not None and parsed.long_goal.conditions[0].minimum == 65
+    schema = question_payload(bound(), model="fixture", max_tokens=256)["response_format"]["schema"]
+    assert '"maximum": 2304' in json.dumps(schema)

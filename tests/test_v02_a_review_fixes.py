@@ -69,7 +69,8 @@ def test_projected_optional_observations_use_the_same_limits_on_restore():
     complete = dict(hunger=15, health=20, bread=1, stationary=None)
     assert valid_observation(complete)
     assert valid_observation({**complete, "apple": None, "threat": 1, "return_margin": 20})
-    for name, value in (("apple", 65), ("threat", True), ("return_margin", -1)):
+    assert valid_observation({**complete, "apple": 65})
+    for name, value in (("apple", 36 * 64 + 1), ("threat", True), ("return_margin", -1)):
         assert not valid_observation({**complete, name: value})
 
 

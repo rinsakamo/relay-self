@@ -4,7 +4,7 @@ const profile = JSON.parse(readFileSync(new URL(
   '../../src/relay_v02/world_profiles/minecraft_armor.json', import.meta.url
 ), 'utf8'))
 const armor = profile.slots.flatMap(({slot,suffix}) =>
-  profile.materials.map((material,index)=>({slot,name:material+'_'+suffix,rank:index+1})))
+  profile.materials.map(material=>({slot,name:material+'_'+suffix})))
 const armorCode = new Map(armor.map((item,index)=>[item.name,index+1]))
 const otherArmor = armor.length+1
 const HEAD = 5
@@ -13,6 +13,7 @@ export const equipmentEffects = new Set(['equip_head', 'unequip_head', 'equip_ar
 
 export function admitEquipmentCommand (command, enabled) {
   return enabled === true && equipmentEffects.has(command.effect) &&
+    (command.target === undefined || typeof command.target === 'string' && /^armor:[a-z_]+:[a-z0-9_]+:[0-9]{1,2}$/.test(command.target)) &&
     typeof command.witness === 'string' && command.witness.endsWith(':before') &&
     command.action_id === command.witness.slice(0, -7) + ':' + command.effect
 }
@@ -61,28 +62,24 @@ function transfer (effect, view) {
   return null
 }
 
-function armorTransfer (effect, view) {
+function armorTransfer (effect, view, target) {
   if (!['equip_armor','unequip_armor'].includes(effect) || view.length!==40) return null
   const carry = view.slice(4,31)
   const plans = []
-  for (const {slot} of profile.slots) {
+  for (const {slot,role} of profile.slots) {
     const current = view[slot-5]
     if (current>0 && current<=armor.length && armor[current-1].slot!==slot) return null
-    const matches = carry.map((item,index)=>({item,source:index+9,gear:armor[item-1]}))
-      .filter(({gear})=>gear?.slot===slot)
-      .sort((a,b)=>b.gear.rank-a.gear.rank || a.source-b.source)
-    if (!matches.length) continue
-    const desired = matches[0]
     if (effect==='equip_armor' && current===0) {
-      plans.push({item:desired.item,source:desired.source,dest:slot,gearSlot:slot,gain:desired.gear.rank})
-    } else if (effect==='unequip_armor' && armor[current-1]?.slot===slot &&
-        desired.gear.rank>armor[current-1].rank && carry.includes(0)) {
-      plans.push({item:current,source:slot,dest:carry.indexOf(0)+9,gearSlot:slot,
-        gain:desired.gear.rank-armor[current-1].rank})
+      for (const [i,item] of carry.entries()) {
+        const gear = armor[item-1]
+        if (gear?.slot===slot) plans.push({item,source:i+9,dest:slot,target:`armor:${role}:${gear.name}:${i+9}`})
+      }
+    } else if (effect==='unequip_armor' && armor[current-1]?.slot===slot && carry.includes(0)) {
+      const dest=carry.indexOf(0)+9
+      plans.push({item:current,source:slot,dest,target:`armor:${role}:${armor[current-1].name}:${dest}`})
     }
   }
-  return plans.sort((a,b)=>b.gain-a.gain || a.gearSlot-b.gearSlot ||
-    (a.source===a.gearSlot?a.dest:a.source)-(b.source===b.gearSlot?b.dest:b.source))[0] ?? null
+  return target === undefined ? (plans.length === 1 ? plans[0] : null) : plans.find(plan=>plan.target===target) ?? null
 }
 
 export function nativeEquipment (bot, readback, generic = false) {
@@ -119,7 +116,7 @@ export function nativeEquipment (bot, readback, generic = false) {
         throw new Error('equipment_unavailable')
       }
       const before = witness.equipment.slots
-      const plan = generic ? armorTransfer(command.effect, before) : transfer(command.effect, before)
+      const plan = generic ? armorTransfer(command.effect, before, command.target) : transfer(command.effect, before)
       if (!plan) throw new Error('unavailable_equipment_transfer')
       proof = verified = null
       const stop = new AbortController()

@@ -157,3 +157,36 @@ def test_generic_menu_may_omit_unrelated_legacy_items():
     assert decode_menu(offers, extended=True).offers == (target,)
     with pytest.raises(ValueError):
         decode_menu(offers | {"stock_ids":{"coal":300}}, extended=True)
+
+
+def test_alternative_recipe_rules_and_aggregate_stock_are_distinct():
+    from adapters.mineflayer.v02_production import observed_carried_stock
+    from relay_v02.long_goal import LongGoalCondition
+    from relay_v02.menu import menu_item, menu_recipe_rule_id
+    from relay_v02.perception import State
+
+    ids = IDS | {"torch": 300, "coal": 301, "charcoal": 302, "stick":303}
+    before = craft_table(1,5,material="cobblestone",count=1)
+    before["slots"][10] = plain(301, 1)
+    before["slots"][11] = plain(302, 1)
+    before["slots"][12] = plain(303, 1)
+    recipes = [dict(name="torch", inputs=[dict(slot=1,id=i,count=1),dict(slot=4,id=303,count=1)],
+                    output_id=300, produced=4, loaded=True, variant=f"4-{i}-1-303-1")
+               for i in (301,302)]
+    targets = ["craft:1:2:7:5:torch~"+r["variant"] for r in recipes]
+    row = dict(offers=targets,lease=before,proof=None,window_open=True,stock_ids=ids,recipe_offers=recipes)
+    view = decode_menu(row, extended=True)
+    rules = current_productions(SimpleNamespace(menu=view), ())
+    assert {r.rule_id for r in rules} == {menu_recipe_rule_id(t) for t in targets}
+    assert {r.ingredients for r in rules} == {(("coal",1),("stick",1)),(("charcoal",1),("stick",1))}
+    assert all(menu_item(t) == "torch" and menu_operation(t) == "TABLE_CRAFT" for t in targets)
+    with pytest.raises(ValueError):
+        decode_menu(row | {"offers":[targets[0].replace("4-301","4-999")]}, extended=True)
+    snapshot=SimpleNamespace(actor=object(),hand_ready=True,inventory=[
+        SimpleNamespace(slot=9,name="oak_log",count=64),SimpleNamespace(slot=10,name="oak_log",count=32)])
+    stock=observed_carried_stock(snapshot)
+    assert stock.count("oak_log")==96
+    assert State("Inventory",96,"oak_log").value==96
+    assert LongGoalCondition("inventory","oak_log",96).minimum==96
+    snapshot.inventory[1].count=65
+    assert observed_carried_stock(snapshot) is None

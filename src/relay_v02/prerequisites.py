@@ -4,6 +4,7 @@ Neither a recipe nor an L2 reference is physical authority or an observed
 outcome. A candidate only addresses a confirmed currently missing input.
 """
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
@@ -41,6 +42,29 @@ class ProductionRule:
             or type(self.produced) is not int or not 1 <= self.produced <= 64
         ):
             raise ValueError("invalid production knowledge")
+
+
+def production_delta_matches(before, after, ingredients, product, produced):
+    """Shared full recipe-delta comparison for authenticated inventory views.
+
+    Callers must establish the same actor, authority, observed recipe and
+    window/scope first. Names or registry IDs are both valid identity keys.
+    """
+    if any(type(n) is not int or n < 0 for n in (*before.values(), *after.values())):
+        return False
+    if any(before.get(item, 0) < count for item, count in ingredients):
+        return False
+    expected = Counter({product: produced})
+    for item, count in ingredients:
+        expected[item] -= count
+    actual = Counter(after)
+    actual.subtract(before)
+    return actual == expected
+
+
+def sufficient_ingredients(rule, inventory):
+    return all(type(n := inventory(name)) is int and n >= minimum
+               for name, minimum in rule.ingredients)
 
 
 def valid_production_rules(rows):
@@ -84,9 +108,10 @@ class CarriedStock:
     def __post_init__(self):
         if (type(self.rows) is not tuple or len(self.rows) > MAX_CARRIED_KINDS
                 or not all(type(r) is tuple and len(r) == 2 and item_name(r[0])
-                           and (r[1] is None or type(r[1]) is int and 1 <= r[1] <= 64)
+                           and (r[1] is None or type(r[1]) is int and 1 <= r[1] <= 36 * 64)
                            for r in self.rows)
-                or len({r[0] for r in self.rows}) != len(self.rows)):
+                or len({r[0] for r in self.rows}) != len(self.rows)
+                or sum(r[1] for r in self.rows if r[1] is not None) > 36 * 64):
             raise ValueError("invalid carried stock")
 
     def count(self, name):

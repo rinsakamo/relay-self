@@ -262,7 +262,11 @@ def test_linked_native_route_observation_to_real_effect_wal(tmp_path, monkeypatc
                 snapshot=replace(
                     row.snapshot,
                     hand_ready=True,
-                    observed_objects=ObservedObjects(*scope, (block,), ()),
+                    observed_objects=ObservedObjects(*scope, (block,), (),
+                        adjacent_walls=(block,) if (not self.removed
+                            and abs(block.x - int(row.snapshot.position.x // 1))
+                            + abs(block.z - int(row.snapshot.position.z // 1)) == 1
+                            and block.y in (int(row.snapshot.position.y // 1), int(row.snapshot.position.y // 1) + 1)) else ()),
                     gather=proof,
                 ),
             )
@@ -330,3 +334,158 @@ def test_linked_native_route_observation_to_real_effect_wal(tmp_path, monkeypatc
             await asyncio.wait_for(worker, 3)
 
     asyncio.run(scenario())
+
+
+def test_review_once_across_reobserved_same_obstruction(tmp_path):
+    async def case():
+        root = tmp_path / "self"
+        create(root, "慎重に探索する。", [], world="minecraft")
+        body, backend = Body("decline"), Backend("decline")
+        stop, worker, session = await started(root, backend, body)
+        try:
+            await until(lambda: any(e["skill_id"] == "QUESTION" for e in events(session, "RUN_ENDED")))
+            for i in range(100):
+                body.route = None if i % 3 == 0 else RouteObstruction(
+                    body.scope, (0, 64, 0), body.sequence + 1, observed_at=0 if i % 2 else None)
+                body.publish()
+            await session.perception.wait_through(body.sequence)
+            await asyncio.sleep(.05)
+            assert len(backend.questions) == 1 and not body.calls
+            # A different positively observed stop reason qualifies a new review.
+            body.route = RouteObstruction(body.scope, (0, 64, 0), body.sequence + 1,
+                                          reason="FOOT_CLEARANCE", observed_at=0)
+            body.publish()
+            await until(lambda: len(backend.questions) == 2)
+            assert not body.calls
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("obstructed,explore,choose_edit",
+                         [(True, False, False), (False, False, False), (True, True, False),
+                          (True, False, True)])
+def test_unresolved_hunger_can_choose_current_route_edit_without_l2_proposal(
+        tmp_path, obstructed, explore, choose_edit):
+    """Positive current wall choices survive a declined question, not arbitrary walls."""
+    from relay_v02.decision import AREA_GOAL, HUNGER_GOAL
+    from relay_v02.walk import WalkView
+
+    class HungerBody(Body):
+        supports_frontier_move = True
+
+        def __init__(self):
+            super().__init__("decline")
+            self.handlers["EAT"] = None
+            self.walk_since = None
+            self.refs = tuple(f"dig:{i:032x}" for i in range(1, 5))
+            self.blocks = tuple(ObservedBlock(x, 64, z, "stone")
+                                for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+            self.route = RouteObstruction(self.scope, (0, 64, 0), 1,
+                                          heading=(0, 1000), observed_at=0) if obstructed else None
+
+        def publish(self):
+            self.sequence += 1
+            route = self.route
+            states = (
+                State("BodyHealth", 20), State("BodyHunger", 19), State("Threat", self.threat),
+                State("HandReady", 1), State("NearbyReady", 1), State("Stationary", 1),
+                State("PositionX", 0), State("PositionY", 64), State("PositionZ", 0),
+                State("Inventory", 0, "apple"), State("Inventory", 0, "bread"),
+                State("BodyBusy", 0, "EAT"),
+                State("StepTarget", self.walk_since),
+                State("StepOpen", 1 if self.walk_since else None),
+                State("AtStep", 0 if self.walk_since else None),
+            )
+            self.frames.put_nowait(Frame(
+                *self.identity, self.sequence, 0, states,
+                walk=WalkView("back", origin_xz=(0., 0.), direction_xz=(0., -1.))
+                if self.walk_since else None,
+                observed_objects=ObservedObjects(*self.scope, (), (), adjacent_walls=self.blocks),
+                gather_offers=tuple(("DIG", ref) for ref in self.refs),
+                gather_kinds=tuple((ref, "stone") for ref in self.refs),
+                route_obstruction=route, terrain_dig_refs=self.refs,
+                terrain_choices=tuple(TerrainChoice("DIG", ref, block.key[:3], "stone", route)
+                                      for ref, block in zip(self.refs, self.blocks, strict=True)) if route else (),
+            ))
+            return self.sequence
+
+        async def operate(self, operation, target, ref):
+            # Definite rejected operation: no effect was applied by this fixture.
+            self.calls.append((operation, target))
+            return Receipt(ref, None, "REJECTED")
+
+    class RouteBackend(Backend):
+        selected_edit = False
+
+        async def select(self, prompt, identifiers):
+            options = json.loads(prompt)["options"]
+            if choose_edit and self.questions and not self.selected_edit:
+                for key, row in options.items():
+                    if isinstance(row, dict) and row["skill"]["skill_id"] == "DIG":
+                        self.selects.append(json.loads(prompt))
+                        self.selected_edit = True
+                        # A different direction was freshly qualified while
+                        # thinking; the unchanged blocked route and selected
+                        # DIG are still positively available.
+                        self.body.walk_since = self.body.sequence + 1
+                        await self.session.perception.wait_through(self.body.publish())
+                        return key
+            return await super().select(prompt, identifiers)
+
+    async def case():
+        root = tmp_path / "self"
+        create(root, "食料を探したいが、慎重に判断する。", [])
+        body, backend = HungerBody(), RouteBackend("decline")
+        backend.body = body
+        stop, worker, session = await started(root, backend, body, explore_regions=explore)
+        backend.session = session
+        try:
+            if obstructed:
+                await until(lambda: len(backend.questions) > 0)
+                await until(lambda: any(e["skill_id"] == "QUESTION"
+                                        for e in events(session, "RUN_ENDED")))
+            else:
+                await asyncio.sleep(.05)
+            cap = session.execution.capability
+            assert HUNGER_GOAL in cap.goals
+            context = session.execution.cognition.context
+            options = [c for c in context.presentable()
+                       if c.goal_id == HUNGER_GOAL and c.skill.operation == "DIG"]
+            if choose_edit:
+                await until(lambda: any(e["skill_id"] == "DIG" for e in events(session, "RUN_ENDED")))
+                await asyncio.sleep(.05)
+                options = [c for c in context.presentable()
+                           if c.goal_id == HUNGER_GOAL and c.skill.operation == "DIG"]
+                assert len(body.calls) == 1
+                assert len(options) == 3
+                assert body.calls[0][1] not in {c.skill.target for c in options}
+            else:
+                assert len(options) == (4 if obstructed else 0)
+            assert all(c.action_motive == "OPEN_PASSAGE" for c in options)
+            await asyncio.sleep(.05)
+            old_count = len(backend.selects)
+            for _ in range(718+444):
+                body.publish()
+            await session.perception.wait_through(body.sequence)
+            await asyncio.sleep(.05)
+            assert len(backend.selects) == old_count
+            assert len(body.calls) == int(choose_edit)
+            if obstructed:
+                body.threat = 1
+                await session.perception.wait_through(body.publish())
+                assert not cap.passage_candidates({HUNGER_GOAL})
+                body.threat = 0
+                await session.perception.wait_through(body.publish())
+                assert len(cap.passage_candidates({HUNGER_GOAL})) == 4
+            if explore:
+                assert AREA_GOAL in cap.goals
+                assert len(cap.passage_candidates({AREA_GOAL})) == 4
+            else:
+                assert AREA_GOAL not in cap.goals  # Hunger alone qualifies in this case.
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
+    asyncio.run(case())

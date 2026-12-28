@@ -58,18 +58,18 @@ test('invalidated old inventory cannot suggest transfers but may attempt a fresh
 import {createRequire} from 'node:module'
 import {menuCursor} from './v02_menu_receipt.mjs'
 const require=createRequire(import.meta.url)
-function gridHarness(recipe,failureAt=0){
+function gridHarness(recipe,failureAt=0,alternateTorch=false){
   const registry=require('prismarine-registry')('1.21.8')
   const id=name=>registry.itemsByName[name].id
   let cursor=empty(),r=null,ticket=0,state=1
   const slots=Array.from({length:46},empty),writes=[]
   const qty=(id,count)=>count?{id,count,plain:true}:empty()
   if(recipe==='furnace')slots[10]=qty(id('cobblestone'),8)
-  else if(recipe==='torch'){slots[10]=qty(id('coal'),1);slots[11]=qty(id('stick'),1)}
+  else if(recipe==='torch'){slots[10]=qty(id('coal'),1);slots[11]=qty(id('stick'),1);if(alternateTorch)slots[12]=qty(id('charcoal'),1)}
   else if(recipe==='bread')slots[10]=qty(id('wheat'),8)
   else{slots[10]=qty(id('birch_planks'),recipe==='chest'?8:4);slots[11]=qty(id('stick'),8)}
   const fields=recipe==='furnace'?[1,2,3,4,6,7,8,9].map(slot=>[slot,id('cobblestone')]):
-    recipe==='torch'?[[1,id('coal')],[4,id('stick')]]:
+    recipe==='torch'?[[1,id(alternateTorch?'charcoal':'coal')],[4,id('stick')]]:
     recipe==='bread'?[[1,id('wheat')],[2,id('wheat')],[3,id('wheat')]]:
     recipe==='chest'?[1,2,3,4,6,7,8,9].map(slot=>[slot,id('birch_planks')]):
     [[1,id('birch_planks')],[2,id('birch_planks')],...(recipe==='wooden_pickaxe'?[[3,id('birch_planks')]]:[]),[5,id('stick')],[8,id('stick')]]
@@ -234,4 +234,20 @@ test('fresh session without a local placement lease can reuse server-marked stas
       assert.equal(f.writes.length,1)
     }
   }
+})
+
+test('distinct 3x3 material recipes remain selectable and bind exact selected consumption',async()=>{
+  const f=gridHarness('torch',0,true)
+  await f.run('menu_open',f.menu.read().offers[0],1)
+  const v=f.menu.read(),recipes=v.recipe_offers.filter(r=>r.name==='torch')
+  assert.equal(recipes.length,2)
+  const chosen=recipes.find(r=>r.inputs.some(x=>x.id===f.id('charcoal')))
+  const target=v.offers.find(t=>t.endsWith('torch~'+chosen.variant))
+  assert.ok(target)
+  await f.run('menu_craft',target,2)
+  const p=f.menu.read([],'r2:after:0').proof
+  assert.deepEqual(p.recipe,chosen)
+  assert.equal(p.after.slots[10].id,f.id('coal'))
+  assert.equal(p.after.slots[12].count,0)
+  assert.equal(p.after.slots[20].count,4)
 })

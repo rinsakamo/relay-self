@@ -58,6 +58,11 @@ class RequestBudget:
 class CognitionBudgets:
     select: RequestBudget
     think: RequestBudget
+    question: RequestBudget | None = None
+
+    @property
+    def question_limit(self) -> RequestBudget:
+        return self.question if self.question is not None else self.think
 
     def __post_init__(self):
         if self.select.max_output_tokens != 1:
@@ -99,8 +104,9 @@ def _observed_mode(measured, kind, *, seconds, output_tokens):
         first_miss = min((s.input_chars for s in samples if not fits(s)), default=float("inf"))
         return max((s.input_chars for s in samples if s.input_chars < first_miss), default=0)
 
+    span = measured.question_context_tokens if kind == "QUESTION" else measured.stable_context_tokens
     capacity = prefix_limit(
-        lambda sample: sample.input_tokens + output_tokens <= measured.stable_context_tokens
+        lambda sample: sample.input_tokens + output_tokens <= span
     )
     speed = prefix_limit(lambda sample: sample.response_ms <= seconds * 1000)
     if not min(capacity, speed):
@@ -112,7 +118,14 @@ def derive_observed_budgets(
     measured: "Measurements", *, select_seconds: float, think_seconds: float, think_output: int
 ) -> CognitionBudgets:
     """Use explicit caller targets and only cutoffs supported by recorded probes."""
-    return CognitionBudgets(
-        _observed_mode(measured, "SELECT", seconds=select_seconds, output_tokens=1),
-        _observed_mode(measured, "THINK", seconds=think_seconds, output_tokens=think_output),
-    )
+    select = _observed_mode(measured, "SELECT", seconds=select_seconds, output_tokens=1)
+    think = _observed_mode(measured, "THINK", seconds=think_seconds, output_tokens=think_output)
+    question = None
+    if measured.question_context_tokens is not None:
+        # The shared input ceiling must also fit LOW's shorter deadline.
+        # Per-request depth still applies its existing output/time limit.
+        _, tokens, seconds = QuestionDepth.LOW.limits
+        bound = _observed_mode(measured, "QUESTION", seconds=min(think_seconds, seconds),
+                               output_tokens=min(think_output, tokens))
+        question = RequestBudget(bound.max_input_chars, think_output, think_seconds)
+    return CognitionBudgets(select, think, question)

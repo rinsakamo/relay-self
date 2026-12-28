@@ -39,9 +39,12 @@ export function registeredPadProbe (bot, columns) {
       const now = current(snapshot)
       if (!now) return clear()
       const map = terrain(bot, columns.has)
-      if (!map.standing(now.feet)?.startsWith('oak_planks:')) return clear()
+      const support = map.standing(now.feet)
+      if (!support) return clear()
+      // Only the corroborated Paper visit designates this pad. Its current
+      // exact support, not a hard-coded material, qualifies repeat readback.
       visited = { body: now.body, spawn: now.actor.spawn_seq, level: now.level,
-        world: bot.world, pad: now.feet }
+        world: bot.world, pad: now.feet, support }
     } catch { clear() }
   }
 
@@ -61,7 +64,7 @@ export function registeredPadProbe (bot, columns) {
       const distance = Math.abs(dx) + Math.abs(dz)
       if (pad.y !== now.feet.y || distance > 1) return null
       const map = terrain(bot, columns.has)
-      if (!map.standing(pad)?.startsWith('oak_planks:')) return null
+      if (map.standing(pad) !== visited.support) return null
       const heading = facing(now.body.yaw)
       const velocity = now.body.velocity
       const forward = distance === 1 && heading?.[0] === dx && heading?.[1] === dz &&

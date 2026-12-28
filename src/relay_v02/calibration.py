@@ -157,3 +157,120 @@ def calibration_inputs():
         ),
     )
     return tuple(s for s, _ in cases), tuple(t for _, group in cases for t in group)
+
+
+def question_calibration_inputs():
+    """Measure ordinary QUESTION's real Context and strict response contract.
+
+    One short missing-resource query and two progressively denser observed
+    route reviews. All observations, references and stock are synthetic; no
+    live Memory, Self, file, World or previous request supplies a premise.
+    """
+    from .decision import ROUTE_REVIEW_GOAL
+    from .observations import ObservedBlock, ObservedObjects
+    from .prerequisites import ProductionRule
+    from .route_construction import RouteObstruction, TerrainChoice
+
+    def empty(*_args, **_kwargs):
+        return ()
+
+    requests = []
+    for index, (walls, limit) in enumerate(((0, 2048), (6, 4096), (8, 6144))):
+        food = SimpleNamespace(
+            classify=INNATE["mock"].get,
+            classified=lambda category: tuple(k for k, v in INNATE["mock"].items() if v == category),
+            recent_experience=empty, retrieve=empty, retrieve_historical=empty,
+            action_verification_candidates=empty, verification_candidates=empty, retrieve_questions=empty,
+        )
+        p = Perception(_id(600 + index), _id(610 + index))
+        cap = Capability(p, food)
+        cap.operations = frozenset(("MOVE", "DIG", "CRAFT", "TABLE_CRAFT", "EAT"))
+        cap.question_enabled = True
+        schema = Schema(cap.replace)
+        cap.exploration = schema
+        p.subscribe(schema.rules, schema.observe)
+        scope = ("minecraft:overworld", 1)
+        facts = (
+            State("BodyHealth", 20), State("BodyHunger", 8 if not walls else 17),
+            State("Threat", 0), State("Stationary", 1), State("HandReady", 1), State("NearbyReady", 1),
+            State("PositionX", 0), State("PositionY", 64), State("PositionZ", 0),
+            State("Inventory", 0, "bread"), State("Inventory", 0, "apple"),
+            State("Inventory", 0, "wheat"),
+        )
+        blocks = tuple(
+            ObservedBlock(x, y, z, "dirt" if i % 2 else "stone")
+            for i, (x, y, z) in enumerate(
+                (x, y, z) for x, z in ((1, 0), (0, 1), (-1, 0), (0, -1)) for y in (64, 65)
+            ) if i < walls
+        )
+        route = RouteObstruction(scope, (0, 64, 0), 17) if walls else None
+        choices = tuple(
+            TerrainChoice("DIG", f"dig:{i + 1:032x}", row.key[:3], row.block, route)
+            for i, row in enumerate(blocks)
+        )
+        rules = (ProductionRule("probe-bread", "TABLE_CRAFT", "bread", (("wheat", 3),)),)
+        if walls:
+            rules += tuple(ProductionRule(f"probe-{product}",
+                                          "CRAFT" if product in {"oak_planks", "stick", "crafting_table"}
+                                          else "TABLE_CRAFT", product, ingredients, count)
+                           for product, ingredients, count in (
+                               ("oak_planks", (("oak_log", 1),), 4),
+                               ("stick", (("oak_planks", 2),), 4),
+                               ("crafting_table", (("oak_planks", 4),), 1),
+                               ("wooden_pickaxe", (("oak_planks", 3), ("stick", 2)), 1),
+                               ("wooden_axe", (("oak_planks", 3), ("stick", 2)), 1),
+                           ))
+            facts += tuple(State("Inventory", n, item) for item, n in (
+                ("oak_log", 2), ("oak_planks", 0), ("stick", 0), ("crafting_table", 0),
+                ("wooden_pickaxe", 0), ("wooden_axe", 0), ("dirt", 1), ("stone", 0),
+            ))
+        if walls == 8:
+            rules += tuple(ProductionRule(f"probe-{product}",
+                                          "CRAFT" if product == "torch" else "TABLE_CRAFT",
+                                          product, ingredients, count)
+                           for product, ingredients, count in (
+                               ("oak_door", (("oak_planks", 6),), 3),
+                               ("chest", (("oak_planks", 8),), 1),
+                               ("wooden_shovel", (("oak_planks", 1), ("stick", 2)), 1),
+                               ("ladder", (("stick", 7),), 3),
+                               ("oak_slab", (("oak_planks", 3),), 6),
+                               ("oak_stairs", (("oak_planks", 6),), 4),
+                               ("furnace", (("cobblestone", 8),), 1),
+                               ("torch", (("coal", 1), ("stick", 1)), 4),
+                           ))
+            facts += tuple(State("Inventory", n, item) for item, n in (
+                ("coal", 2), ("cobblestone", 4), ("oak_door", 0), ("chest", 0),
+                ("wooden_shovel", 0), ("ladder", 0), ("oak_slab", 0), ("oak_stairs", 0),
+                ("furnace", 0), ("torch", 0),
+            ))
+        frame = Frame(
+            p.self_id, p.session_id, 17, 1700000000000, facts,
+            observed_objects=ObservedObjects(*scope, (), (), adjacent_walls=blocks) if walls else
+            ObservedObjects(*scope, (ObservedBlock(1, 64, 0, "grass_block"),), ()),
+            route_obstruction=route, terrain_choices=choices, terrain_dig_refs=tuple(c.target for c in choices),
+            gather_offers=tuple((c.operation, c.target) for c in choices),
+            gather_kinds=tuple((c.target, c.block) for c in choices),
+            production_rules=rules,
+        )
+        p.receive(frame)
+        if walls:
+            cap.refresh_route_construction()
+            candidate = cap.curiosity_question(ROUTE_REVIEW_GOAL)
+        else:
+            cap.refresh_target_need()
+            candidate = cap.question()
+        state = SimpleNamespace(
+            soul=Soul(("安全に探索し、足りない物を確かめたい。",
+                       "Learn from current evidence and do not mistake an edit for a traversable route.",
+                       "安全に帰れる道を確保したい。Check which observations support a possible next condition.")[index]),
+            understanding=_notes(()), continuity=Continuity(),
+        )
+        context = Context(state, cap)
+        ref = Ref(p.self_id, p.session_id, _id(620 + index), _id(630 + index))
+        if candidate is None:
+            raise ValueError("ordinary QUESTION calibration candidate unavailable")
+        request = context.compile_question(candidate, ref, limit)
+        if request is None or (walls and not request.action_refs):
+            raise ValueError("ordinary QUESTION calibration context unavailable")
+        requests.append(request)
+    return tuple(requests)

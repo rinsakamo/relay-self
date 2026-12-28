@@ -58,14 +58,16 @@ A canceled preparation does not start any further HTTP calls; the one
 in-flight metadata or tokenization request can still finish. No completion
 is dispatched and no calibration profile is saved after incomplete probes.
 
-The B-only calibration key includes `llama-profile-b-only-v4`, the output
+The B-only calibration key includes `llama-profile-b-only-v5-question-intent`, the output
 reservation used by the probe and the effective settings digest. The earlier
-probe revisions, including the separate experience-aware v3, never grant
+probe revisions, including the previous B-only v4 and separate experience-aware v3, never grant
 reuse. They are not deleted or silently rewritten. Misses issue three
-SELECT (DECISION, PICK, DECISION) and four structured THINK requests before
+SELECT (DECISION, PICK, DECISION) and four structured REPLY requests before
 WorldBody connection. Hits issue none. The fixed multilingual fixtures go
 through the ordinary serializer with 2, 6, 14 and 20 presented Understanding
-notes; no live Memory, World, Self files or retrieval service is read.
+notes; no live Memory, World, Self files or retrieval service is read. The new
+QUESTION intent wire has a separate profile revision to avoid old cache reuse;
+these fixed probes do not measure QUESTION generation quality.
 
 The largest observed input plus actual generated output is not a hardware
 capacity claim. It may not even cover that prompt plus the full reserved

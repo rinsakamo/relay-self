@@ -68,8 +68,12 @@ def test_ordinary_quota_and_exact_overlap_dedup_still_hold():
     assert row.snapshot.observed_objects.blocks == ordinary
     assert len(row.snapshot.observed_objects.current_blocks) == 10
     dig = gather_bindings("DIG", row)
-    # Chest and its place are not promoted to a DIG/terrain authorization.
-    assert len(dig) == 9 and len({ref for ref, _, _ in dig}) == 9
+    # Generic ordinary observations may offer a DIG but are not promoted
+    # to adjacent-wall terrain authority. Native still verifies actual cells.
+    from adapters.mineflayer.v02_gather import terrain_dig_source
+    assert len(dig) == 10 and len({ref for ref, _, _ in dig}) == 10
+    assert sum(terrain_dig_source(row, cell, kind) for _, cell, kind in dig) == 8
+    assert not terrain_dig_source(row, (1, 64, 3), "chest")
     bad = replace(WALLS[0], block="grass_block")
     with pytest.raises(MineflayerAdapterProtocolError):
         decode(wire(ordinary=(bad,)))

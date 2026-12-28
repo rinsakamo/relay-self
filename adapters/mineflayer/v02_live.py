@@ -68,13 +68,13 @@ from .v02_effects import (
     perform_effect,
 )
 from .v02_gather import (
-    TERRAIN_DIG,
     food_drop_offers,
     gather_binding,
     gather_bindings,
     gather_evidence,
     gather_inventory_states,
     gather_observed_targets,
+    terrain_dig_source,
 )
 from .v02_home_corridor import CorridorProjection
 from .v02_look import look_binding
@@ -900,7 +900,7 @@ class LiveBody(MineflayerObservationBody):
                     for ref, cell, kind in gather_bindings(operation, row, excluded=self._pickup_attempts):
                         offers.append((operation, ref))
                         gather_kinds.append((ref, kind))
-                        if operation == "DIG" and kind in TERRAIN_DIG:
+                        if operation == "DIG" and terrain_dig_source(row, cell, kind):
                             terrain_digs.append((ref, cell, kind))
             if "ACQUIRE" in self.operations:
                 food_offers = tuple((item, target) for item, target in food_drop_offers(row)

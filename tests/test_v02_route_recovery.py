@@ -119,7 +119,9 @@ def test_idle_observed_route_question_to_correlated_dig_and_new_obstruction(tmp_
             block = ObservedBlock(*cell, "dirt") if not self.removed else ObservedBlock(0, 63, 0, "grass_block")
             return replace(row, snapshot=replace(
                 row.snapshot, footing=None, walk_qualification="NO_LANE",
-                hand_ready=True, observed_objects=ObservedObjects(*scope, (block,), ()), gather=proof,
+                hand_ready=True, observed_objects=ObservedObjects(
+                    *scope, (block,), (), adjacent_walls=() if self.removed else (block,),
+                ), gather=proof,
             ))
 
         async def send_observe(self, key, *, settled_step=None, destination=None):

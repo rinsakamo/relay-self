@@ -1,8 +1,19 @@
 // One vanilla, inventory-only recipe and one local block placement. Physical
 // authority remains with the existing one command queue and probe witness.
-import { recipes, placementProducts, buildingBlocks } from './materials_profile.mjs'
+import { recipes as historicalRecipes, placementProducts, buildingBlocks } from './materials_profile.mjs'
+import { readFileSync } from 'node:fs'
 import { checkedPlayerWindow } from './v02_player_window.mjs'
 
+const mixed=JSON.parse(readFileSync(new URL('../../src/relay_v02/world_profiles/minecraft_inventory_recipes.json',import.meta.url),'utf8'))
+const recipes={...historicalRecipes,...mixed}
+const ingredients=target=>recipes[target]?.ingredients??[[recipes[target]?.material??null,recipes[target]?.consumed??0]]
+const stock=items=>Object.fromEntries([...new Set(items.filter(i=>i.slot>=9&&i.slot<=44).map(i=>i.name))].sort().map(name=>[name,items.filter(i=>i.slot>=9&&i.slot<=44&&i.name===name).reduce((n,i)=>n+i.count,0)]))
+const deltaMatches=(before,after,target)=>{
+ const names=new Set([...Object.keys(before),...Object.keys(after)])
+ const expected=new Map(ingredients(target).map(([name,count])=>[name,-count]))
+ expected.set(recipeProduct(target),recipes[target].produced)
+ return [...names,...expected.keys()].every(name=>(after[name]??0)-(before[name]??0)===(expected.get(name)??0))
+}
 const CRAFT = 'craft_oak_planks'
 const PLACE = 'place_oak_plank'
 const kinds = { craft: [CRAFT], place: [PLACE], both: [CRAFT, PLACE] }
@@ -17,7 +28,7 @@ const equal = (a, b) => a?.length === b?.length && a?.every((n, i) => n === b[i]
 const targetOfCell = c => c && `${c.level}@${c.epoch}:${c.x}:${c.y}:${c.z}${c.material ? "#"+c.material : ""}`
 const sameCell = (a, b) => !!a && !!b && ['level', 'epoch', 'x', 'y', 'z','material'].every(k => a[k] === b[k])
 const recipeProduct=target=>recipes[target]?.product??target
-const slots = (row,target=product) => [recipes[target]?.material??null, recipeProduct(target)].map(name => row
+const slots = (row,target=product) => [...ingredients(target).map(([name])=>name), recipeProduct(target)].map(name => row
   .filter(item => item.slot >= 9 && item.slot <= 44 && item.name === name)
   .reduce((n, item) => n + item.count, 0))
 export const creationEffects = new Set([CRAFT, PLACE])
@@ -38,10 +49,20 @@ export function nativeCreation (bot, columns, mode, playerWindow = checkedPlayer
   let active = false
 
   const windowReady = playerWindow.ready
-  async function sync (current,target=product) {
+  const validCarry = items => {
+    const rows=items.filter(i=>i.slot>=9&&i.slot<=44)
+    return new Set(rows.map(i=>i.slot)).size===rows.length&&rows.every(i=>
+      Number.isSafeInteger(i.count)&&i.count>0&&i.count<=Math.min(64,bot.registry.itemsByName[i.name]?.stackSize??64))
+  }
+  async function sync (current,target=product,crafting=false) {
     try {
-      const readback = await playerWindow.sync(current, () => slots(bot.inventory.items(),target))
-      if (readback.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 64)) return readback
+      const readback = await playerWindow.sync(current, () => {
+        if(!validCarry(bot.inventory.items()))throw new Error("invalid_carry_slot");
+        return crafting
+        ? {quantities:slots(bot.inventory.items(),target), stock:stock(bot.inventory.items())}
+        : slots(bot.inventory.items(),target)})
+      const quantities=readback.quantities??readback
+      if (quantities.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 36 * 64)) return readback
     } catch {}
     throw new Error('unconfirmed_creation_inventory')
   }
@@ -49,9 +70,9 @@ export function nativeCreation (bot, columns, mode, playerWindow = checkedPlayer
   function canCraft (inventory,target=product) {
     const recipe=recipes[target]
     if(!recipe) return false
-    const [inputs, outputs] = slots(inventory,target)
-    if (!enabled.includes(CRAFT) || !windowReady() || bot.game?.gameMode !== 'survival' ||
-        inputs < recipe.consumed || inputs > 64 || outputs + recipe.produced > 64) return false
+    const counts=slots(inventory,target), outputs=counts.at(-1)
+    if (!validCarry(inventory) || !enabled.includes(CRAFT) || !windowReady() || bot.game?.gameMode !== 'survival' ||
+        !ingredients(target).every(([,need],i)=>counts[i]>=need&&counts[i]<=36*64) || outputs + recipe.produced > 36*64) return false
     try { if(!exactRecipe(target)) return false } catch { return false }
     // This slice has bounded same-item inventory evidence. A free normal
     // slot, a fully consumed input slot, or verified result-stack space can
@@ -59,14 +80,14 @@ export function nativeCreation (bot, columns, mode, playerWindow = checkedPlayer
     const stackSize=bot.registry.itemsByName[recipeProduct(target)]?.stackSize ?? 64
     return bot.inventory.slots.slice(9,45).some(item=>item===null) ||
       inventory.some(item=>item.slot>=9 && item.slot<=44 &&
-        (item.name===recipe.material && item.count<=recipe.consumed ||
+        (ingredients(target).some(([name,n])=>item.name===name&&item.count<=n) ||
          item.name===recipeProduct(target) && item.count+recipe.produced<=stackSize))
   }
 
   function siteRefs (inventory=bot.inventory.items()) {
     const { position, onGround, eyeHeight } = bot.entity ?? {}
     const level = columns.level()
-    if (!enabled.includes(PLACE) || !level || !windowReady() || !onGround ||
+    if (!validCarry(inventory) || !enabled.includes(PLACE) || !level || !windowReady() || !onGround ||
         bot.game?.gameMode !== 'survival' || !Number.isFinite(eyeHeight) ||
         ![position?.x, position?.y, position?.z].every(Number.isFinite) ||
         !Number.isSafeInteger(position.y)) return []
@@ -76,7 +97,7 @@ export function nativeCreation (bot, columns, mode, playerWindow = checkedPlayer
     const result = []
     for (const item of [...new Set(inventory.filter(i=>i.slot>=9&&i.slot<=44&&placementProducts.includes(i.name)).map(i=>i.name))].sort()) {
       const counts=slots(inventory,item)
-      if (!counts.every(n=>Number.isSafeInteger(n) && n>=0 && n<=64) || !counts[1]) continue
+      if (!counts.every(n=>Number.isSafeInteger(n) && n>=0 && n<=36*64) || !counts[1]) continue
       const side=dirs.map(([x,z])=>base.offset(x,0,z))
       const upper=structural(item)?dirs.map(([x,z])=>base.offset(x,1,z)):[]
       const roof=structural(item)?[base.offset(0,2,0)]:[]
@@ -198,16 +219,18 @@ export function nativeCreation (bot, columns, mode, playerWindow = checkedPlayer
 
   function exactRecipe (target=product) {
     const recipe=recipes[target]
-    const from = bot.registry.itemsByName[recipe.material]?.id
-    const to = bot.registry.itemsByName[recipeProduct(target)]?.id
-    if (!Number.isInteger(from) || !Number.isInteger(to)) return null
-    return bot.recipesFor(to, null, recipe.produced, null).find(rule => {
-      const input = rule.ingredients ?? rule.inShape?.flat().filter(part => part.id !== -1)
-      return !rule.requiresTable && !rule.outShape && rule.result?.id === to &&
-        rule.result?.count === recipe.produced && input?.length === recipe.consumed && input.every(i=>i.id===from) &&
-        rule.delta?.length === 2 && rule.delta.some(i => i.id === from && i.count === -recipe.consumed) &&
-        rule.delta.some(i => i.id === to && i.count === recipe.produced)
-    }) ?? null
+    const costs=new Map(ingredients(target).map(([name,count])=>[bot.registry.itemsByName[name]?.id,count]))
+    const to=bot.registry.itemsByName[recipeProduct(target)]?.id
+    if(!Number.isInteger(to)||[...costs.keys()].some(id=>!Number.isInteger(id)))return null
+    const count=rows=>Object.fromEntries([...new Set(rows)].map(id=>[id,rows.filter(x=>x===id).length]))
+    return bot.recipesFor(to,null,recipe.produced,null).find(rule=>{
+      const input=rule.ingredients??rule.inShape?.flat().filter(part=>part.id!==-1)
+      if(rule.requiresTable||rule.outShape||rule.result?.id!==to||rule.result.count!==recipe.produced||!input)return false
+      const actual=count(input.map(i=>i.id))
+      return Object.keys(actual).length===costs.size&&[...costs].every(([id,n])=>actual[id]===n)&&
+        rule.delta?.length===costs.size+1&&[...costs].every(([id,n])=>rule.delta.some(i=>i.id===id&&i.count===-n))&&
+        rule.delta.some(i=>i.id===to&&i.count===recipe.produced)
+    })??null
   }
 
   async function place (cell, current, expected, markDispatched) {
@@ -266,7 +289,7 @@ export function nativeCreation (bot, columns, mode, playerWindow = checkedPlayer
   return {
     invalidate () { readback = null; return active },
     read (inventory) {
-      const usable = readback && equal([readback.logs, readback.planks], slots(inventory,readback.recipe??readback.cell?.material??product)) &&
+      const usable = readback && equal(readback.quantities??[readback.logs, readback.planks], slots(inventory,readback.recipe??readback.cell?.material??product)) &&
         (readback.cell == null || blockAt(readback.cell)?.name === (readback.cell.material??product))
       const available=Object.keys(recipes).filter(target=>canCraft(inventory,target)).sort()
       const sites=siteRefs(inventory)
@@ -292,21 +315,26 @@ export function nativeCreation (bot, columns, mode, playerWindow = checkedPlayer
       // not an entitlement and never part of dispatch authorization.
       const stashOwner = site?.material === 'chest' ? stash?.owner() : null
       try {
-        const verified = await sync(current,target)
+        const confirmed = await sync(current,target,command.effect===CRAFT)
+        const verified = confirmed.quantities??confirmed
         if (!equal(verified, expected)) throw new Error('creation_inventory_changed')
         let after
         if (command.effect === CRAFT) {
           const recipe = view.craft_ready && canCraft(bot.inventory.items(),target) && exactRecipe(target)
           if (!recipe || !current() || bot.game?.gameMode !== 'survival') throw new Error('unsupported_recipe')
+          const beforeStock=confirmed.stock
+          if(JSON.stringify(beforeStock)!==JSON.stringify(stock(witness.inventory)))throw new Error('creation_inventory_changed')
           markDispatched()
           await bot.craft(recipe, 1, null)
-          after = await sync(current,target)
-          if (!equal(after, [expected[0] - recipes[target].consumed, expected[1] + recipes[target].produced])) throw new Error('unconfirmed_craft')
+          const confirmedAfter = await sync(current,target,true)
+          after = confirmedAfter.quantities??confirmedAfter
+          const expectedAfter=([...ingredients(target).map(([,n],i)=>expected[i]-n),expected.at(-1)+recipes[target].produced])
+          if(!equal(after,expectedAfter)||!deltaMatches(beforeStock,confirmedAfter.stock,target))throw new Error('unconfirmed_craft')
         } else {
           if (!expected[1] || !siteRefs().some(c=>sameCell(site,c))) throw new Error('stale_placement')
           after = await place(site, current, expected, markDispatched)
         }
-        readback = { witness: witness.id, effect: command.effect, logs: after[0], planks: after[1], cell: site, ...(command.effect===CRAFT&&target!==product?{recipe:target}:{}) }
+        readback = { witness: witness.id, effect: command.effect, logs: after[0], planks: after[1], cell: site, ...(command.effect===CRAFT&&target!==product?{recipe:target}:{}), ...(command.effect===CRAFT?{quantities:after}:{}) }
         if (stashOwner != null && current()) {
           // A failure to retain optional provenance cannot erase the already
           // corroborated physical placement or turn it into an unknown result.

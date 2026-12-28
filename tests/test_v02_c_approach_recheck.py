@@ -83,7 +83,7 @@ def test_approach_only_consumes_on_witnessed_arrival(tmp_path, monkeypatch, case
             end, = events(s, "RUN_ENDED")
             assert end["goal_id"] == APPROACH_GOAL
             assert (end["reason"] == "DESTINATION_ARRIVED") is expected
-            spent = s.execution.capability.exploration._approached
+            spent = set(s.execution.capability.exploration._approached)
             assert (ApproachSubject(37, 2) in spent) is expected
         finally:
             stop.set()
@@ -122,7 +122,7 @@ def test_refreshing_token_retains_the_original_same_animal_intention(tmp_path, m
             assert ended["reason"] == "DESTINATION_ARRIVED"
             assert len(model.requests) == 1
             assert child.sent == ["start", "stop"] and journal.ready()
-            assert execution.capability.exploration._approached == {ApproachSubject(37, 2)}
+            assert set(execution.capability.exploration._approached) == {ApproachSubject(37, 2)}
         finally:
             stop.set()
             await asyncio.wait_for(task, 3)
@@ -162,7 +162,7 @@ def test_replacement_still_executes_through_normal_native_gate(tmp_path, monkeyp
             assert selected["target"] == ended["target"] == child.target
             assert ended["reason"] == "DESTINATION_ARRIVED"
             assert child.sent == ["start", "stop"]
-            assert session.execution.capability.exploration._approached == {ApproachSubject(38, seq)}
+            assert set(session.execution.capability.exploration._approached) == {ApproachSubject(38, seq)}
             assert journal.ready()
         finally:
             stop.set()

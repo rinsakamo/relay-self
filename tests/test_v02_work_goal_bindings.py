@@ -145,3 +145,50 @@ def test_observed_crop_does_not_activate_an_unsupported_operation(tmp_path):
         frame(State("HandReady",None), State("NearbyReady",1),
               agro=AgroView("overworld",1,0,stock,None,(0,64,1)))
         assert AGRO_GOALS["HARVEST"][0] not in cap.goals
+
+
+def test_mixed_craft_motive_survives_temporary_unavailability_and_unknown(tmp_path):
+    from relay_v02.creation import inventory_recipe
+
+    cap, ctx = fixture(tmp_path)
+    cap.operations |= {"CRAFT", "EAT"}
+    cap.memory = SimpleNamespace(classify=lambda _: NeedTargetType.FOOD,
+                                 classified=lambda cat: ("bread", "apple") if cat == "Food" else ())
+    wakes = []
+    frame = scope(cap, ctx, lambda: wakes.append(cap.perception.sequence))
+    craft = CREATE_GOALS["CRAFT"][0]
+    target = "torch#mix2"
+
+    def observe(ready, coal=2, stick=3, torch=0):
+        frame(State("HandReady", 1), State("BodyHunger", 8),
+              State("Inventory", 1, "bread"), State("CraftReady", ready),
+              State("CraftReady", ready, target),
+              State("Inventory", coal, "coal"), State("Inventory", stick, "stick"),
+              State("Inventory", torch, "torch"),
+              production_rules=(inventory_recipe(target),))
+
+    observe(1)
+    desire = cap.goals[craft]
+    assert offered(ctx)[0] == ["EAT", "CRAFT"]
+    observe(0)
+    assert cap.goals[craft] == desire
+    assert "CRAFT" not in offered(ctx)[0]
+    assert craft not in offered(ctx)[1]
+    wakes.clear()
+    observe(0)
+    assert not wakes
+    observe(0, stick=None)
+    assert cap.goals[craft] == desire
+    assert "CRAFT" not in offered(ctx)[0]
+    observe(1)
+    assert cap.goals[craft] == desire
+    assert offered(ctx)[0] == ["EAT", "CRAFT"]
+    observe(0, coal=0, stick=None)
+    assert craft not in cap.goals
+    observe(0, coal=None)
+    assert craft not in cap.goals  # uncertainty cannot create a new intent
+    observe(0)
+    assert craft in cap.goals  # known inputs and missing product can still motivate
+    assert "CRAFT" not in offered(ctx)[0]
+    observe(0, torch=4)
+    assert craft not in cap.goals

@@ -26,10 +26,18 @@ function fixture () {
   let level = 'minecraft:overworld'
   const loaded = new Set([0, 1, 2])
   const blocks = new Map()
+  const registry = {}
+  const codes = new Map()
+  bot.registry = { blocksByStateId: registry }
   bot.blockAt = p => {
     const name = blocks.get(p.z + ':' + p.y) ??
       (p.y === -61 ? (p.z === 1 ? 'oak_planks' : 'stone') : 'air')
-    return { name, position: p, stateId: 1, shapes: name === 'air' ? [] : [[0, 0, 0, 1, 1, 1]] }
+    const shapes = name === 'air' ? [] : [[0, 0, 0, 1, 1, 1]]
+    if (!codes.has(name)) {
+      codes.set(name, codes.size + 1)
+      registry[codes.get(name)] = { name, shapes }
+    }
+    return { name, position: p, stateId: codes.get(name), shapes }
   }
   const columns = { level: () => level, has: p => loaded.has(p.z) }
   const probe = registeredPadProbe(bot, columns)
@@ -77,4 +85,16 @@ test('no qualification across forced relocation, a new body or a different level
     else bot.emit(reset)
     assert.equal(probe.read(snapshot()), null)
   }
+})
+
+test('registered visit binds actual safe pad material and refuses later replacement', () => {
+  const { bot, probe, snapshot, blocks } = fixture()
+  blocks.set('1:-61', 'stone_bricks')
+  assert.equal(probe.read(snapshot()), null)
+  probe.confirmVisited(snapshot())
+  assert.equal(probe.read(snapshot())?.present, true)
+  bot.entity.position = point(0.5, -60, 0.5)
+  assert.equal(probe.read(snapshot())?.forward_clear, true)
+  blocks.set('1:-61', 'packed_mud')
+  assert.equal(probe.read(snapshot()), null)
 })

@@ -21,7 +21,7 @@ function fixture({map,loaded=()=>true,pose=new Vec3(.5,0,.5),yaw=0}={}){
    getControlState(c){return controls[c]},
    clearControlStates(){for(const c in controls)controls[c]=false},
    blockAt(point){const p=point.floored(),name=map?.(p)??(p.y<0?'stone':p.y<3?'water':'air')
-     const b=Block.fromStateId(registry.blocksByName[name].defaultState,0);b.position=p;return b}
+     const b=Block.fromStateId(typeof name==="number"?name:registry.blocksByName[name].defaultState,0);b.position=p;return b}
  })
  const columns={level:()=> 'minecraft:overworld',epoch:()=>1,has:loaded}
  let dispatch=0,release=0,current=true
@@ -40,7 +40,7 @@ function fixture({map,loaded=()=>true,pose=new Vec3(.5,0,.5),yaw=0}={}){
 }
 test('pinned water physics reaches air and clears controls',async()=>{
  const f=fixture()
- assert.deepEqual(swimWire(f.bot,f.columns),{submerged:true,in_water:true,grounded:false,escape:'surface'})
+ assert.deepEqual(swimWire(f.bot,f.columns),{submerged:true,in_water:true,grounded:false,escape:'surface',escape_status:'CLEAR'})
  assert.equal(await f.run('surface'),true)
  assert.equal(swimWire(f.bot,f.columns).submerged,false)
  assert.ok(f.entity.position.y>1.3)
@@ -48,13 +48,14 @@ test('pinned water physics reaches air and clears controls',async()=>{
  assert.deepEqual(f.counts(),{dispatch:1,release:1,current:true})
 })
 test('roofed/unknown/lava/deeper-than-bound do not grant ascent',async()=>{
- for(const f of [
-  fixture({map:p=>p.y===3?'stone':p.y<0?'stone':p.y<3?'water':'air'}),
-  fixture({loaded:p=>p.y<3}),
-  fixture({map:p=>p.y===3?'lava':p.y<0?'stone':p.y<3?'water':'air'}),
-  fixture({map:p=>p.y<0?'stone':p.y<12?'water':'air'}),
+ for(const [f,reason] of [
+  [fixture({map:p=>p.y===3?'stone':p.y<0?'stone':p.y<3?'water':'air'}),'OBSTRUCTED'],
+  [fixture({loaded:p=>p.y<3}),'UNKNOWN'],
+  [fixture({map:p=>p.y===3?'lava':p.y<0?'stone':p.y<3?'water':'air'}),'UNQUALIFIED'],
+  [fixture({map:p=>p.y<0?'stone':p.y<12?'water':'air'}),'BOUNDED'],
  ]){
   assert.equal(swimWire(f.bot,f.columns).escape,null)
+  assert.equal(swimWire(f.bot,f.columns).escape_status,reason)
   assert.equal(await f.run('surface'),false)
   assert.equal(f.counts().dispatch,0)
   assert.ok(f.clear())
@@ -81,4 +82,34 @@ test('effect only accepts exact current-witness observed-steps shape',()=>{
  assert.throws(()=>parseCommand(cmd,'adjacent_once'))
  assert.throws(()=>parseCommand({...cmd,action_id:'y:swim_escape'},'observed_steps'))
  assert.throws(()=>parseCommand({...cmd,target:'dive'},'observed_steps'))
+})
+
+test('physical ascent outside the bounded qualification is not a grant',async()=>{
+ const f=fixture({map:p=>p.y<0?'stone':p.y<10?'water':'air'})
+ assert.equal(swimWire(f.bot,f.columns).escape_status,'BOUNDED')
+ assert.equal(await f.run('surface'),false)
+ assert.equal(f.counts().dispatch,0)
+ // Physics-only contrast: an unqualified deep column can be physically
+ // traversable, but the bounded autonomous action must not assume this.
+ f.bot.setControlState('jump',true)
+ for(let i=0;i<180&&f.entity.position.y<8.5;i++)f.tick()
+ f.bot.clearControlStates()
+ f.bot.jumpQueued=false
+ assert.ok(f.entity.position.y>=8.5)
+ assert.equal(f.clear(),true)
+})
+
+test('non-source water stays unqualified even if physics permits a rise',async()=>{
+ const flowing=registry.blocksByName.water.minStateId+1
+ assert.notEqual(Block.fromStateId(flowing,0).getProperties().level,0)
+ const f=fixture({map:p=>p.y<0?'stone':p.y<3?flowing:'air'})
+ assert.equal(swimWire(f.bot,f.columns).escape,null)
+ assert.equal(swimWire(f.bot,f.columns).escape_status,'UNQUALIFIED')
+ assert.equal(await f.run('surface'),false)
+ assert.equal(f.counts().dispatch,0)
+ f.bot.setControlState('jump',true)
+ for(let i=0;i<100&&f.entity.position.y<1.5;i++)f.tick()
+ f.bot.clearControlStates()
+ f.bot.jumpQueued=false
+ assert.ok(f.entity.position.y>=1.5)
 })

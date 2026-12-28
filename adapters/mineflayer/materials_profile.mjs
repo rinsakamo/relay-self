@@ -1,15 +1,11 @@
 import { readFileSync } from 'node:fs'
-import { foodItems } from './food_profile.mjs'
 const data = JSON.parse(readFileSync(new URL('../../src/relay_v02/world_profiles/minecraft_materials.json', import.meta.url), 'utf8'))
 export const logItems = new Set(data.logs)
 const building = JSON.parse(readFileSync(new URL('../../src/relay_v02/world_profiles/minecraft_building.json', import.meta.url), 'utf8'))
 export const buildingBlocks = new Set(building.building)
 export const wallDigProducts = Object.freeze(building.dig)
-export const materialItems = new Set([...logItems, ...data.collectibles,...data.hoes,...buildingBlocks,...Object.values(wallDigProducts)])
-export const pickupItems = new Set([...materialItems, ...foodItems])
 export const recipes = Object.freeze(data.recipes)
 export const crops = Object.freeze(data.crops)
 export const hoes = new Set(data.hoes)
 export const seedPlants = Object.freeze(data.seed_plants)
-export const gatherBlocks = new Set([...logItems,...Object.keys(seedPlants)])
 export const placementProducts = Object.freeze([...new Set([...data.placements,...buildingBlocks])])

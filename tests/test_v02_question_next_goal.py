@@ -47,11 +47,11 @@ def test_exact_bound_option_and_omission():
         assert result is not None and result.next_goal is expected
     payload = question_payload(bound, model="fixture", max_tokens=128)
     schema = payload["response_format"]["schema"]["properties"]["result"]
-    assert schema["required"] == ["question", "hypotheses"]
+    assert schema["required"] == ["intent", "question", "hypotheses"]
     assert schema["additionalProperties"] is False
-    assert schema["properties"]["next_goal_ref"] == {
-        "anyOf": [{"type": "null"}, {"enum": ["req:1", "req:4"]}]
-    }
+    choices = schema["properties"]["intent"]["anyOf"]
+    assert [c["properties"]["kind"]["const"] for c in choices] == ["NEXT_GOAL", "REFLECT"]
+    assert choices[0]["properties"]["ref"] == {"enum": ["req:1", "req:4"]}
     assert "never an action" in payload["messages"][0]["content"]
 
 
@@ -115,7 +115,7 @@ def test_four_reference_bound_and_typed_inventory_need():
 
 
 @pytest.mark.parametrize("item, minimum", [(None, 1), ("a:b", 1), ("A", 1), ("", 1),
-                                           ("wheat", 0), ("wheat", 65), ("wheat", True), ("wheat", None)])
+                                           ("wheat", 0), ("wheat", 36 * 64 + 1), ("wheat", True), ("wheat", None)])
 def test_inventory_need_requires_real_bounded_name_and_count(item, minimum):
     with pytest.raises(ValueError, match="inventory need"):
         TargetNeed("acquire", NeedTargetType.INVENTORY, item, minimum)
