@@ -30,7 +30,7 @@ function pit () {
   let writes = 0, resolve, reject
   Object.assign(bot, {
     _client: new EventEmitter(), entity: actor, game: { gameMode: 'survival' }, health: 20,
-    targetDigBlock: null, registry: { blocksByName: { air: { defaultState: 0 } } },
+    targetDigBlock: null, registry: { blocksByName: { air: { defaultState: 0 }, dirt: { defaultState: 10 }, grass_block: { defaultState: 11 } } },
     blockAt (p, extra) {
       assert.equal(extra, false)
       assert.equal(columns.has(p), true)

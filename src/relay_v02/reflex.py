@@ -5,7 +5,7 @@ import logging
 from uuid import uuid4
 
 from .decision import BRACE, Skill, attack_skill, hostile_target
-from .observations import LIMITS
+from .observations import LIMITS, WATER_ESCAPE_STATUS
 from .plugins import Ref
 
 
@@ -54,20 +54,39 @@ class Reflex:
         values = {s.type:s.value for s in frame.percepts if s.subject=="self"}
         in_water, submerged, oxygen, mode = (values.get(k) for k in
             ("BodyInWater","BodySubmerged","BodyOxygen","WaterEscape"))
-        if in_water != 1:
+        # Do not spend or renew an attempt while the previous same reflex
+        # owns physical execution. Its eventual authority release is not a
+        # fresh escape qualification by itself.
+        if any(pattern == "WATER_ESCAPE" and not task.done()
+               for (pattern, _), task in self._runs.items()):
+            return
+        if in_water == 0:
             self._water_attempt = None
+            return
+        if in_water != 1:
             return
         target = ("surface" if submerged == 1 and oxygen is not None and oxygen <= 10 and mode == 1
                   else "shore" if submerged == 0 and mode == 2 else None)
         if target is None:
-            if not any(pattern=="WATER_ESCAPE" and not task.done() for (pattern,_),task in self._runs.items()) and (
-                    mode is None or submerged == 0):
+            # A known disqualification followed by a positive new grant may
+            # re-open the same position. Missing observations alone do not.
+            status = values.get("WaterEscapeStatus")
+            if (status in (WATER_ESCAPE_STATUS["STANCE"], WATER_ESCAPE_STATUS["UNQUALIFIED"],
+                           WATER_ESCAPE_STATUS["OBSTRUCTED"], WATER_ESCAPE_STATUS["BOUNDED"])
+                    or submerged == 0 and self._water_attempt is not None
+                    and self._water_attempt[3] == "surface"
+                    or oxygen is not None and oxygen > 10 and mode == 1):
                 self._water_attempt = None
             return
-        key = (p.body_epoch, target, values.get("PositionX"), values.get("PositionY"), values.get("PositionZ"))
-        available = getattr(self.action.world,"confirmed_available",None)
-        if (key == self._water_attempt or not callable(available)
-                or not available("SWIM",p.self_id,p.session_id)):
+        key = (p.self_id, p.session_id, p.body_epoch, target,
+               values.get("PositionX"), values.get("PositionY"), values.get("PositionZ"))
+        available = getattr(self.action.world, "confirmed_available", None)
+        if not callable(available):
+            return
+        if not available("SWIM", p.self_id, p.session_id):
+            self._water_attempt = None
+            return
+        if key == self._water_attempt:
             return
         self._water_attempt = key
         self._offer("WATER_ESCAPE",Skill("MOVE","SWIM","WaterEscape",target))

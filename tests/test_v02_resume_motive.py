@@ -42,3 +42,18 @@ def test_single_pending_and_expiry_do_not_allow_same_key_replay():
     assert book.pending is None and not book.pause(other, 260)
     book.clear()
     assert book.pause(other, 261)
+
+def test_distinct_interruption_beyond_sixty_four_retires_old_not_repeated_target():
+    book = ResumeBook()
+    for i in range(65):
+        target = replace(TARGET, cell=(i, -60, 3))
+        assert book.pause(target, 2*i+1)
+        assert book.match(target, 2*i+2, True)
+        book.consume()
+    assert len(book._burned) == 64
+    assert not book.pause(target, 132)
+    assert not book.match(target, 133, True)
+    first = replace(TARGET, cell=(0, -60, 3))
+    assert book.pause(first, 134)
+    assert not book.match(first, 134, True)
+    assert book.match(first, 135, True)

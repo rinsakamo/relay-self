@@ -4,7 +4,6 @@
 import { MAX_NEARBY_ENTITIES, MAX_NEARBY_ENTITY_DISTANCE, NEARBY_ENTITY_SOURCE_SCOPE } from './protocol.mjs'
 
 const cardinal = [[1, 0], [0, 1], [-1, 0], [0, -1]]
-const solid = new Set(['stone', 'dirt', 'grass_block', 'cobblestone', 'oak_planks', 'deepslate'])
 const empty = new Set(['air', 'cave_air'])
 const key = p => [p.x, p.y, p.z].join(':')
 const valid = p => [p?.x, p?.y, p?.z].every(Number.isFinite)
@@ -115,14 +114,18 @@ export function terrain (bot, loaded = () => true, walking = false) {
     if (b && same(p, b.position) && Number.isSafeInteger(b.stateId) && b.stateId >= 0 &&
         Array.isArray(b.shapes)) {
       const { name, shapes } = b
-      if (walking) {
-        cell = walkingCell(bot, b)
-        if (cell === null) unknown = true
-      } else if (shapes.length === 0 && empty.has(name)) cell = 'air'
-      else if (solid.has(name) && shapes.length === 1 && Array.isArray(shapes[0]) &&
-        shapes[0].length === 6 && [0, 0, 0, 1, 1, 1].every((v, i) => shapes[0][i] === v)) {
-        cell = name + ':' + b.stateId
-      } else cell = 'blocked'
+      cell = walkingCell(bot, b)
+      if (cell === null) unknown = true
+      // Older dedicated one-step/corridor qualification demands an entirely
+      // empty cell and a stable full cube, not the adaptive walk envelope.
+      // Apply that tighter *physical* contract to the same registered shapes.
+      else if (!walking) {
+        const falling = /^(?:red_)?sand$|^gravel$|_concrete_powder$|(?:^|_)anvil$|^dragon_egg$/.test(name)
+        if ((cell === 'air' && !empty.has(name)) || (cell !== 'air' && cell !== 'blocked' &&
+            (falling || shapes.length !== 1 || ![0, 0, 0, 1, 1, 1].every((v, i) => shapes[0][i] === v)))) {
+          cell = 'blocked'
+        }
+      }
     } else unknown = true
     cache.set(id, cell)
     return cell

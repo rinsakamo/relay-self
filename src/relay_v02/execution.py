@@ -5,16 +5,24 @@ import math
 import sqlite3
 from collections import deque
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from uuid import uuid4
 
 from . import dev_trace as trace
-from .action_learning import ActionWitness, action_count
+from .action_learning import (
+    ACTION_OPERATIONS,
+    ActionExperiment,
+    ActionWitness,
+    OutcomeWitness,
+    action_count,
+    observed_outcome,
+)
 from .agro import AGRO_OPERATIONS, CROPS, agro_choice, agro_targets, agro_views
 from .chat import SpeechBinding
-from .creation import CREATE_OPERATIONS, RECIPES, creation_targets, placement_product
+from .creation import CREATE_OPERATIONS, creation_targets, placement_product
 from .decision import (
     CURIOSITY_GOAL,
+    EXPERIMENT_GOAL,
     GATHER_OPERATIONS,
     INTRINSIC_QUESTION_GOALS,
     RESUME_GOAL,
@@ -25,6 +33,7 @@ from .decision import (
     RunningQuestion,
     active_target,
     adjacent_target,
+    aggregate_candidates,
     approach_opening,
     hostile_target,
     rest_site_ready,
@@ -32,11 +41,13 @@ from .decision import (
     walk_destination,
     walk_grant,
 )
-from .equipment import EQUIPMENT_OPERATIONS, equipment_target
+from .equipment import EQUIPMENT_OPERATIONS, equipment_targets
 from .imagine import IMAGINE_MAX_HYPOTHESES
 from .look import LOOK_REASON, look_targets
 from .memory import attributed_scope
 from .menu import MENU_OPERATIONS
+from .observations import LIMITS
+from .observed_effects import measured_effect, measured_menu
 from .perception import Frame, attack_available, gather_available, surface_water
 from .plugins import (
     ChatReceipt,
@@ -48,7 +59,7 @@ from .plugins import (
     Ref,
     TrackedMoveReceipt,
 )
-from .release import drop_target
+from .release import drop_targets
 from .sleep import SleepDreamScope, sleep_target
 from .state import nonempty
 from .survival import RECOVERY_GOAL
@@ -81,6 +92,8 @@ class Result:
     # independently ingested observation. A later cancellation cannot undo it.
     terminal_observed: bool = field(default=False, compare=False, repr=False)
     action_witness: ActionWitness | None = field(default=None, compare=False, repr=False)
+    ordinary_verifications: tuple[tuple[ActionExperiment, ActionWitness | OutcomeWitness | None], ...] = field(
+        default=(), compare=False, repr=False)
 
 
 class Action:
@@ -117,11 +130,57 @@ class Action:
         return Result(ref, "UNKNOWN", "CHAT_UNCONFIRMED")
 
     async def run(self, skill, ref, *, inspection_current=None, retreat=False, experiment=None):
+        # Learning observes the already-selected ordinary action. It never
+        # changes whether to execute, the Skill, target, or Body recheck.
+        cap = self.capability
+        plans = ()
+        memory = getattr(cap, "memory", None)
+        pending = getattr(memory, "pending_action_experiments", None)
+        current_probes = getattr(cap, "action_probes", None)
+        if (experiment is None and skill.operation in ACTION_OPERATIONS
+                and callable(pending) and callable(current_probes)):
+            try:
+                if getattr(memory, "has_pending_action_experiments", True):
+                    plans = tuple(dict.fromkeys(
+                        plan for probe in current_probes()
+                        if (probe.operation, probe.target) == (skill.operation, skill.target)
+                        for plan in pending(probe)
+                    ))
+            except sqlite3.Error:
+                trace.emit("memory.ordinary_verification_unavailable", ref=ref)
+        result = await self._run(skill, ref, inspection_current=inspection_current, retreat=retreat,
+                                 experiment=experiment, ordinary_plans=plans)
+        if not plans or result.ref != ref or result.issued_sequence < 0 or result.outcome is None:
+            return result
+        scope = cap.motive_scope()
+        witnesses = dict(result.ordinary_verifications)
+        for plan in plans:
+            if plan.probe.scope != scope or plan.input_sequence > result.issued_sequence:
+                continue
+            probe = plan.probe
+            if probe.predicate == "ACTION_OBSERVED_OUTCOME":
+                witnesses[plan] = observed_outcome(probe, result, ref, scope)
+            elif plan not in witnesses:
+                # Unknown or unavailable independent count: do not consume an
+                # unresolved question or infer an effect from invocation/ACK.
+                witnesses[plan] = None
+        return replace(result, ordinary_verifications=tuple(witnesses.items()))
+
+    async def _run(self, skill, ref, *, inspection_current=None, retreat=False, experiment=None,
+                   ordinary_plans=()):
         p = self.capability.perception
-        if experiment is not None and (
-                experiment.probe.operation != skill.operation or experiment.probe.target != skill.target
-                or experiment.probe not in self.capability.action_probes()):
-            return Result(ref, None, "STALE_EXPERIMENT")
+        if experiment is not None:
+            probe = experiment.probe
+            if probe.predicate == "ACTION_OBSERVED_OUTCOME":
+                current = self.capability.current_outcome_probe(probe)
+                target = (current.skill.target if getattr(current, "skill", None) is not None
+                          else getattr(current, "target", None))
+                valid = probe.operation == skill.operation and target == skill.target
+            else:
+                valid = (probe.operation == skill.operation and probe.target == skill.target
+                         and probe in self.capability.action_probes())
+            if not valid:
+                return Result(ref, None, "STALE_EXPERIMENT")
         if not p.operation_ready(skill.operation):
             return Result(ref, None, "STALE_BINDING")
         if skill.operation == "REST" and not rest_site_ready(
@@ -142,7 +201,7 @@ class Action:
         if equipment and (
             skill.operation not in self.capability.operations
             or (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
-            or skill.target != equipment_target(p, skill.operation)
+            or skill.target not in equipment_targets(p, skill.operation)
         ):
             return Result(ref, None, "STALE_BINDING")
         menu = skill.operation in MENU_OPERATIONS
@@ -174,7 +233,7 @@ class Action:
             return Result(ref, None, "STALE_BINDING")
         if skill.operation == "DROP" and (
             (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
-            or skill.target != drop_target(p)
+            or skill.target not in drop_targets(p)
         ):
             return Result(ref, None, "STALE_BINDING")
         if skill.operation == "SLEEP" and (
@@ -247,13 +306,15 @@ class Action:
         # Keep the one matched starting frame across a slow consume or rest;
         # later observations may rotate out of the ordinary evidence window.
         preflight = sleeping = None
+        menu_before = None
+        menu_frames = deque(maxlen=16)
         inspection_frames = deque(maxlen=16)
         experiment_before = None
         experiment_frames = deque(maxlen=16)
 
         def collect(frame):
             nonlocal experiment_before
-            if (experiment is not None and frame.percepts and frame.body_change is None
+            if ((experiment is not None or ordinary_plans) and frame.percepts and frame.body_change is None
                     and frame.native_probe is not None):
                 if frame.native_probe == f"{ref.request_id}:before":
                     experiment_before = frame
@@ -262,7 +323,11 @@ class Action:
                     experiment_frames.append(frame)
             if inspection is not None and not retreat:
                 inspection_frames.append(frame)
-            nonlocal preflight, sleeping
+            nonlocal preflight, sleeping, menu_before
+            if menu and frame.body_change is None:
+                if frame.native_probe == f"{ref.request_id}:before":
+                    menu_before = frame
+                menu_frames.append(frame)
             values = {(state.type, state.subject): state.value for state in frame.percepts}
             if menu and frame.percepts:
                 item = (frame.sequence, (
@@ -357,9 +422,9 @@ class Action:
                         ))
                 ):
                     return Result(ref, "UNKNOWN", "UNMATCHED_EVIDENCE")
-                witness = None
-                if experiment is not None and receipt.outcome == "SUCCESS":
-                    probe = experiment.probe
+                def inventory_witness(probe):
+                    if receipt.outcome != "SUCCESS" or probe.predicate != "ACTION_INVENTORY_DELTA":
+                        return None
                     final = next((f for f in experiment_frames if f.sequence == receipt.sequence), None)
                     start = experiment_before
                     if (start is not None and final is not None and start.sequence == receipt.before_sequence
@@ -369,8 +434,24 @@ class Action:
                                     for f in (start, final))):
                         counts = tuple(action_count(f, probe.operation, probe.subject) for f in (start, final))
                         if (type(counts[0]) is int and counts[0] == probe.before
-                                and type(counts[1]) is int and 0 <= counts[1] <= 64):
-                            witness = ActionWitness(probe.scope, issued, start.sequence, final.sequence, *counts)
+                                and type(counts[1]) is int and 0 <= counts[1] <= LIMITS["Inventory"]):
+                            return ActionWitness(probe.scope, issued, start.sequence, final.sequence, *counts)
+                    return None
+
+                witness = inventory_witness(experiment.probe) if experiment is not None else None
+                ordinary = tuple((plan, inventory_witness(plan.probe)) for plan in ordinary_plans
+                                 if plan.probe.predicate == "ACTION_INVENTORY_DELTA")
+                menu_measurement = None
+                if (menu and receipt.outcome == "SUCCESS" and menu_before is not None
+                        and menu_before.sequence == receipt.before_sequence
+                        and (menu_after := next((f for f in menu_frames if f.sequence == receipt.sequence), None)) is not None
+                        and (menu_before.self_id, menu_before.session_id) == (menu_after.self_id, menu_after.session_id)
+                        and menu_after.native_probe is not None
+                        and menu_after.native_probe.startswith(f"{ref.request_id}:after:")
+                        and self.capability.motive_scope() is not None
+                        and self.capability._frame_scopes(menu_before) == self.capability._frame_scopes(menu_after)
+                            == {self.capability.motive_scope()[3]}):
+                    menu_measurement = measured_menu(skill.operation, skill.target, menu_before, menu_after)
                 return Result(
                     ref, receipt.outcome, receipt.reason, issued,
                     dict(native_session=receipt.native_session, before=receipt.before_sequence,
@@ -378,6 +459,15 @@ class Action:
                          **({"sleeping": sleeping[0]} if observed is not None else {}),
                          **({"craft_quantities": [list(matched),list(after)]}
                             if skill.operation == "CRAFT" else {}),
+                         **({"equipment_slots": list(after.slots), "equipment_before": list(matched.slots),
+                             "equipment_proof": after.proof} if equipment else {}),
+                         **({"menu_measurement": menu_measurement} if menu_measurement is not None else {}),
+                         **({"hand_measurement": dict(
+                             level=matched.level, epoch=matched.epoch, crop=matched.crop,
+                             before=list((matched.seeds, matched.wheat)), after=list((after.seeds, after.wheat)),
+                             transfer=asdict(matched.prepare), readback=asdict(after.readback.transfer),
+                             witness=after.readback.witness, effect=after.readback.effect,
+                         )} if skill.operation == "PREPARE_HAND" else {}),
                          **({"classification_quantities": [list(matched), list(after)]}
                             if skill.operation in {"EAT", "PLACE"} else {}),
                          **({"sow_classification": dict(
@@ -387,7 +477,7 @@ class Action:
                              effect=after.readback.effect,
                          )} if skill.operation == "SOW" else {})),
                     settled_frame=next((f for f in inspection_frames if f.sequence == receipt.sequence), None),
-                    terminal_observed=True, action_witness=witness,
+                    terminal_observed=True, action_witness=witness, ordinary_verifications=ordinary,
                 )
             if menu:
                 return Result(ref, "UNKNOWN", "NO_CORRELATED_MENU")
@@ -553,7 +643,9 @@ class Action:
                 | (dict(stopped_route=stopped_route) if stopped_route else {}),
                 # Preserve the exact settled read privately across later
                 # Perception frames. Continuity receives only ordinary evidence.
-                settled_frame=terminal_frame if frontier is not None and key == segment + "next" else None,
+                settled_frame=terminal_frame if (
+                    key == segment + "next" and receipt.cause != "POSE_UNCONFIRMED"
+                    and (frontier is None or receipt.pose_confirmed)) else None,
                 terminal_observed=True,
             )
         finally:
@@ -654,9 +746,26 @@ class Execution:
         subject = candidate.hunt_subject
         if subject is None:
             return None
-        return next((row for row in self.capability.food_acquisition({candidate.goal_id})
-                     if row.hunt_subject == subject and row.hunt_scope == candidate.hunt_scope
-                     and row.observed_target_kind == candidate.observed_target_kind), None)
+        current = next((row for row in self.capability.food_acquisition({candidate.goal_id})
+                        if row.hunt_subject == subject and row.hunt_scope == candidate.hunt_scope
+                        and row.observed_target_kind == candidate.observed_target_kind), None)
+        return self.rebind_motive_refs(candidate, current)
+
+    def rebind_motive_refs(self, selected, current, rows=None):
+        """Retain only originally selected, still independently bound motives."""
+        if current is None:
+            return None
+        if not selected.motive_refs:
+            return replace(current, motive_refs=())
+        if rows is None:
+            rows = tuple(self.capability.candidates(goal_limit=None, all_motives=True))
+        # Reuse the same exact execution-binding identity used in Context's
+        # candidate aggregation. Never inherit a new or no-longer-valid motive.
+        refs = tuple(ref for ref in selected.motive_refs if ref != current.goal_id
+                     and any(row.goal_id == ref
+                             and len(aggregate_candidates((current, row))) == 1
+                             for row in rows))
+        return replace(current, motive_refs=refs)
 
     @staticmethod
     def refreshable_move(candidate):
@@ -670,13 +779,17 @@ class Execution:
         """Rebind only the same ordinary intention, never a route chosen on its behalf."""
         if not self.refreshable_move(candidate):
             return None
-        rows = tuple(self.capability.candidates(goal_limit=None))
+        rows = tuple(self.capability.candidates(goal_limit=None, all_motives=True))
+
+        def rebind(row):
+            return self.rebind_motive_refs(candidate, row, rows)
+
         if candidate.descent is not None:
-            return next((row for row in rows if row.descent is not None
+            return rebind(next((row for row in rows if row.descent is not None
                 and (row.goal_id, row.action_motive, row.descent_scope, row.retreat_scope,
                      row.descent.cell, row.descent.drop_height) ==
                     (candidate.goal_id, candidate.action_motive, candidate.descent_scope, candidate.retreat_scope,
-                     candidate.descent.cell, candidate.descent.drop_height)), None)
+                     candidate.descent.cell, candidate.descent.drop_height)), None))
         rows = tuple(row for row in rows if row.descent is None)
         if candidate.retreat_heading is not None:
             alternatives = tuple(row for row in rows if row.retreat_heading is not None
@@ -685,8 +798,8 @@ class Execution:
                 alternatives = tuple(row for row in alternatives if row.retreat_scope == candidate.retreat_scope)
                 # Preserve the original direction when still valid, otherwise
                 # the same escape intention may bind a positive current grant.
-                return next((row for row in alternatives if row.retreat_heading == candidate.retreat_heading),
-                            next(iter(alternatives), None))
+                return rebind(next((row for row in alternatives if row.retreat_heading == candidate.retreat_heading),
+                                   next(iter(alternatives), None)))
         for row in rows:
             if (not self.refreshable_move(row) or row.goal_id != candidate.goal_id
                     or row.action_motive != candidate.action_motive
@@ -699,16 +812,16 @@ class Execution:
                              candidate.frontier is not None and row.frontier is not None
                              and (candidate.frontier.scope, candidate.frontier.cell, candidate.frontier.heading)
                              == (row.frontier.scope, row.frontier.cell, row.frontier.heading))):
-                    return row
+                    return rebind(row)
                 continue
             if candidate.frontier is not None and row.frontier is not None:
                 a, b = candidate.frontier, row.frontier
                 if (a.scope, a.cell, a.heading) == (b.scope, b.cell, b.heading):
-                    return row
+                    return rebind(row)
             if candidate.approach is not None and row.approach is not None:
                 a, b = candidate.approach, row.approach
                 if (a.body_epoch, a.place.subject, a.place.kind) == (b.body_epoch, b.place.subject, b.place.kind):
-                    return row
+                    return rebind(row)
         return None
 
     def available(self, candidate):
@@ -749,7 +862,7 @@ class Execution:
             and current.inspection == candidate.inspection
             and current.approach == candidate.approach
             and (candidate.experiment is None or current.experiment == candidate.experiment)
-            for current in self.capability.candidates(goal_limit=None)
+            for current in self.capability.candidates(goal_limit=None, all_motives=True)
         )
 
     def cancel(self, run_id):
@@ -942,6 +1055,32 @@ class Execution:
 
     def _end(self, ref, detail, result):
         cap = self.capability
+        if result.ref == ref and result.ordinary_verifications:
+            verified, unresolved = [], []
+            for plan, witness in result.ordinary_verifications:
+                if plan.probe.scope != cap.motive_scope():
+                    continue
+                if witness is None or not result.terminal_observed:
+                    # An ordinary action with unmeasured effect is still an
+                    # experience, but not a consumed experiment or Knowledge.
+                    unresolved.append(plan.question_id)
+                    continue
+                try:
+                    update = cap.memory.verify_action_experiment(plan, ref, witness, reason=result.reason)
+                except sqlite3.Error:
+                    detail = dict(detail, hypothesis_verification_rejected=True)
+                else:
+                    if update is not None:
+                        verified.append(update)
+                        active = cap.goals.get(EXPERIMENT_GOAL)
+                        if (active is not None and active.experiment is not None
+                                and active.experiment.question_id == plan.question_id
+                                and active.experiment.prediction.hypothesis_index == plan.prediction.hypothesis_index):
+                            cap.finish_action_experiment(active.experiment)
+            if verified:
+                detail = dict(detail, ordinary_hypothesis_verification=verified)
+            if unresolved:
+                detail = dict(detail, ordinary_hypothesis_unresolved=list(dict.fromkeys(unresolved)))
         if result.evidence is not None:
             detail = dict(detail, native_evidence=result.evidence)
         if "move_attempt" in detail:
@@ -1009,6 +1148,13 @@ class Execution:
                     scope=scope.key, operation=op, category=category, subject=subject,
                     product=detail["target"], **({"crop": sow["crop"]} if op == "SOW" else {}),
                 ))
+        if (result.ref == ref and result.terminal_observed and scope is not None
+                and scope == detail.get("_experience_scope") and result.outcome == "SUCCESS"
+                and (detail["operation"], result.reason) in {
+                    ("CRAFT", "OBSERVED_CRAFT"), ("TABLE_CRAFT", "OBSERVED_TABLE_CRAFT")
+                } and measured_effect(detail["operation"], detail["target"], result.evidence) is not None):
+            detail = dict(detail, material_evidence=dict(scope=scope.key,
+                          operation=detail["operation"], target=detail["target"]))
         self._record(
             ref,
             "RUN_ENDED",
@@ -1070,6 +1216,9 @@ class Execution:
             if attempt is not None:
                 detail["move_attempt"] = attempt
             run.action_started = True
+            # The selected automatic parent authorizes only this matched
+            # child. Capture its actual current purpose and retain once.
+            child_strategy = self.capability.move_strategy(current)
             child_result = Result(child_ref, "UNKNOWN", "CANCELLED_AFTER_DISPATCH")
             try:
                 child_result = await self.action.run(skill, child_ref)
@@ -1079,7 +1228,12 @@ class Execution:
                 child_result = Result(child_ref, "UNKNOWN", "ACTION_ERROR")
                 raise
             finally:
+                progress = self.capability.purpose_progress(child_strategy, child_result, candidate=current)
+                if progress:
+                    detail["purpose_progress"] = list(progress)
+                    detail["motive_refs"] = list(current.motive_refs)
                 self._end(child_ref, detail, child_result)
+                self.capability.completed_move(child_strategy, child_result, candidate=current, progress=progress)
                 run.detail["automatic_last_child_reason"] = child_result.reason
                 run.detail["automatic_last_child_outcome"] = child_result.outcome
             last = child_result
@@ -1374,8 +1528,17 @@ class Execution:
                          or result.reason == "PICKUP_UNCONFIRMED" and result.issued_sequence >= 0)):
                 try:
                     witness = result.action_witness if result.ref == ref and result.terminal_observed else None
+                    plan = candidate.experiment
+                    probe = plan.probe
+                    if probe.predicate == "ACTION_OBSERVED_OUTCOME":
+                        # Action rechecked the exact current outcome probe and
+                        # executed this Skill, not its earlier issued alias.
+                        witness = observed_outcome(probe, result, ref, self.capability.motive_scope())
+                        if witness is not None:
+                            plan = replace(plan, prediction=replace(plan.prediction,
+                                probe=replace(probe, target=skill.target)))
                     verification = self.capability.memory.verify_action_experiment(
-                        candidate.experiment, ref, witness, reason=result.reason,
+                        plan, ref, witness, reason=result.reason,
                     )
                 except sqlite3.Error:
                     run.detail["hypothesis_verification_rejected"] = True
@@ -1383,15 +1546,6 @@ class Execution:
                     if verification is not None:
                         run.detail["hypothesis_verification"] = verification
                 self.capability.finish_action_experiment(candidate.experiment)
-            if (skill.operation == "CRAFT" and skill.target in RECIPES and result.terminal_observed
-                    and (result.outcome, result.reason) == ("SUCCESS", "OBSERVED_CRAFT")
-                    and result.evidence is not None and result.evidence.get("craft_quantities")
-                    and epoch == self.capability.perception.body_epoch):
-                scope = self._experience_scope()
-                if scope is not None and scope == run.detail.get("_experience_scope"):
-                    run.detail["material_evidence"] = dict(
-                        subject=RECIPES[skill.target]["material"], product=skill.target, scope=scope.key,
-                    )
             # An unstarted or otherwise quiet terminal can free a real
             # ordinary choice without a new observation. Compare the fitted
             # menu while this Run still owns its slot, then after all normal
@@ -1412,6 +1566,10 @@ class Execution:
                 quiet_terminal and not self.cognition.stop.is_set() and epoch == p.body_epoch
                 and p.body_available
             ) else None
+            progress = self.capability.purpose_progress(strategy, result, candidate=candidate)
+            if progress:
+                run.detail["purpose_progress"] = list(progress)
+                run.detail["motive_refs"] = list(candidate.motive_refs)
             self._end(
                 ref,
                 run.detail,
@@ -1419,13 +1577,16 @@ class Execution:
             )
             self.runs.pop(ref.run_id)
             if epoch == self.capability.perception.body_epoch:
+                if self.capability.exploration is not None:
+                    self.capability.exploration.completed_equipment(
+                        self.capability.perception, self.capability.operations, skill, result)
                 self.capability.completed_menu(skill, result)
                 self.capability.completed_home_placement(skill, result)
                 self.capability.completed_construction(candidate, result)
                 self.capability.completed_long_goal(candidate, result)
-            self.capability.completed_move(strategy, result, candidate=candidate)
+            self.capability.completed_move(strategy, result, candidate=candidate, progress=progress)
             self.capability.completed_approach(candidate, result)
-            self.capability.completed_frontier(candidate, result)
+            self.capability.completed_frontier(candidate, result, strategy=strategy)
             idle = self.capability.idle_view
             if idle is not None and result.outcome == "SUCCESS" and skill.operation != "LOOK":
                 idle.progress()
@@ -1667,7 +1828,10 @@ class Execution:
                 plain = replace(reply, check=None, block_prediction=None, body_prediction=None,
                                 action_prediction=None, next_goal=None, changes=(), delta_status="NONE",
                                 knowledge_id=None, material_proposal=None, classification_status="NONE")
-                run.detail["question_id"] = cap.memory.register_question(plain, historical_reason=historical_reason)
+                run.detail["question_id"] = cap.memory.register_question(
+                    plain, historical_reason=historical_reason,
+                    **({"deferred_prediction": reply.action_prediction} if reply.action_prediction is not None else {}),
+                )
             else:
                 run.detail["question_id"] = cap.memory.register_question(reply)
         except (sqlite3.Error, ValueError):
@@ -1719,7 +1883,8 @@ class Execution:
         try:
             # The final (possibly compact-rebuilt) request owns all references.
             if (reply.knowledge_id not in source.knowledge_refs or scope is None or frame is None
-                    or (not (subjects and cap.memory.action_verification_knowledge(reply.knowledge_id, scope, subjects))
+                    or (not cap.memory.action_verification_knowledge(reply.knowledge_id, scope, subjects,
+                                                              cells=cap.action_recall_cells())
                         and cap.memory.verification_knowledge(reply.knowledge_id, scope,
                                                              frame.observed_objects) is None)):
                 raise ValueError("verification unavailable")
@@ -1809,6 +1974,10 @@ class Execution:
                 reason = ("HARD_CONTEXT_CHANGED" if frame.damage is not None else
                           self.capability.question_invalidation(binding))
                 if reason is not None:
+                    if not binding.revoked:
+                        run.detail["question_invalidation"] = {
+                            "reason": reason, "sequence": frame.sequence,
+                        }
                     binding.revoked = True
                     if reason.startswith("HARD_"):
                         binding.hard_revoked = True

@@ -1,17 +1,38 @@
 """The first registered CREATE-family skills, using only current body observations."""
 
+import json
 import re
+from importlib.resources import files
 
 from .classification_profiles import minecraft_building_profile, minecraft_materials_profile
 from .menu import menu_operation
+from .prerequisites import ProductionRule, production_delta_matches, sufficient_ingredients
 
 RECIPES = minecraft_materials_profile()["recipes"]
+MIXED_RECIPES = json.loads(files("relay_v02").joinpath("world_profiles", "minecraft_inventory_recipes.json").read_text())
+INVENTORY_RECIPES = frozenset(RECIPES) | frozenset(MIXED_RECIPES)
 LEGACY_PLACE_PRODUCTS = frozenset(minecraft_materials_profile()["placements"])
 PLACE_PRODUCTS = LEGACY_PLACE_PRODUCTS | frozenset(minecraft_building_profile()["building"])
 FIXTURE_PRODUCTS = minecraft_materials_profile().get("fixture_products", {})
 
 def recipe_product(target):
-    return RECIPES[target].get("product", target)
+    return (RECIPES.get(target) or MIXED_RECIPES[target]).get("product", target)
+
+
+def inventory_recipe(target):
+    """Decode the pinned, physically supported inventory recipe vocabulary."""
+    data = RECIPES.get(target)
+    if data is not None:
+        ingredients = ((data["material"], data["consumed"]),)
+    elif (data := MIXED_RECIPES.get(target)) is not None:
+        ingredients = tuple(map(tuple, data["ingredients"]))
+    else:
+        return None
+    return ProductionRule("craft:" + target, "CRAFT", recipe_product(target), ingredients, data["produced"])
+
+
+_INVENTORY_RULES = tuple((target, inventory_recipe(target)) for target in sorted(INVENTORY_RECIPES))
+
 
 MATERIAL = "oak_log"
 PRODUCT = "oak_planks"
@@ -40,13 +61,13 @@ def creation_targets(perception, operation):
     quantities = {s.subject: s.value for s in state if s.type == "Inventory"}
     if operation == "CRAFT":
         if any(s.type == "CraftReady" and s.subject == "self" and s.value == 1 for s in state):
-            offered = [s.subject for s in state if s.type == "CraftReady" and s.subject in RECIPES and s.value == 1]
+            offered = [s.subject for s in state if s.type == "CraftReady" and s.subject in INVENTORY_RECIPES and s.value == 1]
             result = []
             for target in offered:
-                rule = RECIPES[target]
-                inputs, outputs = quantities.get(rule["material"]), quantities.get(recipe_product(target))
-                if (type(inputs) is int and inputs >= rule["consumed"] and type(outputs) is int
-                        and outputs + rule["produced"] <= 64):
+                rule = inventory_recipe(target)
+                outputs = quantities.get(rule.product)
+                if (sufficient_ingredients(rule, quantities.get) and type(outputs) is int
+                        and outputs + rule.produced <= 36 * 64):
                     result.append(target)
             return tuple(sorted(set(result)))
     elif operation == "PLACE":
@@ -74,10 +95,41 @@ def observed_fixture(frame, product):
     return False
 
 
-def creation_wanted(frame, target):
+def creation_wanted(frame, target, *, minimum=1, discovery=True):
+    """Ordinary creation's initial novelty motive, or an explicit quantity goal.
+
+    This is desire, never physical availability. An already existing fixture
+    satisfies discovery but not a separately requested carried quantity.
+    """
     product = recipe_product(target)
-    return (any(s.type == "Inventory" and s.subject == product and s.value == 0
-                for s in frame.percepts) and not observed_fixture(frame, product))
+    return (any(s.type == "Inventory" and s.subject == product and type(s.value) is int
+                and s.value < minimum for s in frame.percepts)
+            and (not discovery or not observed_fixture(frame, product)))
+
+
+def creation_intent(frame, stock, previous):
+    """Use the same recipe vocabulary independently of the current Body offer.
+
+    A known shortage excludes that recipe from this ordinary creation motive;
+    uncertainty may preserve a previous motive, never create a new one.
+    Capability still requires a current physical offer and exact counts.
+    """
+    continuing = previous and not frame.body_change
+    for target, rule in _INVENTORY_RULES:
+        # Absent ingredient facts are not evidence about a recipe's stock.
+        if any(name not in stock for name, _ in rule.ingredients):
+            continue
+        if sufficient_ingredients(rule, stock.get) and creation_wanted(frame, target):
+            return True
+        if not continuing or stock.get(rule.product) not in (None, 0):
+            continue
+        if (not observed_fixture(frame, rule.product)
+                and all(stock[name] is None or stock[name] >= minimum
+                        for name, minimum in rule.ingredients)
+                and (any(stock[name] is None for name, _ in rule.ingredients)
+                     or rule.product in stock and stock[rule.product] is None)):
+            return True
+    return False
 
 
 def creation_target(perception, operation):
@@ -87,8 +139,8 @@ def creation_target(perception, operation):
 
 
 def creation_evidence_fields(operation, target):
-    if operation == "CRAFT" and target in RECIPES:
-        return ("Inventory", RECIPES[target]["material"]), ("Inventory", recipe_product(target))
+    if operation == "CRAFT" and (rule := inventory_recipe(target)) is not None:
+        return tuple(("Inventory", name) for name, _ in rule.ingredients) + (("Inventory", rule.product),)
     if operation == "PLACE" and (material := placement_product(target)) is not None:
         return ("Inventory", material), ("PlaceCell", target)
     raise ValueError("invalid creation target")
@@ -96,14 +148,20 @@ def creation_evidence_fields(operation, target):
 
 def corroborates_creation(operation, before, after, target=PRODUCT):
     """Only exact changes to the same material and same placement cell."""
-    if before is None or after is None or len(before) != 2 or len(after) != 2:
+    if before is None or after is None or len(before) != len(after):
         return False
     if any(type(value) is not int for value in (*before, *after)):
         return False
     if operation == "CRAFT":
-        rule = RECIPES.get(target)
-        return bool(rule and before[0] >= rule["consumed"] and after == (
-            before[0] - rule["consumed"], before[1] + rule["produced"]))
-    if operation == "PLACE":
+        rule = inventory_recipe(target)
+        if rule is None:
+            return False
+        names = tuple(name for name, _ in rule.ingredients) + (rule.product,)
+        if len(before) != len(names):
+            return False
+        return production_delta_matches(dict(zip(names, before, strict=True)),
+                                        dict(zip(names, after, strict=True)),
+                                        rule.ingredients, rule.product, rule.produced)
+    if operation == "PLACE" and len(before) == 2:
         return before[0] >= 1 and before[1] == 0 and after == (before[0] - 1, 1)
     return False

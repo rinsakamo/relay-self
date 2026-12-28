@@ -342,3 +342,25 @@ test('multiple observed crops remain independent of stock and selected target is
   assert.deepEqual(f.after().cell,[0,64,1])
   assert.equal(f.writes.length,1)
 })
+
+test('ordinary durable hand tools are independent of a plot and exact selected source swaps with held food', async()=>{
+  const f=field('prepare_farm_hand')
+  f.apply(support,stone)
+  const module=dep('prismarine-windows')(version)
+  f.bot.inventory=module.createWindow(0,'minecraft:inventory','tool-test',36)
+  for(const [slot,name,count] of [[9,'wooden_pickaxe',1],[10,'wooden_axe',1],[11,'wooden_hoe',1],[36,'apple',3]])
+    f.bot.inventory.updateSlot(slot,new Item(registry.itemsByName[name].id,count))
+  const v=f.open()
+  const plans=[v,...(v.alternatives??[])].map(row=>row.prepare).filter(Boolean)
+  assert.deepEqual(plans.map(p=>p.item),['wooden_pickaxe','wooden_axe','wooden_hoe'])
+  let clicks=0
+  f.bot.clickWindow=async(source,button,mode)=>{
+    assert.deepEqual([source,button,mode],[10,0,2]);clicks++
+    const w=f.bot.inventory;w.acceptClick({slot:source,mouseButton:button,mode,item:w.slots[source]})
+  }
+  await f.agro.perform({...f.command,target:'minecraft:overworld@1:0:64:0:hand:wooden_axe:10:36'},f.witness,()=>true)
+  assert.equal(clicks,1)
+  assert.equal(f.bot.heldItem.name,'wooden_axe')
+  assert.equal(f.bot.inventory.slots[10].name,'apple')
+  assert.deepEqual(f.after()?.transfer,plans[1])
+})

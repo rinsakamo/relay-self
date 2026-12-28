@@ -153,7 +153,7 @@ test('craft only once with exact recipe and independent same-window inventory re
   assert.equal(issued(), 1)
   assert.equal(syncs(), 2)
   assert.deepEqual(provider.read(bot.inventory.items()).readback, {
-    witness: W, effect: craft.effect, logs: 0, planks: 4, cell: null
+    witness: W, effect: craft.effect, logs: 0, planks: 4, cell: null, quantities:[0,4]
   })
   for (const failure of ['no-window', 'contradictory-window', 'actor-replaced', 'wrong-recipe', 'no-post-window']) {
     const f = fixture('craft', failure)
@@ -299,7 +299,7 @@ test('registry birch wood recipe uses concrete recipe offer and actual independe
   assert.equal(f.witness.creation.recipe,'birch_planks')
   await f.provider.perform(craft,f.witness,f.current)
   assert.equal(sent,1)
-  assert.deepEqual(f.provider.read(f.bot.inventory.items()).readback,{witness:W,effect:craft.effect,logs:0,planks:4,cell:null,recipe:'birch_planks'})
+  assert.deepEqual(f.provider.read(f.bot.inventory.items()).readback,{witness:W,effect:craft.effect,logs:0,planks:4,cell:null,recipe:'birch_planks',quantities:[0,4]})
 })
 
 test('all bounded profile wood recipes exist in pinned Minecraft 1.21.8 registry', async ()=>{
@@ -336,15 +336,15 @@ test('PLACE binds exact alternative wood board, native block kind and stock decr
 })
 
 
-test('PLACE selects a qualified material before choosing a recipe preference',()=>{
+test('PLACE preserves qualified materials across multiple valid stacks',()=>{
   const f=fixture('place')
   f.bot.inventory.slots[10].count=64
   f.bot.inventory.slots[11]={name:'oak_planks',count:1,type:15,slot:11}
   f.bot.inventory.slots[12]={name:'birch_planks',count:4,type:38,slot:12}
-  assert.equal(f.provider.read(f.bot.inventory.items()).site.material,'birch_planks')
-  // Both materials outside the existing exact-count admission contract.
+  assert.deepEqual(new Set(f.provider.read(f.bot.inventory.items()).sites.map(s=>s.material??'oak_planks')),new Set(['oak_planks','birch_planks']))
+  // Aggregate count may exceed one stack while both placements remain valid.
   f.bot.inventory.slots[13]={name:'birch_planks',count:64,type:38,slot:13}
-  assert.equal(f.provider.read(f.bot.inventory.items()).site,null)
+  assert.deepEqual(new Set(f.provider.read(f.bot.inventory.items()).sites.map(s=>s.material??'oak_planks')),new Set(['oak_planks','birch_planks']))
   assert.equal(f.issued(),0)
 })
 
@@ -368,7 +368,7 @@ for(const [board,count,target,n] of [['oak_planks',4,'crafting_table',1],['birch
     assert.ok(f.witness.creation.recipes.includes(`${target}#${board}`))
     await f.provider.perform({...craft,target:`${target}#${board}`},f.witness,f.current)
     assert.equal(sent,1)
-    assert.deepEqual(f.provider.read(f.bot.inventory.items()).readback,{witness:W,effect:craft.effect,logs:0,planks:n,cell:null,recipe:`${target}#${board}`})
+    assert.deepEqual(f.provider.read(f.bot.inventory.items()).readback,{witness:W,effect:craft.effect,logs:0,planks:n,cell:null,recipe:`${target}#${board}`,quantities:[0,n]})
   })
 }
 
@@ -598,7 +598,7 @@ test('plural CRAFT offers preserve nonzero output capacity; exact requested reci
   f.bot.recipesFor=id=>Recipe.find(id,null)
   f.witness.inventory=f.bot.inventory.items()
   f.witness.creation=f.provider.read(f.witness.inventory)
-  assert.deepEqual(f.witness.creation.recipes,['crafting_table#oak_planks','oak_planks','stick#oak_planks'])
+  assert.deepEqual(f.witness.creation.recipes,['crafting_table#oak_planks','oak_button#mix1','oak_planks','oak_pressure_plate#mix1','stick#oak_planks'])
   assert.equal(f.witness.creation.recipe,undefined)
   await assert.rejects(f.provider.perform(craft,f.witness,f.current),/creation_target_unoffered/)
   await assert.rejects(f.provider.perform({...craft,target:'birch_planks'},f.witness,f.current),/creation_target_unoffered/)
@@ -730,4 +730,43 @@ test('unsupported hazardous and falling materials never gain ordinary placement'
     const f=fixture('place','none',material)
     assert.deepEqual(f.witness.creation.sites,[])
   }
+})
+
+test('mixed 2x2 torch from coal and stick uses full current inventory witness and complete delta',async()=>{
+  for(const wrong of [false,true]){
+    const f=fixture('craft')
+    const slots=f.bot.inventory.slots
+    slots[9]={name:'coal',type:200,count:2,slot:9}
+    slots[10]={name:'stick',type:201,count:3,slot:10}
+    slots[11]={name:'torch',type:202,count:4,slot:11}
+    slots[12]={name:'dirt',type:203,count:1,slot:12}
+    Object.assign(f.bot.registry.itemsByName,{coal:{id:200},stick:{id:201},torch:{id:202,stackSize:64},dirt:{id:203}})
+    f.bot.recipesFor=()=>[{requiresTable:false,result:{id:202,count:4},ingredients:[{id:200},{id:201}],
+      delta:[{id:200,count:-1},{id:201,count:-1},{id:202,count:4}]}]
+    f.bot.craft=async(rule,count,table)=>{
+      assert.equal(table,null); assert.equal(count,1); assert.equal(rule.result.id,202)
+      slots[9].count--;slots[10].count--; slots[11].count+=4
+      if(wrong)slots[12].count++
+    }
+    f.witness.inventory=f.bot.inventory.items().map(item=>({...item}))
+    f.witness.creation=f.provider.read(f.bot.inventory.items())
+    assert.ok(f.witness.creation.recipes.includes('torch#mix2'))
+    const command={...craft,target:'torch#mix2'}
+    if(wrong)await assert.rejects(f.provider.perform(command,f.witness,f.current),/unconfirmed_craft/)
+    else{
+      await f.provider.perform(command,f.witness,f.current)
+      assert.deepEqual(f.provider.read(f.bot.inventory.items()).readback.quantities,[1,2,8])
+    }
+  }
+})
+
+test('old oak recipe uses the same complete authoritative inventory check',async()=>{
+  const f=fixture('craft')
+  f.bot.inventory.slots[13]={name:'dirt',type:204,count:1,slot:13}
+  f.witness.inventory=f.bot.inventory.items().map(item=>({...item}))
+  f.witness.creation=f.provider.read(f.witness.inventory)
+  const perform=f.bot.craft
+  f.bot.craft=async(...args)=>{await perform(...args);f.bot.inventory.slots[13].count++}
+  await assert.rejects(f.provider.perform(craft,f.witness,f.current),/unconfirmed_craft/)
+  assert.equal(f.provider.read(f.bot.inventory.items()).readback,null)
 })

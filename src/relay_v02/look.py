@@ -4,7 +4,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from .observations import observed_entity_kind
+from .observations import observed_block_name, observed_entity_kind
 
 LOOK_GOAL = "exploration:LOOK:self"
 LOOK_REASON = "OBSERVED_FOCUS"
@@ -12,7 +12,6 @@ LOOK_ENTITY_LIMIT = 16
 LOOK_TERRAIN_LIMIT = 6
 LOOK_DIRECTIONS = ("forward", "left", "right", "back")
 _OFFSETS = dict(zip(LOOK_DIRECTIONS, (0, math.pi/2, -math.pi/2, math.pi), strict=True))
-_LAND = frozenset({"dirt", "grass_block", "stone", "deepslate", "sand", "gravel", "sandstone"})
 _CHESTS = frozenset({"chest", "trapped_chest"})
 _AIR = frozenset({"air", "cave_air"})
 _FLOWERS = frozenset({
@@ -208,9 +207,12 @@ def _valid_terrain_kind(row, floor):
     if row.kind == "drop_opening":
         return block in _AIR and row.y == floor
     if row.kind == "rise":
-        return block in _LAND and row.y > floor
+        return observed_block_name(block) and block not in {"water", "lava"} and row.y > floor
     if row.kind == "descent":
-        return block in _LAND and row.y < floor
+        return observed_block_name(block) and block not in {"water", "lava"} and row.y < floor
+    if row.kind == "block":
+        return observed_block_name(block) and block not in {"water", "lava"} and row.y > floor
+    # Historical typed feature token is read-compatible only.
     return (
         row.kind == "unclassified_block"
         and block not in _AIR | _CHESTS | _FLOWERS | {"void_air", "unknown", "entity", "water", "lava"}
@@ -232,17 +234,18 @@ def _valid_terrain(view):
         cells.add((surface.x, surface.y, surface.z))
     for row in view.terrain:
         if (
-            type(row) is not LookTerrain or type(row.kind) is not str or row.kind in kinds
+            type(row) is not LookTerrain or type(row.kind) is not str
+            or type(row.block) is not str or _BLOCK.fullmatch(row.block) is None
+            or (row.kind, row.block if row.kind == "block" else None) in kinds
             or any(type(v) is not int for v in row.cell) or not _position(row.cell)
             or row.cell in cells or not floor - 2 <= row.y <= floor + 2
-            or type(row.block) is not str or _BLOCK.fullmatch(row.block) is None
             or not _valid_terrain_kind(row, floor)
         ):
             return False
         dist, forward, _ = _terrain_geometry(view, row)
         if not 6 - 1e-9 <= dist <= 12 + 1e-9 or forward < _COS_30 * dist - 1e-9:
             return False
-        kinds.add(row.kind)
+        kinds.add((row.kind, row.block if row.kind == "block" else None))
         cells.add(row.cell)
     return True
 

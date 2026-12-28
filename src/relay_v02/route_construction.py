@@ -18,6 +18,11 @@ class RouteObstruction:
     next_walk: str = field(default="NO_LANE", kw_only=True)
     observed_at: int | None = field(default=None, kw_only=True)
 
+    @property
+    def meaning(self):
+        """An episode identity, never a current physical grant or witness."""
+        return self.scope, self.cell, self.heading, self.reason
+
     def view(self):
         result = dict(reason=self.reason, next_walk=self.next_walk, observed_sequence=self.sequence,
                       cell=self.cell, scope=self.scope)

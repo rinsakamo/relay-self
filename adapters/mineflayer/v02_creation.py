@@ -4,17 +4,21 @@ import re
 from dataclasses import dataclass
 
 from relay_v02.creation import (
+    INVENTORY_RECIPES,
     LEGACY_PLACE_PRODUCTS,
     MATERIAL,
     PLACE_PRODUCTS,
     PRODUCT,
     RECIPES,
     corroborates_creation,
+    inventory_recipe,
     placement_product,
     recipe_product,
 )
 from relay_v02.observations import valid_value
 from relay_v02.perception import State
+
+from .v02_production import carried_totals
 
 CREATION_EFFECT = {"CRAFT": "craft_oak_planks", "PLACE": "place_oak_plank"}
 CREATION_MODES = {
@@ -58,16 +62,23 @@ class CreateReadback:
     planks: int
     cell: PlaceCell | None
     recipe: str | None = None
+    quantities: tuple[int, ...] | None = None
 
     def __post_init__(self):
         if (
             type(self.witness) is not str
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}:before", self.witness)
             or self.effect not in CREATION_EFFECT.values()
-            or not all(type(n) is int and 0 <= n <= 64 for n in (self.logs, self.planks))
+            or not all(type(n) is int and 0 <= n <= 36 * 64 for n in (self.logs, self.planks))
             or (self.cell is not None and not isinstance(self.cell, PlaceCell))
             or (self.cell is not None) != (self.effect == CREATION_EFFECT["PLACE"])
-            or self.recipe is not None and (self.recipe not in RECIPES or self.effect != CREATION_EFFECT["CRAFT"])
+            or self.recipe is not None and (self.recipe not in INVENTORY_RECIPES or self.effect != CREATION_EFFECT["CRAFT"])
+            or self.recipe in INVENTORY_RECIPES - RECIPES.keys() and self.quantities is None
+            or self.quantities is not None and (self.effect != CREATION_EFFECT["CRAFT"]
+                or type(self.quantities) is not tuple
+                or len(self.quantities) != len(inventory_recipe(self.recipe or PRODUCT).ingredients)+1
+                or any(type(n) is not int or not 0 <= n <= 36 * 64 for n in self.quantities)
+                or self.quantities[:2] != (self.logs, self.planks))
         ):
             raise ValueError("invalid creation readback")
 
@@ -82,13 +93,13 @@ class CreationView:
     sites: tuple[PlaceCell, ...] | None = None
 
     def __post_init__(self):
-        if self.recipe is not None and (self.recipe not in RECIPES or not self.craft_ready):
+        if self.recipe is not None and (self.recipe not in INVENTORY_RECIPES or not self.craft_ready):
             raise ValueError("invalid recipe offer")
         if (self.recipes is None) != (self.sites is None):
             raise ValueError("incomplete creation offers")
         if self.recipes is not None and (
-            type(self.recipes) is not tuple or len(self.recipes) > len(RECIPES)
-            or any(type(r) is not str or r not in RECIPES for r in self.recipes)
+            type(self.recipes) is not tuple or len(self.recipes) > len(INVENTORY_RECIPES)
+            or any(type(r) is not str or r not in INVENTORY_RECIPES for r in self.recipes)
             or len(set(self.recipes)) != len(self.recipes)
             or self.craft_ready != bool(self.recipes)
             or self.recipe is not None and self.recipes != (self.recipe,)
@@ -113,13 +124,12 @@ class CreationView:
 
 def creation_counts(snapshot, target=PRODUCT):
     """Only actual player inventory slots; duplicate slots make a view unknown."""
-    items = snapshot.inventory
-    if len({item.slot for item in items}) != len(items):
+    stock = carried_totals(snapshot.inventory)
+    if stock is None:
         return None
-    counts = tuple(sum(
-        item.count for item in items if item.name == name and 9 <= item.slot <= 44
-    ) for name in ((RECIPES[target]["material"], recipe_product(target)) if target in RECIPES else (None,target)))
-    return counts if all(0 <= count <= 64 for count in counts) else None
+    names = ((tuple(name for name, _ in inventory_recipe(target).ingredients) + (recipe_product(target),))
+             if target in INVENTORY_RECIPES else (None, target))
+    return tuple(stock[name] for name in names)
 
 
 def creation_binding(row, operation, target):
@@ -128,12 +138,13 @@ def creation_binding(row, operation, target):
     snapshot = row.snapshot
     view = snapshot.creation
     item = target if operation == "CRAFT" else placement_product(target)
-    counts = creation_counts(snapshot,item) if item in (RECIPES.keys() | PLACE_PRODUCTS) else None
+    counts = creation_counts(snapshot,item) if item in (INVENTORY_RECIPES | PLACE_PRODUCTS) else None
     if counts is None or snapshot.actor is None:
         return None
     if operation == "CRAFT":
-        if (target in view.offered_recipes and target in RECIPES
-                and counts[0] >= RECIPES[target]["consumed"] and counts[1] + RECIPES[target]["produced"] <= 64):
+        if (target in view.offered_recipes and (rule := inventory_recipe(target)) is not None
+                and all(n >= required for n, (_, required) in zip(counts[:-1], rule.ingredients, strict=True))
+                and counts[-1] + rule.produced <= 36 * 64):
             return snapshot.actor, counts, None
     elif operation == "PLACE":
         if counts[1] and snapshot.nearby_ready:
@@ -153,13 +164,16 @@ def creation_states(snapshot):
     names.update(item.name for item in snapshot.inventory if item.name in PLACE_PRODUCTS)
     if view is not None:
         names.update(cell.material or PRODUCT for cell in view.offered_sites)
+        for target in (*view.offered_recipes, *((view.readback.recipe,) if view.readback and view.readback.recipe else ())):
+            rule = inventory_recipe(target)
+            if rule:
+                names.update(name for name, _ in rule.ingredients)
+                names.add(rule.product)
         if view.readback is not None and view.readback.cell is not None:
             names.add(view.readback.cell.material or PRODUCT)
-    items = snapshot.inventory
-    known = snapshot.hand_ready and len({i.slot for i in items}) == len(items)
+    stock = carried_totals(snapshot.inventory) if snapshot.hand_ready else None
     for name in sorted(names - {MATERIAL,PRODUCT}):
-        amount = sum(i.count for i in items if i.name==name and 9 <= i.slot <= 44) if known else None
-        yield State("Inventory", amount if amount is not None and 0<=amount<=64 else None, name)
+        yield State("Inventory", stock[name] if stock is not None else None, name)
     yield State("CraftReady", int(view.craft_ready) if view is not None and counts else None)
     if view is not None:
         for recipe in view.offered_recipes:
@@ -184,12 +198,18 @@ def creation_effect_evidence(operation, target, before, after):
     current = creation_counts(after.snapshot, target if operation == "CRAFT" else placement_product(target))
     if (
         actor != after.snapshot.actor or current is None or before.request_id != proof.witness
-        or proof.effect != CREATION_EFFECT[operation] or current != (proof.logs, proof.planks)
+        or proof.effect != CREATION_EFFECT[operation] or current != (proof.quantities if proof.quantities is not None else (proof.logs, proof.planks))
         or (proof.recipe or PRODUCT) != (target if operation == "CRAFT" else PRODUCT)
         or proof.cell != cell
     ):
         return None
     if operation == "CRAFT":
+        if proof.quantities is not None:
+            from relay_v02.prerequisites import production_delta_matches
+            prior, later = carried_totals(before.snapshot.inventory), carried_totals(after.snapshot.inventory)
+            rule = inventory_recipe(target)
+            if prior is None or later is None or not production_delta_matches(prior, later, rule.ingredients, rule.product, rule.produced):
+                return None
         witnesses = quantities, current
     else:
         if cell in result.offered_sites or current[0] != quantities[0]:

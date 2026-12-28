@@ -17,7 +17,7 @@ import { SWIM_EFFECT, swimWire, swimEscape } from './v02_swim.mjs'
 import { loadedLifeColumns, observeBed } from './v02_bed.mjs'
 import { environmentObserver } from './v02_environment.mjs'
 import { LOOK_EFFECT, nativeLook } from './v02_look.mjs'
-import { droppedObjects } from './v02_objects.mjs'
+import { droppedObjects, enrichObservedObjects } from './v02_objects.mjs'
 import { registeredPadProbe } from './v02_home_probe.mjs'
 import { homeCorridor } from './v02_home_corridor.mjs'
 import { paperHome } from './v02_paper_home.mjs'
@@ -130,12 +130,8 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
       if (kind === 'surroundings' && !sight.watchedEmpty) return
       snapshot.environment_features = sight.features
       if (sight.cells.length) snapshot.environment_cells = sight.cells
-      const level = columns.level()
-      const drops = items.read(level ? snapshot.nearby_entities : [], seq)
-      if (level && kind !== 'respawn' && (sight.blocks.length || sight.adjacentWalls.length || drops.length)) {
-        snapshot.observed_objects = { level, epoch: columns.epoch(), blocks: sight.blocks, drops,
-          ...(sight.adjacentWalls.length ? { adjacent_walls: sight.adjacentWalls } : {}) }
-      }
+      enrichObservedObjects(snapshot, items, seq, columns.level(), columns.epoch(), sight)
+      if (kind === 'respawn') delete snapshot.observed_objects
     } else if (kind === 'surroundings') return
     if (look) {
       const ready = kind !== 'respawn' && kind !== 'forcedMove' && kind !== 'death' &&
@@ -150,8 +146,8 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
     if (step) {
       // Presence advertises the observed-steps aquatic extension only.
       snapshot.water_state = spawned && pulseReady
-        ? swimWire(bot,columns) ?? {submerged:null,in_water:null,grounded:null,escape:null}
-        : {submerged:null,in_water:null,grounded:null,escape:null}
+        ? swimWire(bot,columns) ?? {submerged:null,in_water:null,grounded:null,escape:null,escape_status:"UNKNOWN"}
+        : {submerged:null,in_water:null,grounded:null,escape:null,escape_status:"UNKNOWN"}
       snapshot.footing = spawned && pulseReady
         ? step.project(snapshot, seq, requestId, settledStep, destination,
           !!fence.proof(requestId,actor,true)) : null
@@ -727,6 +723,10 @@ async function handleEffect (command) {
       }
       if (step && starting) {
         current.actor = { entity_id: actor.id, spawn_seq: actor.since }
+        // Admission must see the same current subject classification as the
+        // before probe, not just the bare nearby registry projection.
+        if (typeof command.destination === 'string' && command.destination.startsWith('subject:'))
+          enrichObservedObjects(current, items, seq, columns.level(), columns.epoch())
         if (!step.admit(current, witness, command)) {
           const reason = step.admissionFailure?.()
           throw new Error(reason ? 'move_start_' + reason : 'unconfirmed_adjacent_step')

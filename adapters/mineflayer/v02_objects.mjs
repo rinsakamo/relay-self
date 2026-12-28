@@ -70,3 +70,17 @@ export function droppedObjects (bot, serverIncarnation) {
     }
   }
 }
+
+// Shared observation projection for emitted snapshots and current START admission.
+// No extra block scan is needed for subject identity; drop rows are sampled
+// from precisely the same bounded nearby-entity snapshot and current metadata.
+export function enrichObservedObjects(snapshot, items, seq, level, epoch, sight = null) {
+  const drops = items.read(level ? snapshot.nearby_entities : [], seq)
+  const blocks = sight?.blocks ?? []
+  const walls = sight?.adjacentWalls ?? []
+  if (level && (blocks.length || walls.length || drops.length)) {
+    snapshot.observed_objects = {level, epoch, blocks, drops,
+      ...(walls.length ? {adjacent_walls:walls} : {})}
+  }
+  return snapshot
+}

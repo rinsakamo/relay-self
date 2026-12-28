@@ -5,6 +5,7 @@ from math import ceil, cos, floor, hypot, isfinite, sin, sqrt
 from time import monotonic
 
 from .look import valid_look_view
+from .recent import remember_recent
 from .walk import FRONTIER_DISTANCE, frontier_views, valid_walk_view
 
 AREA_GOAL = "exploration:OPEN_VIEW:self"
@@ -77,6 +78,7 @@ class FrontierAttempt:
     control: str = field(compare=False)
     evidence: tuple
     sequence: int | None = field(default=None, compare=False)
+    search_evidence: tuple | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -111,20 +113,104 @@ class StoppedRouteFact:
                     evidence=self.evidence)
 
 
-def _local_evidence(frame):
-    # No time, floating position or transient walk grant. Use only observed
-    # material changes, not an inference about the state of an unread cell.
+def _search_evidence(frame):
+    # A search motive may genuinely change when a different food/resource
+    # appears. This is not evidence that a stopped physical route reopened.
     features = tuple(sorted((row.kind, row.bearing, row.distance)
                             for row in frame.environment_features or ()))
-    cells = tuple(sorted((cell.key, cell.kind)
-                         for cell in frame.environment_cells))
-    # Adjacent wall observations are separate from environment_cells.
-    # Losing or gaining a current sample changes what can be judged, not
-    # proof of removal. Include observed block names and cells (not refs).
+    cells = tuple(sorted((cell.key, cell.kind) for cell in frame.environment_cells))
     objects = frame.observed_objects
     blocks = (tuple(sorted(block.key for block in objects.current_blocks))
               if objects is not None else None)
     return features, cells, tuple(sorted(set(frame.observed_entity_kinds))), blocks
+
+
+def _local_evidence(frame, cell, heading, control, scope):
+    # The stopped cell and attempted world heading define a conservative
+    # local corridor, not a claim about the Native edge that failed.
+    # Include adjacent alternatives as well as observed cells along the
+    # frontier. A distant off-route object or a new species name is not
+    # evidence that this movement has become possible.
+    x, _, z = cell
+    hx, hz = (v / 1000 for v in heading)
+
+    def relevant(px, pz):
+        dx, dz = px - x, pz - z
+        if max(abs(dx), abs(dz)) <= 1:
+            return True
+        if heading == (0, 0):
+            return False  # Idle NO_LANE has no witnessed attempted direction.
+        along = dx * hx + dz * hz
+        lateral = abs(dx * hz - dz * hx)
+        return 0 <= along <= FRONTIER_DISTANCE and lateral <= 1
+
+    cells = tuple(sorted((row.key, row.kind) for row in frame.environment_cells
+                         if row.key[:2] == scope and relevant(row.x, row.z)))
+    objects = frame.observed_objects
+    blocks = (tuple(sorted(block.key for block in objects.current_blocks
+                           if relevant(block.x, block.z)))
+              if objects is not None and objects.scope == scope else ())
+    # Legacy Bodies lack absolute environment cells. A current feature
+    # aligned with the requested control is a coarse, bounded fallback;
+    # observations in other relative bearings cannot reopen this route.
+    bearing = "front" if control == "forward" else control
+    features = (() if cells or blocks else
+                None if frame.environment_features is None else
+                tuple(sorted((row.kind, row.bearing, row.distance)
+                             for row in frame.environment_features if row.bearing == bearing)))
+    # Nearby kinds lack position and identity. Keep only actually positioned
+    # subjects whose cells could affect the local route, not continuous
+    # coordinate jitter or the names of unrelated arrivals.
+    subjects = frame.nearby_subjects
+    origin = frame.subject_origin
+    if subjects is None or origin is None or frame.subject_scope != scope:
+        occupants = None
+    else:
+        rows = []
+        for row in subjects:
+            px, py, pz = (floor(a + b) for a, b in zip(origin, row.relative_position, strict=True))
+            rows.append((row.entity_id, row.born_seq, px, py, pz, relevant(px, pz)))
+        # This positive bounded sample is not an absence proof for unread
+        # entities. Coverage alone can change because of a distant arrival.
+        occupants = tuple(sorted(rows))
+    stance = tuple(sorted((row.type, row.value) for row in frame.percepts
+                          if row.subject == "self" and row.type in {
+                              "BodyInWater", "BodySubmerged", "WaterGrounded"}))
+    return features, cells, occupants, blocks, stance
+
+def local_material_changed(before, after, reason=None):
+    """Only conflicting positive observations reopen a stopped tactic.
+
+    A missing sample is not a changed block. Dynamic occupancy matters
+    only when the stop was actually attributed to occupancy.
+    """
+    f0, c0, o0, b0, s0 = before
+    f1, c1, o1, b1, s1 = after
+    def differs(a, b):
+        return any(a[k] is not None and b[k] is not None and a[k] != b[k]
+                   for k in a.keys() & b.keys())
+    if differs(dict(c0), dict(c1)) or differs(
+        {r[:3]: r[3] for r in b0}, {r[:3]: r[3] for r in b1}
+    ) or differs(dict(s0), dict(s1)):
+        return True
+    if not (c0 or b0 or c1 or b1) and f0 is not None and f1:
+        # Legacy coarse, aligned positive observations only.
+        if set(f1) - set(f0):
+            return True
+    if reason == "ENTITY_OCCUPIED" and o0 is not None and o1 is not None:
+        return differs({r[:2]: r[2:5] for r in o0 if r[5]}, {r[:2]: r[2:5] for r in o1})
+    return False
+
+def local_readback_changed(before, readback):
+    """An accepted, correlated edit is a positive observation, even if omitted later."""
+    _, cells, _, blocks, _ = before
+    cell = readback.key[2:]
+    exact = {row[:3]: row[3] for row in blocks}.get(cell)
+    if exact is not None:
+        return exact != readback.kind
+    previous = dict(cells).get(readback.key)
+    # Coarse EnvironmentCell kinds are not registry material names.
+    return previous is not None and ((previous == "air") != (readback.kind == "air"))
 
 
 class AreaExploration:
@@ -134,7 +220,9 @@ class AreaExploration:
         self._reset()
 
     def _reset(self):
-        self._normal = self._attempted = frozenset()
+        self._normal = {}
+        self._attempted = {}
+        self._coverage_revision = 0
         self._full = False
         self._pose = self._frame = self._probe = self._move = self._look_key = None
         self._move_cache = {}
@@ -145,17 +233,22 @@ class AreaExploration:
         self._uncertain = {}
         self._obstructions = {}
         self._reviewed_obstructions = {}
+        self._stopped_searches = {}
 
     def _remember(self, name, additions):
-        old = getattr(self, name)
-        if additions <= old:
+        recent = getattr(self, name)
+        # A bounded local footprint must remain usable after arbitrary travel.
+        # Forgetting an old cell makes its coverage uncertain, not unseen for
+        # certain. Keep the present positive footprint and retire older cells.
+        if len(additions) > _CAP:
+            self._full = True  # local footprint too large to describe safely
             return
-        if len(old | additions) > _CAP:
-            self._full = True  # Never age out and call old observations fresh.
-        else:
-            setattr(self, name, old | additions)
-            if name == "_normal":
-                self._frontier_cache.clear()
+        changed = bool(additions - recent.keys())
+        for cell in sorted(additions):
+            remember_recent(recent, cell, None, _CAP)
+        if name == "_normal" and changed:
+            self._coverage_revision += 1
+            self._frontier_cache.clear()
 
     def observe(self, frame, body_epoch, *, track_location=False):
         identity = (frame.self_id, frame.session_id, body_epoch)
@@ -190,6 +283,9 @@ class AreaExploration:
                 self._scope = scope
         elif (move is not None or cell is not None) and self._scope is None:
             self._scope = (*identity, None, None)
+        if (frame.terrain_readback is not None and self._scope is not None
+                and self._scope == (*identity, *frame.terrain_readback.key[:2])):
+            self._retire_edited_routes(frame.terrain_readback)
         if view is None and move is None and cell is None:
             self._frame = self._move = None
             return
@@ -218,6 +314,23 @@ class AreaExploration:
                 self._remember("_attempted", projection)
                 self._probe = view.witness
 
+    def _retire_edited_routes(self, readback):
+        # Rare correlated edit, not a full-history scan on ordinary ticks.
+        for history in (self._blocked, self._uncertain):
+            for key, old in tuple(history.items()):
+                if local_readback_changed(old.evidence, readback):
+                    history.pop(key)
+                    self._obstructions.pop(old, None)
+                    self._reviewed_obstructions.pop(old, None)
+        for old in tuple(self._obstructions):
+            if local_readback_changed(old.evidence, readback):
+                self._obstructions.pop(old)
+                self._reviewed_obstructions.pop(old, None)
+        for key, (departure, landing, _) in tuple(self._stopped_searches.items()):
+            if (local_readback_changed(departure.evidence, readback)
+                    or local_readback_changed(landing.evidence, readback)):
+                self._stopped_searches.pop(key)
+
     def fresh_look(self, frame, target=None):
         if self._full or self._frame is not frame or frame is None or (
             frame.look_focus is None or (frame.look_focus.witness is not None and not frame.look_focus.directional)
@@ -228,7 +341,7 @@ class AreaExploration:
         if direction is None:
             return False
         projection = _cells(view.origin[0], view.origin[2], 4, _LOOK, _direction(view.yaw, direction))
-        new = projection - self._attempted
+        new = projection - self._attempted.keys()
         return len(new) >= max(2, ceil(0.2 * len(projection)))
 
     def fresh_fixed(self, frame, cell):
@@ -238,7 +351,7 @@ class AreaExploration:
         compare the same bounded ordinary coverage used for directional MOVE.
         """
         return (not self._full and self._frame is frame and self._pose is not None
-                and bool(_cells(cell[0] + .5, cell[2] + .5, 2, _NORMAL) - self._normal))
+                and bool(_cells(cell[0] + .5, cell[2] + .5, 2, _NORMAL) - self._normal.keys()))
 
     def fresh_move(self, frame):
         if self._full or self._frame is not frame or self._move is None:
@@ -249,7 +362,7 @@ class AreaExploration:
             # One active step offers at most four axes per stable pose.
             if len(self._move_cache) >= 4:
                 self._move_cache.clear()
-            self._move_cache[key] = bool(_cells(x + dx, z + dz, 2, _NORMAL) - self._normal)
+            self._move_cache[key] = bool(_cells(x + dx, z + dz, 2, _NORMAL) - self._normal.keys())
         return self._move_cache[key]
 
 
@@ -266,7 +379,7 @@ class AreaExploration:
             # It is not evidence of traversability or remote absence.
             self._frontier_cache[key] = len(
                 _cells(x + 0.5 + dx * FRONTIER_DISTANCE,
-                       z + 0.5 + dz * FRONTIER_DISTANCE, 2, _NORMAL) - self._normal
+                       z + 0.5 + dz * FRONTIER_DISTANCE, 2, _NORMAL) - self._normal.keys()
             )
         return self._frontier_cache[key]
 
@@ -285,7 +398,7 @@ class AreaExploration:
         # Each direction is a separate current Body grant. Only its own
         # material failure key can suppress it; neighboring exits are not
         # inferred from any admitted route.
-        evidence = _local_evidence(frame)
+        search_evidence = _search_evidence(frame)
         for walk in frontier_views(frame.walk):
             move = _move_pose(frame, frame.look_focus, walk)
             if move is None or walk.origin_xz is None or walk.direction_xz is None:
@@ -293,11 +406,45 @@ class AreaExploration:
             origin, vector = move
             if cell[0] != floor(origin[0]) or cell[2] != floor(origin[1]):
                 continue
-            attempt = FrontierAttempt(self._scope, cell, tuple(round(v * 1000) for v in vector),
-                                      walk.control, evidence, frame.sequence)
-            if attempt not in self._blocked and attempt not in self._uncertain:
+            heading = tuple(round(v * 1000) for v in vector)
+            evidence = _local_evidence(frame, cell, heading, walk.control, self._scope[3:])
+            attempt = FrontierAttempt(self._scope, cell, heading, walk.control, evidence,
+                                      frame.sequence, search_evidence)
+            if not self._stopped(attempt):
                 attempts.append(attempt)
         return tuple(attempts)
+
+    def _stopped(self, attempt):
+        key = self._route(attempt)
+        for history in (self._blocked, self._uncertain):
+            old = history.get(key)
+            if old is None:
+                continue
+            record = self._obstructions.get(old)
+            if local_material_changed(old.evidence, attempt.evidence,
+                                      record.reason if record else None):
+                history.pop(key)
+                self._obstructions.pop(old, None)
+                self._reviewed_obstructions.pop(old, None)
+                continue
+            return True
+        return False
+
+    def repeated_search(self, attempt, goal_id, frame, *, basis=None):
+        """Suppress the same unproductive directional intention, not its safe prefix."""
+        key = self._route(attempt), goal_id
+        prior = self._stopped_searches.get(key)
+        if prior is None:
+            return False
+        departure, landing, former = prior
+        if (basis is not None and former is not None and basis != former
+                or local_material_changed(departure.evidence, attempt.evidence, landing.reason)
+                or local_material_changed(landing.evidence,
+                    _local_evidence(frame, landing.cell, landing.heading, landing.attempt.control,
+                                    landing.scope[3:]), landing.reason)):
+            self._stopped_searches.pop(key, None)
+            return False
+        return True
 
     def move_attempt(self, frame):
         # Compatibility for one-lane consumers and the original diagnostics.
@@ -322,7 +469,7 @@ class AreaExploration:
     def coverage_marker(self):
         # Not a visibility guarantee; only an unchanged bounded observation
         # footprint can support a conclusion of no new exploration progress.
-        return None if self._full else len(self._normal)
+        return None if self._full else self._coverage_revision
 
     def expected_gain(self, attempt):
         return self._unknown(attempt.cell, attempt.heading)
@@ -334,10 +481,18 @@ class AreaExploration:
         cell = _observed_position(frame)
         if cell is None or frame.body_change is not None:
             return ()
-        evidence = _local_evidence(frame)
-        return tuple(record for key, record in self._obstructions.items()
-                     if key.scope == self._scope and key.cell == cell
-                     and key.evidence == evidence)
+        evidence = {}
+        records = []
+        for key, record in self._obstructions.items():
+            if key.scope != self._scope or key.cell != cell:
+                continue
+            direction = key.heading, key.control
+            if direction not in evidence:
+                evidence[direction] = _local_evidence(
+                    frame, cell, key.heading, key.control, self._scope[3:])
+            if not local_material_changed(key.evidence, evidence[direction], record.reason):
+                records.append(record)
+        return tuple(records)
 
     def new_obstructions(self, frame):
         return tuple(record for record in self.current_obstructions(frame)
@@ -351,7 +506,7 @@ class AreaExploration:
         self._remember_attempt(self._reviewed_obstructions, record.attempt)
         return True
 
-    def finish_move(self, attempt, frame, *, blocked, uncertain=False, reason=None):
+    def finish_move(self, attempt, frame, *, blocked, uncertain=False, reason=None, goal_ids=(), purpose_bases=()):
         if attempt.scope != self._scope:
             return
         if not blocked and not uncertain:
@@ -369,19 +524,33 @@ class AreaExploration:
                 if cell is not None:
                     landing = FrontierAttempt(
                         attempt.scope, cell, attempt.heading, attempt.control,
-                        _local_evidence(frame), frame.sequence)
-        # A witnessed displacement is not an impossible departure. Suppress
-        # only the local stopped segment under matching evidence, whether the
-        # result was blocked or uncertain. No exact terminal observation or
-        # no displacement retains the conservative original-attempt guard.
-        if landing is None or landing.cell == attempt.cell:
-            self._remember_attempt(history, attempt)
+                        _local_evidence(frame, cell, attempt.heading, attempt.control,
+                                        attempt.scope[3:]), frame.sequence)
+        # A witnessed displacement is not an impossible departure. A
+        # confirmed physical barrier suppresses only the stopped segment;
+        # a settled uncertain stop suppresses its actual tried purposes.
+        # Without an attributable landing/purpose, keep the conservative
+        # original-attempt guard. No current grant or authority is invented.
+        if landing is None:
+            remember_recent(history, self._route(attempt), attempt, _CAP)
         if landing is not None:
-            self._remember_attempt(history, landing)
+            scoped = not blocked and bool(goal_ids)
+            if not scoped:
+                remember_recent(history, self._route(landing), landing, _CAP)
             if landing not in self._obstructions and len(self._obstructions) >= _CAP:
                 self._obstructions.pop(next(iter(self._obstructions)))
-            self._obstructions[landing] = StoppedRouteFact(
-                landing, reason, frame.sequence, frame.observed_at, blocked)
+            record = StoppedRouteFact(landing, reason, frame.sequence, frame.observed_at, blocked)
+            self._obstructions[landing] = record
+            bases = dict(purpose_bases)
+            for goal_id in dict.fromkeys(goal_ids):
+                # Same-cell failures use the terminal evidence rather than
+                # pre-action evidence, which might have changed in-flight.
+                departure = landing if self._route(attempt) == self._route(landing) else attempt
+                remember_recent(self._stopped_searches, (self._route(departure), goal_id),
+                                (departure, record, bases.get(goal_id)), _CAP)
+                if scoped and departure is not landing:
+                    remember_recent(self._stopped_searches, (self._route(landing), goal_id),
+                                    (landing, record, bases.get(goal_id)), _CAP)
 
 
 def validate_idle_seconds(seconds):
@@ -399,7 +568,7 @@ class IdleView:
         self.generation = 0
         self.scope = None
         self.sample = None
-        self.seen = set()
+        self.seen = {}
         self.progress()
 
     def progress(self):
@@ -438,9 +607,12 @@ class IdleView:
                 and frame.native_probe == focus.witness[:-7] + ":after:0"):
             facts.update(("entity", e.kind) for e in focus.entities)
             facts.update(("surface", t.kind) for t in focus.terrain)
-        new = facts - self.seen
-        if new and len(self.seen | new) <= 512:
-            self.seen.update(new)
+        new = facts - self.seen.keys()
+        # Present facts stay together. Capacity alone never creates a
+        # stimulus and repeating this same observation is not progress.
+        for fact in sorted(facts, key=repr):
+            remember_recent(self.seen, fact, None, 512)
+        if new:
             self.progress()
 
         if not quiet:

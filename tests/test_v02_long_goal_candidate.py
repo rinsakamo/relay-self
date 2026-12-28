@@ -27,7 +27,7 @@ def setup(tmp_path):
             State("CraftReady",1),State("CraftReady",1,"oak_planks"),
             State("CraftReady",1,"birch_planks"), State("Inventory",2,"birch_log"),
         ),observed_objects=ObservedObjects("overworld",world,(ObservedBlock(0,64,1,"oak_log"),),()),
-           carried_stock=CarriedStock((("oak_log",2),("oak_planks",stock),("birch_log",2),("bread",1))),
+           carried_stock=CarriedStock((("oak_log",2),*( (("oak_planks",stock),) if stock else ()),("birch_log",2),("bread",1))),
            production_rules=(ProductionRule("craft:oak_planks","CRAFT","oak_planks",(("oak_log",1),),4),)))
         return cap.refresh_long_goals()
     return cap,ctx,feed
@@ -67,3 +67,34 @@ def test_unoffered_and_wrong_world_proposals_are_rejected(tmp_path):
     assert not cap.offer_long_goal(SimpleNamespace(source=source,long_goal=rejected))
     feed(world=2)
     assert not cap.offer_long_goal(SimpleNamespace(source=source,long_goal=LongGoalProposal("別世界", (LongGoalCondition("inventory","oak_planks",8),))))
+
+
+def test_long_goal_and_ordinary_creation_use_one_binding_factory(tmp_path, monkeypatch):
+    from relay_v02.creation import CREATE_GOALS
+    from relay_v02.decision import Goal
+
+    cap, _, feed = setup(tmp_path)
+    feed(stock=0)
+    goal_id = CREATE_GOALS["CRAFT"][0]
+    cap.replace(Goal(goal_id, .30, "ordinary creation", cap.perception.sequence))
+    bound = tuple(cap.candidates(goal_limit=None))
+    ordinary = next(c for c in bound if c.goal_id == goal_id and c.skill.target == "oak_planks")
+    observed = LongGoalCondition("inventory", "oak_planks", 1)
+    source = SimpleNamespace(long_goal_scope=cap.long_goal_scope(),
+                             long_goal_options=(("lg:1", observed),), long_goal_plan_ids=())
+    assert cap.offer_long_goal(SimpleNamespace(
+        source=source, long_goal=LongGoalProposal("木材を確保", (LongGoalCondition("inventory", "oak_planks", 8),))))
+    combined = [c for c in cap.candidates(goal_limit=None) if c.skill == ordinary.skill]
+    assert len(combined) == 1
+    assert combined[0].goal_id.startswith("long_goal:")
+    assert combined[0].score > ordinary.score
+
+    # Loss of the SAME physical binding removes both motives' offers without
+    # consuming either Goal or creating an alternate long-goal action route.
+    bindings = cap._work_bindings
+    monkeypatch.setattr(cap, "_work_bindings",
+                        lambda operation, goal, **kw: (r for r in bindings(operation, goal, **kw)
+                                                     if r.skill != ordinary.skill))
+    assert not any(c.skill == ordinary.skill for c in cap.candidates(goal_limit=None))
+    assert goal_id in cap.goals
+    assert cap.long_goals.view()[0]["state"] == "ACTIVE"

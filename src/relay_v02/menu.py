@@ -20,14 +20,21 @@ _PATTERNS = {
     "CLOSE": re.compile(rf"close:({_NUM}):({_NUM}):({_NUM})"),
     "WITHDRAW": re.compile(rf"withdraw:({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_WORD})"),
     "DEPOSIT": re.compile(rf"deposit:({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_WORD})(?::(?:input|fuel))?"),
-    "TABLE_CRAFT": re.compile(rf"craft:({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_WORD})"),
+    "TABLE_CRAFT": re.compile(rf"craft:({_NUM}):({_NUM}):({_NUM}):({_NUM}):({_WORD})(?:~([0-9]+(?:-[0-9]+){{2,18}}))?"),
 }
 
 
 def menu_item(target):
     """Item for exact menu offer, excluding furnace destination role."""
     parts = target.split(":")
-    return parts[-2] if parts[-1] in ("input", "fuel") and len(parts) == 10 else parts[-1]
+    return parts[-2] if parts[-1] in ("input", "fuel") and len(parts) == 10 else parts[-1].split("~", 1)[0]
+
+
+def menu_recipe_rule_id(target):
+    """The currently witnessed table material variant, not an inferred recipe."""
+    product = menu_item(target)
+    variant = target.rpartition("~")[2] if "~" in target else ""
+    return "table:" + product + ("#" + variant if variant else "")
 
 
 def menu_amount(target):
@@ -115,7 +122,8 @@ def _food_transfer(frame, target, danger, food_items, owned):
     return current < FOOD_CARRY_RESERVE
 
 
-def storage_motive(frame, target, danger=..., *, food_items=(), material_items=(), owned=False):
+def storage_motive(frame, target, danger=..., *, food_items=(), material_items=(), owned=False,
+                   required_quantities=None):
     if menu_operation(target) != "DEPOSIT":
         return False
     parts = target.split(":")
@@ -124,11 +132,16 @@ def storage_motive(frame, target, danger=..., *, food_items=(), material_items=(
     if len(parts) == 10:
         return _quiet_stock({(s.type,s.subject):s.value for s in frame.percepts}, danger)
     item = menu_item(target)
-    if item in food_items:
-        return _food_transfer(frame, target, danger, food_items, owned)
-    # Ordinary material reserve is a Self preference, not a Body permit.
     values = {(row.type, row.subject): row.value for row in frame.percepts}
     count = _stock_count(frame, values, item)
+    # Active scoped Self needs retain their requested quantities. This is a
+    # motive for storage only, not a Body restriction on other operations.
+    minimum = (required_quantities or {}).get(item)
+    if minimum is not None and (type(count) is not int or count - menu_amount(target) < minimum):
+        return False
+    if item in food_items:
+        return _food_transfer(frame, target, danger, food_items, owned)
+    # Ordinary material reserve is the default Self preference, not a Body permit.
     return bool(owned and item in material_items and type(count) is int
                 and count - menu_amount(target) >= 1 and _quiet_stock(values, danger))
 
@@ -147,7 +160,8 @@ def withdrawal_motive(frame, target, danger=..., *, food_items=(), material_item
                 and count == 0 and _quiet_stock(values, danger))
 
 
-def current_menu_targets(perception, operation, *, danger=..., food_items=(), material_items=(), required_item=None):
+def current_menu_targets(perception, operation, *, danger=..., food_items=(), material_items=(),
+                         required_item=None, required_quantities=None):
     frame = perception.body_frame
     if frame is None or frame.body_change is not None or not perception.operation_ready(operation):
         return ()
@@ -161,5 +175,6 @@ def current_menu_targets(perception, operation, *, danger=..., food_items=(), ma
                      and menu_operation(s.subject) == operation and menu_item(s.subject) == required_item)
     return tuple(s.subject for s in frame.percepts if s.type == "MenuOffer" and s.value == 1
                  and menu_operation(s.subject) == operation
-                 and (operation != "DEPOSIT" or storage_motive(frame, s.subject, danger, food_items=food_items, material_items=material_items, owned=owned))
+                 and (operation != "DEPOSIT" or storage_motive(frame, s.subject, danger, food_items=food_items, material_items=material_items,
+                                                                      owned=owned, required_quantities=required_quantities))
                  and (operation != "WITHDRAW" or withdrawal_motive(frame, s.subject, danger, food_items=food_items, material_items=material_items, owned=owned)))

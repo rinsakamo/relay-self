@@ -1,11 +1,25 @@
-import { gatherBlocks, pickupItems } from './materials_profile.mjs'
 import { terrainDig, terrainWall } from './v02_terrain_wall.mjs'
 // Single observation/effect owner in the existing bridge. Vanilla collects at
-// collision; the only new outgoing gameplay operation is one bounded oak dig.
+// collision; the only outgoing gameplay operation is one bounded observed-cell dig.
 const sameCell = (a, b) => a && b && a.x === b.x && a.y === b.y && a.z === b.z
 const sameColumn = (a, b) =>
   Math.floor(a.x / 16) === Math.floor(b.x / 16) && Math.floor(a.z / 16) === Math.floor(b.z / 16)
 const maxDigMs = 6500
+function exactDroppedItem(bot, entity, item) {
+  try { return typeof item === 'string' && !!bot.registry?.itemsByName?.[item] && entity?.getDroppedItem?.()?.name === item } catch { return false }
+}
+function safeDigCell(bot, columns, at, wall) {
+  const p = bot.entity.position
+  // Do not remove support or any cell in the actor's own column.
+  if (at.y < Math.floor(p.y) || at.x === Math.floor(p.x) && at.z === Math.floor(p.z)) return false
+  if (wall && !terrainWall(bot, columns, at)) return false
+  const above = at.offset(0, 1, 0)
+  if (!columns.has(above)) return false
+  const upper = bot.blockAt(above, false)
+  // Unknown / fluids / gravity blocks above are not a safe removal.
+  if (!upper || !bot.registry?.blocksByName?.[upper.name] || /(?:^|_)(?:sand|gravel|concrete_powder|anvil)$/.test(upper.name) || ['water','lava','powder_snow','suspicious_sand','suspicious_gravel','dragon_egg'].includes(upper.name) || [true, 'true'].includes(upper.getProperties?.()?.waterlogged)) return false
+  return true
+}
 const underReach = (bot, at) =>
   at.offset(0.5, 0.5, 0.5).distanceTo(bot.entity.position.offset(0, 1.6, 0)) <= 4
 
@@ -30,7 +44,7 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
         bot.entity.position.distanceTo(dig.position) > 0.05 ||
         bot.health < dig.health || !columns.has(dig.block.position) ||
         !underReach(bot, dig.block.position) ||
-        terrainDig.has(dig.block.name) && !terrainWall(bot, columns, dig.block.position))) {
+        !safeDigCell(bot, columns, dig.block.position, dig.wall))) {
       // ready() can synchronously retire this same actor and cancel its dig.
       if (active === dig) dig.abort('dig_scope_changed')
     }
@@ -123,7 +137,7 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
         for (const d of objects.drops) {
           const entity = bot.entities?.[d.entity_id]
           const birth = inventory.serverIncarnation(entity)
-          if (entity && pickupItems.has(d.item) && birth?.bornAt === d.born_seq &&
+          if (entity && exactDroppedItem(bot, entity, d.item) && birth?.bornAt === d.born_seq &&
               entity.position.distanceTo(bot.entity.position) <= 0.8) {
             mark.drops.set(d.entity_id, { entity, birth, item: d.item })
           }
@@ -149,22 +163,24 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
           witness?.id !== mark.id || witness?.stage !== 'ready' || mark.dig || active || moving ||
           !inventory.handKnown() || bot.targetDigBlock) throw new Error('dig_unavailable')
       const at = bot.entity.position.scaled(0).offset(...command.cell)
-      const observed = [...mark.blocks, ...mark.adjacentWalls].find(b => (gatherBlocks.has(b.block) || terrainDig.has(b.block) && terrainWall(bot, columns, at)) && sameCell(b, at))
+      const wall = mark.adjacentWalls.find(b => sameCell(b, at) && terrainDig.has(b.block))
+      const observed = wall ?? mark.blocks.find(b => sameCell(b, at))
+      if (!observed || !safeDigCell(bot, columns, at, !!wall)) throw new Error('dig_visibility_lost')
       const material = observed?.block
       const seen = b => b.block === material && sameCell(b, at)
       const sight = environment.read()
-      if (!observed || ![...sight.blocks, ...(sight.adjacentWalls ?? [])].some(seen) || !columns.has(at)) {
+      if (!(wall ? (sight.adjacentWalls ?? []) : sight.blocks).some(seen) || !columns.has(at)) {
         throw new Error('dig_visibility_lost')
       }
       const block = bot.blockAt(at, false)
-      if (block?.name !== material || !Number.isSafeInteger(block.stateId) ||
+      if (block?.name !== material || !bot.registry?.blocksByName?.[material] || !Number.isSafeInteger(block.stateId) ||
           !underReach(bot, at) || !bot.canDigBlock(block) ||
           !Number.isFinite(bot.digTime(block)) || bot.digTime(block) > maxDigMs - 500) {
         throw new Error('dig_block_unavailable')
       }
       witness.stage = 'dig_block'
       const dig = mark.dig = {
-        actor: mark.actor, level: mark.level, epoch: mark.epoch, block, initialState: block.stateId,
+        actor: mark.actor, level: mark.level, epoch: mark.epoch, block, initialState: block.stateId, wall: !!wall,
         position: bot.entity.position.clone(), health: bot.health, air: false, completed: false
       }
       active = dig

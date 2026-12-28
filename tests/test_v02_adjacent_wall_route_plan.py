@@ -146,7 +146,7 @@ class PlanBackend(MockBackend):
             self.waiting.set()
             if self.mode=="stale":
                 await self.release.wait()
-            result={"question":"どこに通路を作れるだろうか？","hypotheses":[]}
+            result={"intent":{"kind":"REFLECT"},"question":"どこに通路を作れるだろうか？","hypotheses":[]}
             external=os.getenv("TERRAIN_PLAN_L2_ANSWER")
             if external:
                 return Path(external).read_text()
@@ -154,9 +154,9 @@ class PlanBackend(MockBackend):
             refs=[next((k for k,v in choices.items() if v["kind"]=="terrain" and
                        tuple(v["cell"])==cell and v["subject"]=="air"),None) for cell in target]
             if all(refs):
-                result["long_goal"]={"purpose":"観測した同じ方向に二段の開口を作る",
+                result["intent"]={"kind":"LONG_GOAL","proposal":{"purpose":"観測した同じ方向に二段の開口を作る",
                     "steps":[{"ref":ref} for ref in refs],
-                    "maintain":["足元・頭上・出口を再確認する"]}
+                    "maintain":["足元・頭上・出口を再確認する"]}}
             self.capture("l2-answer-mechanical.json",{"result":result})
             return json.dumps({"result":result},ensure_ascii=False)
         return MockInference(asyncio.create_task(run()))
@@ -214,7 +214,8 @@ def test_actual_blocked_move_two_same_kind_walls_normal_route_plan(tmp_path, mon
             expected=WEST if mode=="hidden" else EAST
             external=os.getenv("TERRAIN_PLAN_L2_ANSWER")
             if external:
-                proposal=json.loads(Path(external).read_text())["result"]["long_goal"]
+                raw_result=json.loads(Path(external).read_text())["result"]
+                proposal=raw_result.get("long_goal") or raw_result["intent"]["proposal"]
                 expected=tuple(tuple(data["long_goal_options"][step["ref"]]["cell"]) for step in proposal["steps"])
                 assert len(expected)==2 and any(set(expected)==set(CELLS[i:i+2]) for i in range(0,len(CELLS),2))
             assert tuple(child.applied)==expected

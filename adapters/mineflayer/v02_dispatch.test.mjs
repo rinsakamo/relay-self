@@ -5,6 +5,7 @@ import * as hooks from './bridge_hooks.mjs'
 import {makeEnvelope} from './protocol.mjs'
 import {bodyFence,controlsReleased,terminalAuthorityEffects} from './v02_body_fence.mjs'
 import {menuEffects} from './v02_menu_physical.mjs'
+import {droppedObjects,enrichObservedObjects} from './v02_objects.mjs'
 
 const source=readFileSync(new URL('./bridge.mjs',import.meta.url),'utf8')
 const entry=source.slice(source.indexOf('function emitEffectResult (command'),source.indexOf('\nfunction handleShutdown ()'))
@@ -27,6 +28,16 @@ function fixture(operation, mode) {
     effect:operation==='MOVE'?'set_control':operation==='ATTACK'?'attack_entity':operation==='DIG'?'dig_block':'equip_item',
     ...(operation==='MOVE'?{state:true,pulse_ms:200,step_seq:2,control:'forward'}:operation==='ATTACK'?{entity_id:7,seen_since:2}:{item_name:'bread'})}
   if(mode==='active-menu')bot.currentWindow={id:5}
+  const metadata={}
+  if(mode==='subject-drop') {
+    command.destination='subject:7:1'
+    Object.assign(pig,{name:'item',entityType:19,metadata:{8:metadata},getDroppedItem:()=>({name:'oak_log',type:5,count:1})})
+    bot.registry={entitiesByName:{item:{id:19}},items:{5:{name:'oak_log'}},supportFeature:()=>8}
+  }
+  // Stable birth object, as in the production server incarnation tracking.
+  const birth={bornAt:1}
+  const observedItems=droppedObjects(bot,e=>e===pig?birth:null)
+  if(mode==='subject-drop')observedItems.appliedMetadata({entityId:7,metadata:[{key:8,type:'item_stack',value:metadata}]})
   Object.assign(bot,{jumpQueued:false,getControlState:()=>false,targetDigBlock:null,usingHeldItem:false,
     _client:{state:'play',ended:false,serializer:{writable:true},socket:{writable:true,destroyed:false}}})
   bot.inventory.selectedItem=null
@@ -41,9 +52,10 @@ function fixture(operation, mode) {
   }}
   const env={fence,gather,config:{menu:mode==='active-menu'},menu:null,menuEffects,seenActionIds:new Set(),emit:(type,payload)=>receipts.push(makeEnvelope('native',seq++,type,payload)),
     spawned:true,freshInventory:{currentSelf:()=>true,handKnown:()=>true},sleep:null,pulseReady:true,closing:false,ended:false,parentGone:false,bodyAborted:false,nativeErrorVersion:0,terminalAuthorityEffects,controlsReleased,
-    lastLifeTick:0,step:operation==='MOVE'?{admit:()=>mode!=='before',retireUnissued:()=>mode==='before'}:null,corridor:null,homeProbe:null,bot,actor,
+    lastLifeTick:0,step:operation==='MOVE'?{admit:current=>mode==='subject-drop'?current.observed_objects?.drops?.[0]?.item==='oak_log':mode!=='before',retireUnissued:()=>mode==='before'}:null,corridor:null,homeProbe:null,bot,actor,
     movePulse,
-    snapshotFromBot:()=>({readiness:{nearby:true}}),DROP_EFFECT:'drop_item',agroEffects:new Set(),equipmentEffects:new Set(),creationEffects:new Set(),SWIM_EFFECT:'swim_escape',LOOK_EFFECT:'look_at_observed',
+    snapshotFromBot:()=>({readiness:{nearby:true},nearby_entities:mode==='subject-drop'?[{id:7,name:'item'}]:[]}),
+    enrichObservedObjects,items:observedItems,seq,DESTINATION_WALK_MS:1000,DROP_EFFECT:'drop_item',agroEffects:new Set(),equipmentEffects:new Set(),creationEffects:new Set(),SWIM_EFFECT:'swim_escape',LOOK_EFFECT:'look_at_observed',
     witness,currentMobs,issuedNpc:null,columns:{level:()=> 'overworld',epoch:()=>1},sameEntity:hooks.sameEntity,admitWitnessedEffect:hooks.admitWitnessedEffect,resolveAttackEntity:hooks.resolveAttackEntity,attackableMob:hooks.attackableMob}
   const handler=new Function(...Object.keys(env),entry+'\nreturn handleEffect;')(...Object.values(env))
   const run=async cmd=>{fence.capture(cmd);fence.begin();try{return await handler(cmd)}finally{fence.end()}}
@@ -166,4 +178,13 @@ test('EAT stage ACK proof requires fulfilment and exact quiescent state',async()
     await g.run({...g.command,effect:'consume_held',action_id:'run:consume_held'})
     assert.equal(g.receipts[1].authority_released,undefined)
   }
+})
+
+test('actual bridge START samples current drop classification through the shared observation helper', async()=>{
+  const f=fixture('MOVE','subject-drop')
+  await f.run(f.command)
+  // The admitted fake drive writes once then throws (uncertain dispatch);
+  // the read-only metadata sample is not itself a physical write.
+  assert.equal(f.writes(),1,JSON.stringify(f.receipts))
+  assert.equal(f.receipts[0].dispatch,undefined)
 })

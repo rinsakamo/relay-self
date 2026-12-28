@@ -30,8 +30,8 @@ function scene (mode = 'both', item = 'oak_log', blockName='oak_log', terrain = 
   Object.assign(bot, {
     _client: new EventEmitter(), entity: actor, game: { gameMode: 'survival' },
     health: 20, targetDigBlock: null, entities: { 4: drop },
-    registry: { blocksByName: { air: { defaultState: 0 } } },
-    blockAt: (p) => at.equals(p) ? block : terrain && p.equals(at.offset(0,1,0)) ? {name:'air',shapes:[]} : null,
+    registry: { blocksByName: { air: { defaultState: 0 }, [blockName]: {} }, itemsByName: {[item]: {}} },
+    blockAt: (p) => at.equals(p) ? block : p.equals(at.offset(0,1,0)) ? {name:'air',shapes:[]} : null,
     canDigBlock: () => true, digTime: () => 3000,
     dig: (b, gaze) => {
       assert.equal(gaze, 'ignore')
@@ -60,12 +60,13 @@ function scene (mode = 'both', item = 'oak_log', blockName='oak_log', terrain = 
     nearby_entities_coverage: { truncated: false },
     observed_objects: {
       level: 'minecraft:overworld', epoch: 1,
-      blocks: [{ x: at.x, y: at.y, z: at.z, block: blockName }],
+      blocks: terrain ? [] : [{ x: at.x, y: at.y, z: at.z, block: blockName }],
+      adjacent_walls: terrain ? [{ x: at.x, y: at.y, z: at.z, block: blockName }] : [],
       drops: [{ entity_id: 4, born_seq: 8, item }]
     } }
   const columns = { has: () => loaded, level: () => 'minecraft:overworld', epoch: () => epoch }
   const gather = gatherObserver(bot, columns, {
-    read: () => ({ blocks: seen ? row.observed_objects.blocks : [] })
+    read: () => ({ blocks: seen ? row.observed_objects.blocks : [], adjacentWalls: seen ? row.observed_objects.adjacent_walls : [] })
   }, { handKnown: () => true, serverIncarnation: e => e === drop ? birth : null },
   () => { duringReadiness(); return alive }, mode)
   bot.emit('inject_allowed')
@@ -387,4 +388,44 @@ test('pinned Mineflayer DIG FINISH and local prediction join without certifying 
   assert.equal(s.gather.proof('native:after:0'),null)
   s.bot._client.emit('block_change',{location:s.at,type:0})
   assert.deepEqual(s.gather.proof('native:after:4').removed,[0,2,2])
+})
+
+test('unlisted actual registry items share the independent pickup witness', () => {
+  for (const item of ['wooden_pickaxe', 'iron_sword', 'iron_ingot', 'coal', 'torch']) {
+    const s = scene('acquire', item)
+    s.collect(99, 1)
+    assert.equal(s.gather.proof('native:after:0'), null)
+    s.collect(2, 1)
+    assert.equal(s.gather.proof('native:after:0').collected[0].count, 1)
+    const invalid = scene('acquire', item)
+    delete invalid.bot.registry.itemsByName[item]
+    invalid.gather.before('native:before', invalid.row)
+    invalid.collect(2, 1)
+    assert.equal(invalid.gather.proof('native:after:0'), null)
+  }
+})
+
+test('unlisted visible ore removal still requires loaded stable upper cell and exact server proof', async () => {
+  const s = scene('both', 'iron_ingot', 'iron_ore')
+  const dig = s.gather.dig(s.command,{id:'native:before', stage:'ready'},false)
+  s.done()
+  await dig
+  assert.equal(s.gather.proof('native:after:0'), null)
+  s.bot._client.emit('block_change', {location: s.at, type: 0})
+  assert.deepEqual(s.gather.proof('native:after:0').removed, [0, 2, 2])
+  const invalid = scene('both', 'iron_ingot', 'iron_ore')
+  const oldRead = invalid.bot.blockAt
+  invalid.bot.blockAt = p => p.equals(invalid.at.offset(0,1,0)) ? {name: 'red_sand'} : oldRead(p)
+  await assert.rejects(invalid.gather.dig(invalid.command, {id:'native:before', stage:'ready'},false), /visibility/)
+  assert.deepEqual(invalid.counters(), [0, 0])
+})
+
+test('ordinary observed stone beyond the adjacent wall survey shares the generic DIG boundary', async () => {
+  const s = scene('both', 'cobblestone', 'stone')
+  const dig = s.gather.dig(s.command, {id: 'native:before', stage: 'ready'}, false)
+  s.done()
+  await dig
+  assert.equal(s.gather.proof('native:after:0'), null)
+  s.bot._client.emit('block_change', {location: s.at, type: 0})
+  assert.deepEqual(s.gather.proof('native:after:0').removed, [0, 2, 2])
 })

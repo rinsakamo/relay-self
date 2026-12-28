@@ -12,7 +12,7 @@ from .failure_review import FailureEvidence
 from .imagine import IMAGINE_MAX_HYPOTHESES, IdleLandmark
 from .long_goal import MAX_PLANS, LongGoalCondition, LongGoalProposal, valid_scope
 from .look import LookInterest
-from .observations import EnvironmentChange, EnvironmentFeature, InspectionAnchor
+from .observations import LIMITS, EnvironmentChange, EnvironmentFeature, InspectionAnchor
 from .prerequisites import RequirementOption, item_name
 from .route_construction import RouteObstruction, TerrainChoice
 from .state import EPISTEMIC, LENSES, UnderstandingDelta, nonempty, valid_id
@@ -69,7 +69,7 @@ class TargetNeed:
                     (type(self.minimum) is not int or not 1 <= self.minimum <= 64)):
                 raise ValueError("invalid QUESTION food need")
         elif (not item_name(self.item)
-              or type(self.minimum) is not int or not 1 <= self.minimum <= 64):
+              or type(self.minimum) is not int or not 1 <= self.minimum <= LIMITS["Inventory"]):
             raise ValueError("invalid QUESTION inventory need")
 
     def view(self):
@@ -96,7 +96,7 @@ class MaterialEvidence:
     def view(self):
         result = dict(evidence_id=self.record_id, subject=self.subject, product=self.product,
                       category=self.category, condition={
-                          "CRAFT": "observed_craft_input", "PLACE": "observed_placement_input",
+                          "CRAFT": "observed_craft_input", "TABLE_CRAFT": "observed_craft_input", "PLACE": "observed_placement_input",
                           "EAT": "observed_consumption", "SOW": "observed_sowing_seed_consumed",
                       }[self.operation])
         if self.operation == "SOW":
@@ -147,7 +147,8 @@ class QuestionInput:
             raise ValueError("invalid bound QUESTION shortage")
         refs = self.inspection_refs
         if self.review is not None and (
-            not isinstance(self.review, ReviewEvidence) or refs or self.missing_target is not None
+            not isinstance(self.review, ReviewEvidence)
+            or (refs and not isinstance(self.review, RouteObstruction)) or self.missing_target is not None
             or any(item is not None for item in (
                 self.observed_nearby_kind, self.observed_environment, self.observed_change,
                 self.observed_look, self.observed_block,
@@ -401,7 +402,7 @@ def _parse_long_goal(source, raw):
         condition = options[step["ref"]]
         if "count" in step:
             count = step["count"]
-            if condition.kind != "inventory" or type(count) is not int or not 1 <= count <= 64:
+            if condition.kind != "inventory" or type(count) is not int or not 1 <= count <= LIMITS["Inventory"]:
                 raise ValueError("invalid long-goal inventory count")
             condition = replace(condition, minimum=count)
         conditions.append(condition)
@@ -413,6 +414,37 @@ def _parse_long_goal(source, raw):
     return LongGoalProposal(purpose, tuple(conditions), tuple(maintain), replacement)
 
 
+def _normalize_question_intent(result):
+    """Normalize exactly one new explicit intent into the existing typed parser.
+
+    Older replies remain readable but cannot combine with the new wire.
+    """
+    if "intent" not in result:
+        return result
+    if set(result) != {"question", "hypotheses", "intent"}:
+        raise ValueError("mixed QUESTION wire")
+    intent, hypotheses = result["intent"], result["hypotheses"]
+    if (type(intent) is not dict or type(hypotheses) is not list
+            or any(type(h) is not dict or set(h) != {"claim", "prediction"} for h in hypotheses)):
+        raise ValueError("invalid explicit QUESTION intent")
+    normalized = {"question": result["question"], "hypotheses": [dict(h) for h in hypotheses]}
+    kind = intent.get("kind")
+    if kind == "REFLECT" and set(intent) == {"kind"}:
+        return normalized
+    if kind == "NEXT_GOAL" and set(intent) == {"kind", "ref"} and type(intent["ref"]) is str:
+        normalized["next_goal_ref"] = intent["ref"]
+        return normalized
+    if kind == "LONG_GOAL" and set(intent) == {"kind", "proposal"} and type(intent["proposal"]) is dict:
+        normalized["long_goal"] = intent["proposal"]
+        return normalized
+    if kind == "TEST" and set(intent) == {"kind", "hypothesis_index", "check"}:
+        index = intent["hypothesis_index"]
+        if type(index) is int and 0 <= index < len(hypotheses) and type(intent["check"]) is dict:
+            normalized["hypotheses"][index]["check"] = intent["check"]
+            return normalized
+    raise ValueError("invalid explicit QUESTION intent")
+
+
 def _parse_hypotheses(source, raw, limit, inspection_refs):
     if not isinstance(raw, str) or len(raw) > MAX_OUTPUT_CHARS:
         return None
@@ -422,6 +454,8 @@ def _parse_hypotheses(source, raw, limit, inspection_refs):
                 if isinstance(source, QuestionInput) else {"result"}) or "result" not in doc:
             return None
         result = doc["result"]
+        if isinstance(source, QuestionInput) and type(result) is dict:
+            result = _normalize_question_intent(result)
         required = {"question", "hypotheses"}
         allowed = required | {"next_goal_ref", "long_goal"} if isinstance(source, QuestionInput) else required
         if not isinstance(result, dict) or not required <= set(result) <= allowed:
@@ -457,19 +491,28 @@ def _parse_hypotheses(source, raw, limit, inspection_refs):
             ):
                 return None
             proposed = item.get("check")
-            if proposed is not None and long_goal is not None:
+            if proposed is not None and (long_goal is not None or next_goal is not None):
                 return None  # One proposed current effect per response.
             if isinstance(proposed, dict) and proposed.get("kind") == "ACT_OBSERVE":
                 # An action reference is not an instruction: resolve only an exact
                 # already presented probe and bind one typed prediction to it.
                 if (not isinstance(source, QuestionInput) or action is not None or next_goal is not None
-                        or set(proposed) != {"kind", "action_ref", "expected_delta"}
+                        or set(proposed) not in ({"kind", "action_ref", "expected_delta"},
+                                                 {"kind", "action_ref", "expected_outcome"})
                         or type(proposed["action_ref"]) is not str):
                     return None
                 probe = dict(source.action_refs).get(proposed["action_ref"])
                 if probe is None:
                     return None
-                action = ActionPrediction(len(accepted), probe, proposed["expected_delta"])
+                if probe.predicate == "ACTION_OBSERVED_OUTCOME":
+                    if proposed.get("expected_outcome") not in ("SUCCESS", "FAILED"):
+                        return None
+                    expected = int(proposed["expected_outcome"] == "SUCCESS")
+                else:
+                    if "expected_delta" not in proposed:
+                        return None
+                    expected = proposed["expected_delta"]
+                action = ActionPrediction(len(accepted), probe, expected)
             elif proposed is not None:
                 if (
                     not isinstance(proposed, dict)
@@ -485,7 +528,7 @@ def _parse_hypotheses(source, raw, limit, inspection_refs):
                         type(proposed["expected_value"]) is not int
                         or ("subject" in proposed and (
                             proposed["meter"] != "Inventory" or proposed["subject"] not in source.inventory_subjects
-                            or not 0 <= proposed["expected_value"] <= 64
+                            or not 0 <= proposed["expected_value"] <= LIMITS["Inventory"]
                         ))
                         or ("subject" not in proposed and (
                             proposed["meter"] not in ("BodyHealth", "BodyHunger")
@@ -522,10 +565,17 @@ def _parse_hypotheses(source, raw, limit, inspection_refs):
             delta = action.expected_delta
             # The verified predicate is the run-specific observed before/after
             # difference, not the model's unrestricted prose or a general cause.
-            accepted[action.hypothesis_index] = Hypothesis(
-                f"提示された{probe.skill_id}を実行した場合、実行前後の{label}の差は{delta:+d}になる。",
-                f"対応する実行前後観測でInventory({probe.subject})の差が{delta:+d}になる。",
-            )
+            if probe.predicate == "ACTION_OBSERVED_OUTCOME":
+                expected = "SUCCESS" if delta else "FAILED"
+                accepted[action.hypothesis_index] = Hypothesis(
+                    f"提示された{probe.skill_id}({probe.subject})の同一実行の観測確定終端は{expected}になる。",
+                    f"対応する実行の独立観測で{expected}が確定する。他の行動の結果は未検証。",
+                )
+            else:
+                accepted[action.hypothesis_index] = Hypothesis(
+                    f"提示された{probe.skill_id}を実行した場合、実行前後の{label}の差は{delta:+d}になる。",
+                    f"対応する実行前後観測でInventory({probe.subject})の差が{delta:+d}になる。",
+                )
         # A valid hypothesis is retained even when its optional reference is not offered.
         # No guessing or multiple investigations from one request.
         check, typed = checks[0] if len(checks) == 1 else (None, None)

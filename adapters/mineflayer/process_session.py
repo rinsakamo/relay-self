@@ -236,10 +236,10 @@ class MineflayerProcessSession:
             raise MineflayerProcessIOError("agriculture operation not enabled")
         await self._send(encode_agro(action_id, witness=witness, cancel=cancel, target=target))
 
-    async def send_equipment(self, action_id: str, *, effect_name: str, witness: str) -> None:
+    async def send_equipment(self, action_id: str, *, effect_name: str, witness: str, target=None) -> None:
         if not self.started.config.equipment:
             raise MineflayerProcessIOError("equipment operation not enabled")
-        await self._send(encode_equipment(action_id, effect_name, witness))
+        await self._send(encode_equipment(action_id, effect_name, witness, target=target))
 
 
     async def cancel_equipment(self, action_id: str, *, witness: str) -> None:
@@ -278,10 +278,10 @@ class MineflayerProcessSession:
             raise MineflayerProcessIOError("dig operation not enabled")
         await self._send(encode_dig_block(action_id, cell=cell, witness=witness))
 
-    async def send_drop(self, action_id: str, *, witness: str, cancel: bool = False) -> None:
+    async def send_drop(self, action_id: str, *, witness: str, cancel: bool = False, target=None) -> None:
         if not self.started.config.release:
             raise MineflayerProcessIOError("DROP operation not enabled")
-        await self._send(encode_drop(action_id, witness=witness, cancel=cancel))
+        await self._send(encode_drop(action_id, witness=witness, cancel=cancel, target=target))
 
     async def cancel_dig(self, action_id: str, *, witness: str) -> None:
         if self.started.config.gather not in ("dig", "both"):

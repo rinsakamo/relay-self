@@ -16,7 +16,6 @@ const AIR = new Set(['air', 'cave_air', 'void_air'])
 const emptyBlock = block => block != null && (block.name === 'air' || block.name === 'cave_air') &&
   block.shapes?.length === 0
 const sameCell = (a, b) => a != null && b != null && a.x === b.x && a.y === b.y && a.z === b.z
-const LAND = new Set(['dirt', 'grass_block', 'stone', 'deepslate', 'sand', 'gravel', 'sandstone'])
 
 function hitWithinRange (ray, shapes, p) {
   const hit = ray.intersect(shapes, p)
@@ -50,7 +49,9 @@ function sample (eye, direction, Iterator, at, observeAir) {
   return cell ? null : {}
 }
 
-const fullLand = block => block != null && LAND.has(block.name) &&
+// A shape observation, not a safe standing grant or a preferred terrain type.
+const fullCube = block => block != null && !AIR.has(block.name) &&
+  !['water', 'lava', 'unknown', 'entity', 'player'].includes(block.name) && !block.missingStateShape &&
   block.shapes.length === 1 && BOX[0].every((value, i) => value === block.shapes[0][i])
 const blockKind = name => {
   if (name === 'water') return 'water'
@@ -63,7 +64,7 @@ const blockKind = name => {
 function featureKind ({ block, top }, baseline) {
   if (!block) return null
   return blockKind(block.name) ?? (
-    top && baseline !== null && block.position.y !== baseline && fullLand(block) ? 'height_change' : null
+    top && baseline !== null && block.position.y !== baseline && fullCube(block) ? 'height_change' : null
   )
 }
 
@@ -90,7 +91,7 @@ function focusTerrain (bot, columns, mark) {
     const at = loadedReader(bot, columns)
     const cell = (x, y, z) => position.scaled(0).offset(x, y, z)
     const under = position.floored().offset(0, -1, 0)
-    const reference = Number.isInteger(position.y) && fullLand(at(under))
+    const reference = Number.isInteger(position.y) && fullCube(at(under))
     const forwardX = -Math.sin(yaw), forwardZ = -Math.cos(yaw)
     const distance = (x, z) => Math.hypot(x + 0.5 - position.x, z + 0.5 - position.z)
     const inFront = (x, z, r) => r <= 12 + 1e-9 &&
@@ -118,7 +119,7 @@ function focusTerrain (bot, columns, mark) {
           const nx = x + (Math.abs(dx) >= Math.abs(dz) ? Math.sign(dx) : 0)
           const nz = z + (Math.abs(dx) < Math.abs(dz) ? Math.sign(dz) : 0)
           return inFront(nx, nz, distance(nx, nz)) &&
-            fullLand(at(cell(nx, y, nz))) && emptyBlock(at(cell(nx, y + 1, nz)))
+            fullCube(at(cell(nx, y, nz))) && emptyBlock(at(cell(nx, y + 1, nz)))
         }
         const wet = [foot, base, low, deep].find(b =>
           b?.name === 'water' && b.getProperties?.()?.level === '0')
@@ -127,10 +128,10 @@ function focusTerrain (bot, columns, mark) {
           add(edge ? 'water_edge' : 'water', wet)
         }
         if (reference) {
-          if (fullLand(foot) && emptyBlock(head)) add('rise', foot)
+          if (fullCube(foot) && emptyBlock(head)) add('rise', foot)
           else if (emptyBlock(base) && emptyBlock(foot)) {
-            if (fullLand(low)) add('descent', low)
-            else if (emptyBlock(low) && fullLand(deep)) add('descent', deep)
+            if (fullCube(low)) add('descent', low)
+            else if (emptyBlock(low) && fullCube(deep)) add('descent', deep)
             else if (!wet && emptyBlock(low) && emptyBlock(deep) && inwardDry(floor)) {
               add('drop_opening', base)
             }
@@ -138,11 +139,12 @@ function focusTerrain (bot, columns, mark) {
         }
         for (const block of band) {
           if (!block || !/^[a-z][a-z0-9_]{0,47}$/.test(block.name)) continue
-          const kind = blockKind(block.name)
-          if ((kind === 'tree_part' || kind === 'chest') && block.shapes.length) add(kind, block)
-          else if (block.position.y > floor && !kind && !AIR.has(block.name) &&
-              !['unknown', 'entity', 'lava'].includes(block.name) && !fullLand(block) && block.shapes.length) {
-            add('unclassified_block', block)
+          // Use the same bounded positive column sample for any concrete object
+          // above the reference ground. Geometry and actual name are facts;
+          // the Body does not prefer a tree, chest, or any other class.
+          if (block.position.y > floor && !AIR.has(block.name) &&
+              !['unknown', 'entity', 'water', 'lava'].includes(block.name) && block.shapes.length) {
+            add('block', block)
           }
         }
       }
@@ -150,8 +152,9 @@ function focusTerrain (bot, columns, mark) {
     const kinds = new Set(), cells = new Set(), rows = []
     for (const { row, r: _r } of found.sort((a, b) => a.r - b.r)) {
       const key = `${row.x}:${row.y}:${row.z}`
-      if (kinds.has(row.kind) || cells.has(key)) continue
-      kinds.add(row.kind)
+      const fact = row.kind === 'block' ? 'block:' + row.block : row.kind
+      if (kinds.has(fact) || cells.has(key)) continue
+      kinds.add(fact)
       cells.add(key)
       rows.push(row)
       if (rows.length === 6) break
@@ -221,7 +224,7 @@ function observeEnvironment (bot, columns, Iterator, watch, emptied, look, colle
         if (hit.block && typeof name === 'string' && /^[a-z][a-z0-9_]{0,47}$/.test(name) &&
             !['unknown', 'entity', 'player'].includes(name) && !AIR.has(name) &&
             // Ordinary supporting ground is background, not a new object.
-            !(hit.top && hit.block.position.y === baseline && fullLand(hit.block))) {
+            !(hit.top && hit.block.position.y === baseline && fullCube(hit.block))) {
           const { x, y, z } = hit.block.position
           if ([x, y, z].every(Number.isSafeInteger) && Math.abs(x) <= 30000000 &&
               Math.abs(y) <= 2048 && Math.abs(z) <= 30000000) {

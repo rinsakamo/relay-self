@@ -98,7 +98,7 @@ async def receive(world, session):
                     cap.exploration.observe_walk(p, cap.operations)
                     cap.exploration.observe_approach(p, cap.operations)
                     cap.exploration.observe_agro(p, cap.operations)
-                    cap.exploration.observe_menu(p, cap.operations, food_items=cap.classified("Food"), material_items=cap.current_material_items())
+                    cap.exploration.observe_menu(p, cap.operations, food_items=cap.classified("Food"), material_items=cap.current_material_items(), required_quantities=cap.required_menu_quantities())
                     cap.observe_food_reserve()
                     session.reflex.observe(p.get("Threat"))
                     execution.notice_observation_opportunity()
@@ -345,7 +345,7 @@ async def start(
                 walking = schema.observe_walk(perception, operations)
                 approaching = schema.observe_approach(perception, operations)
                 planted = schema.observe_agro(perception, operations)
-                menu = schema.observe_menu(perception, operations, food_items=cap.classified("Food"), material_items=cap.current_material_items())
+                menu = schema.observe_menu(perception, operations, food_items=cap.classified("Food"), material_items=cap.current_material_items(), required_quantities=cap.required_menu_quantities())
                 reserved = cap.observe_food_reserve()
                 imagined = context.note_idle(perception.body_frame)
                 if created or equipped or looked or walking or approaching or planted or menu or imagined or reserved:

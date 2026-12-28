@@ -38,8 +38,15 @@ def _qualified(snapshot, view):
     for tool in (view.tool,view.readback.tool if view.readback else None):
         if tool is not None and stack(tool[1]) != (tool[0],1):
             return None
-    cells = (view.sow, view.harvest, view.till, view.prepare.cell if view.prepare else None,
-             view.readback.cell if view.readback else None)
+    cells = (view.sow, view.harvest, view.till,
+             view.readback.cell if view.readback and not view.readback.transfer else None)
+    # Generic hand transfers use the actual current actor cell; farm work
+    # still requires a neighboring plot. Both require exact slot evidence.
+    for hand in (view.prepare, view.readback.transfer if view.readback else None):
+        if hand is not None:
+            pos = snapshot.position
+            if hand.cell[1] != pos.y or abs(hand.cell[0]-floor(pos.x))+abs(hand.cell[2]-floor(pos.z)) != (0 if hand.generic else 1):
+                return None
     pos = snapshot.position
     if any(
         p is not None and (p[1] != pos.y or abs(p[0] - floor(pos.x)) + abs(p[2] - floor(pos.z)) != 1)

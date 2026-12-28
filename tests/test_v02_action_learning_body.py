@@ -32,7 +32,7 @@ def project(items, *, hand=True, actor=object(), health=20, existing=()):
     (True, None, 20, inventory(("wheat_seeds", 1, 10))),
     (True, object(), 0, inventory(("wheat_seeds", 1, 10))),
     (True, object(), 20, inventory(("wheat_seeds", 1, 10), ("bread", 1, 10))),
-    (True, object(), 20, inventory(("wheat_seeds", 40, 9), ("wheat_seeds", 30, 10))),
+    (True, object(), 20, inventory(("wheat_seeds", 65, 9))),
 ])
 def test_acquisition_counts_preserve_unknown(hand, actor, health, items):
     values = project(items, hand=hand, actor=actor, health=health)
@@ -44,11 +44,14 @@ def test_no_duplicate_food_or_explicit_unknown_and_carrying_bounds():
                      existing=(State("Inventory", None, "bread"),
                                State("Inventory", 0, "oak_log")))
     assert values["wheat_seeds"] == 2
+    assert project(inventory(("wheat_seeds", 40, 9), ("wheat_seeds", 30, 10)))["wheat_seeds"] == 70
     assert values["wheat"] == 0
     assert "bread" not in values and "oak_log" not in values
     assert project(inventory(("wheat_seeds", 2, 5)))["wheat_seeds"] == 0
-    # Unregistered items do not create a new acquisition authority.
-    assert "feather" not in project(inventory(("feather", 1, 9)))
+    # A real carried non-preferred item is a fact, not acquisition authority.
+    assert project(inventory(("feather", 1, 9)))["feather"] == 1
+    assert "feather" not in project(inventory())
+    assert project(inventory(("feather", 1, 9)), hand=False)["feather"] is None
 
 
 @pytest.mark.parametrize("acquire", [True, False])

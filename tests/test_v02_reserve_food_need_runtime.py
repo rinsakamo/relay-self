@@ -18,6 +18,11 @@ class NoRouteBody(Body):
         return super().states() + (State("StepOpen", 0),)
 
 
+def is_requirement(row):
+    return any(goal.startswith("acquisition:REQUIRE:")
+               for goal in (row["goal_id"], *row.get("motive_refs", ())))
+
+
 class ReserveBackend(Backend):
     async def select(self, prompt, identifiers):
         options = json.loads(prompt)["options"]
@@ -25,6 +30,15 @@ class ReserveBackend(Backend):
             row = options[key]
             if isinstance(row, dict) and row["skill"]["skill_id"] == "QUESTION":
                 self.selects.append(json.loads(prompt))
+                return key
+        for key in identifiers:
+            row = options[key]
+            if isinstance(row, dict) and row["skill"]["skill_id"] == "PICKUP" and is_requirement(row):
+                # One physical pickup carries the ordinary strongest motive and
+                # the independently valid prerequisite as an alias. Choose the
+                # same physical action without requiring duplicate L1 entries.
+                self.selects.append(json.loads(prompt))
+                self.derivations.append(row)
                 return key
         return await super().select(prompt, identifiers)
 
@@ -96,7 +110,8 @@ def test_reserve_L2_current_prerequisite_normal_selection_and_accounting(tmp_pat
             await until(lambda: not requirement_goals(session))
             assert all(op == "ACQUIRE" for op, _ in body.calls)
             assert len(body.calls) == 2
-            assert all(x["goal_id"].startswith("acquisition:REQUIRE:") for x in backend.derivations)
+            assert len(backend.derivations) == 2
+            assert all(is_requirement(x) for x in backend.derivations)
             assert body.counts["bread"] == 2 and body.hunger == 20
             assert backend.questions[0][0].goal_id == FOOD_RESERVE_GOAL
         finally:

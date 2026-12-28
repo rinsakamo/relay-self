@@ -4,7 +4,6 @@ import { createHash } from 'node:crypto'
 import { NEARBY_ENTITY_SOURCE_SCOPE, MAX_NEARBY_ENTITIES, MAX_NEARBY_ENTITY_DISTANCE } from './protocol.mjs'
 import { ordinarySpeed, terrain } from './v02_route.mjs'
 import { navigationEdge, navigationKey, planLocal } from './v02_navigation.mjs'
-import { pickupItems } from './materials_profile.mjs'
 import { protectedMob } from './entity_spatial.mjs'
 import { mobDanger } from './danger_profile.mjs'
 import { controlsReleased } from './v02_body_fence.mjs'
@@ -60,7 +59,7 @@ const driveArrived = (p, d, grant) => d.frontier
   : arrived(p, d)
 const causes = {
   BLOCKED: 'NO_ROUTE', UNKNOWN: 'TERRAIN_UNKNOWN', INTERRUPTED: 'INTERRUPTED',
-  TARGET_LOST: 'TARGET_LOST', LIMIT: 'TIME_LIMIT', NO_PROGRESS: 'NO_PROGRESS'
+  TARGET_LOST: 'TARGET_LOST', LIMIT: 'TIME_LIMIT', NO_PROGRESS: 'CONTROL_NO_PROGRESS'
 }
 const centered = p => ({ x: p.x + .5, y: p.y, z: p.z + .5 })
 function frontierScore (p, grant) {
@@ -225,20 +224,20 @@ function adaptiveLane (p,map,direction,reach,velocity,failed = null) {
 function readNearby (snapshot, base, bot) {
   const objects = snapshot.observed_objects
   const drops = new Map((objects?.level === base.level && objects.epoch === base.epoch ? objects.drops : [])
-    .filter(d => pickupItems.has(d.item)).map(d => [d.entity_id,d]))
+    .filter(d => typeof d.item === 'string' && /^[a-z][a-z0-9_]{0,47}$/.test(d.item) && !['unknown','entity','player'].includes(d.item)).map(d => [d.entity_id,d]))
   return snapshot.nearby_entities.filter(e => position(e.position) &&
     trackable(bot,e) && (e.name !== 'item' || drops.has(e.id)))
     .map(e => ({ id: e.id, kind: e.name, ...e.position, source: 'nearby', seq: base.source, born_seq:e.born_seq,
       ...(e.name === 'item' ? {drop: drops.get(e.id)} : {}) }))
 }
 
-function blockCues (bot, rows, origin, seq, source) {
+function blockCues (bot, rows, seq, source) {
   if (!Array.isArray(rows)) return []
   const known = bot.registry?.blocksByName
   // The observed block identity and position are kept intact. No interest
   // class, material preference or hidden registry instance is synthesized.
   return rows.filter(row => row && [row.x, row.y, row.z].every(Number.isSafeInteger) &&
-    row.y-origin.y <= 1 && Math.abs(row.y)<=2048 &&
+    Math.abs(row.y)<=2048 &&
     typeof row.block === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(row.block) &&
     !['air', 'cave_air', 'void_air', 'unknown'].includes(row.block) && (!known || known[row.block]))
     .map(row => ({
@@ -396,6 +395,12 @@ export function observedSteps (
   const nearYaw = (a, b) => Math.cos(a - b) >= Math.cos(0.022)
   const grid = (a, b) => a.x === b.x && a.y === b.y && a.z === b.z
 
+  // Both local planning and active flat thrust reserve this same braking
+  // footprint from the actual continuous pose. Zero input is independently
+  // checked using only the existing velocity envelope.
+  const flatReach = (p,to,velocity=bot.entity.velocity) => Math.min(overrun,
+    Math.max(braking,groundCoast(Math.hypot(velocity.x,velocity.z))+.24,centerDistance(p,to)))
+
   function guardedLane (map, p, direction, reach, run) {
     const lane = adaptiveLane(p, map, direction, reach, bot.entity.velocity,
       why => { run.path.failure = why })
@@ -474,14 +479,14 @@ export function observedSteps (
   // just the abstract pair of grid cells. At a jump the same verified
   // launch/landing strip is required and any inward alignment is checked
   // as a grounded sweep. No part of this proof sends controls.
-  function firstEdge (map,p,from,to,intentionalDrop=false) {
+  function firstEdge (map,p,from,to,intentionalDrop=false,velocity=bot.entity.velocity) {
     const leg = {...makesLeg(from,to,null,p),intentionalDrop}
     const current = {failure:null}
     let lane, band
-    const aim = t => {
+    const aim = (t, flat = false) => {
       const x=t.x+.5-p.x,z=t.z+.5-p.z,len=Math.hypot(x,z)
       const dir=len>1e-9 ? {dx:x/len,dz:z/len} : {dx:0,dz:0}
-      return adaptiveLane(p,map,dir,len,bot.entity.velocity,why=>{ current.failure=why })
+      return adaptiveLane(p,map,dir,flat?flatReach(p,t,velocity):len,velocity,why=>{ current.failure=why })
     }
     if (leg.jump || leg.drop) {
       const check = leg.drop ? checkedDrop(map,p,leg,current) : checkedJump(map,p,leg,current)
@@ -490,8 +495,8 @@ export function observedSteps (
       const registry = registryAssessment(bot,{...band,origin:from})
       if (registry !== 'CLEAR') return {status:registry,cause:registry==='UNKNOWN'?'ENTITY_UNKNOWN':'ENTITY_OCCUPIED'}
       if (centerDistance(p,from)>launchCenter || check !== 'CLEAR') lane = aim(from)
-      else lane = adaptiveLane(p,map,{dx:0,dz:0},0,bot.entity.velocity,why=>{ current.failure=why })
-    } else lane = aim(to)
+      else lane = adaptiveLane(p,map,{dx:0,dz:0},0,velocity,why=>{ current.failure=why })
+    } else lane = aim(to,true)
     if (!lane) return {status:current.failure==='TERRAIN_UNKNOWN'?'UNKNOWN':'BLOCKED',cause:current.failure}
     const registry = registryAssessment(bot,{...lane,origin:p})
     if (registry !== 'CLEAR') return {status:registry,cause:registry==='UNKNOWN'?'ENTITY_UNKNOWN':'ENTITY_OCCUPIED'}
@@ -504,7 +509,7 @@ export function observedSteps (
       cells:[...lane.cells,...band.cells.map(cell=>({cell}))]}}
   }
 
-  function plannedLeg (run,map,p,target,proveFirst=false) {
+  function plannedLeg (run,map,p,target,rejected=null) {
     const state = run.path, from = p.floored()
     // Deep descent is a *single* exact selected neighbouring edge. Never
     // let the general planner reuse this permission on a different drop.
@@ -519,7 +524,21 @@ export function observedSteps (
     }
     if (!run.destination.frontier && state.previousGoal && !grid(state.previousGoal,target)) state.visits.clear()
     state.previousGoal = {...target}
-    let unknown = null
+    let unknown = null, blocked = null
+    const proofs = new Map()
+    const velocity = bot.entity.velocity
+    const moving = Math.hypot(velocity.x,velocity.z)>.018
+    const coast = moving ? adaptiveLane(p,map,{dx:0,dz:0},0,velocity) : null
+    const canBrake = coast && registryAssessment(bot,{...coast,origin:p})==='CLEAR'
+    // An edge can be a useful route after braking even though *thrusting*
+    // towards it with current lateral velocity is not yet safe. Mark it
+    // conditional; the controller cannot issue thrust on that proof.
+    const prove = (a,b) => {
+      const current=firstEdge(map,p,a,b)
+      if(current.status==='CLEAR'||!canBrake) return current
+      const stationary=firstEdge(map,p,a,b,false,{x:0,z:0})
+      return stationary.status==='CLEAR'?{...stationary,brake:true}:current
+    }
     const result = planLocal(map,from,target,{
       avoid: state.visits,lookahead:true,
       ...(run.destination.frontier ? {score:q=>frontierScore(q,run.grant)} : {}),
@@ -533,25 +552,56 @@ export function observedSteps (
           if (clearance==='UNKNOWN') unknown='ENTITY_UNKNOWN'
           return false
         }
-        if (proveFirst && grid(a,from)) {
-          const proof = firstEdge(map,p,a,b)
+        if (grid(a,from)) {
+          // Caller just measured this exact grounded sweep as unsafe in
+          // the same observation. Exclude it from this one local query.
+          if(rejected&&grid(a,rejected.from)&&grid(b,rejected.to)) return false
+          const proof = prove(a,b)
           if (proof.status!=='CLEAR') {
             if (proof.status==='UNKNOWN') unknown=proof.cause
+            else blocked ??= proof.cause
             return false
           }
+          proofs.set(navigationKey(b),proof)
         }
         return true
       }
     })
-    if (result.status !== 'STEP' && !((run.destination.frontier || run.destination.kind === 'item') && result.status === 'ARRIVED'))
-      return {status:result.status==='ARRIVED'||unknown?'UNKNOWN':result.status,cause:unknown}
-    const to=result.status==='ARRIVED'?from:result.next, leg=makesLeg(from,to,result.following,p)
-    if (proveFirst) {
-      const proof=firstEdge(map,p,from,to)
-      if (proof.status!=='CLEAR') return proof
-      return {status:'STEP',leg,envelope:proof.envelope}
+    if (result.status !== 'STEP' && !((run.destination.frontier || run.destination.kind === 'item') && result.status === 'ARRIVED')) {
+      if (result.status==='ARRIVED'||result.status==='UNKNOWN'||unknown) return {status:'UNKNOWN',cause:unknown??'TERRAIN_UNKNOWN'}
+      return {status:result.status,cause:result.status==='NO_PROGRESS'?'PLAN_NO_PROGRESS':blocked}
     }
-    return {status:'STEP',leg}
+    const to=result.status==='ARRIVED'?from:result.next, leg=makesLeg(from,to,result.following,p)
+    const proof=proofs.get(navigationKey(to)) ?? firstEdge(map,p,from,to)
+    if (proof.status!=='CLEAR') return proof
+    return {status:'STEP',leg,envelope:proof.envelope,brake:proof.brake===true}
+  }
+
+  // Different elevation is not itself an obstruction. Where the target
+  // is currently known, check the body's standing contract in the actual
+  // arrival region. This is only an existence check, not a path grant.
+  // An unread column leaves the remote arrival unknown, not impossible;
+  // the separate first-edge proof still owns every admitted movement.
+  function arrivalFooting(p,target) {
+    if(target.y===Math.floor(p.y)) return 'CLEAR'
+    const map=terrain(bot,cell=>columns.has(cell),true)
+    const actual=target.actual
+    const radius=actual?(target.kind==='item'?.8:3):(['home','descent','item'].includes(target.kind)?0:2)
+    const centerX=actual?.x??target.x+.5,centerZ=actual?.z??target.z+.5
+    const minX=actual?Math.floor(centerX-radius):target.x-radius
+    const maxX=actual?Math.floor(centerX+radius):target.x+radius
+    const minZ=actual?Math.floor(centerZ-radius):target.z-radius
+    const maxZ=actual?Math.floor(centerZ+radius):target.z+radius
+    // For actual positions include every cell intersecting the reach disk.
+    // Do not reject a boundary arrival merely because its centre is far.
+    for(let x=minX;x<=maxX;x++) for(let z=minZ;z<=maxZ;z++) {
+      if(actual&&Math.hypot(
+        Math.max(x-centerX,centerX-x-1,0),target.y-actual.y,
+        Math.max(z-centerZ,centerZ-z-1,0))>radius+1e-9) continue
+      const cell=p.floored().offset(x-Math.floor(p.x),target.y-Math.floor(p.y),z-Math.floor(p.z))
+      if(map.standing(cell)) return 'CLEAR'
+    }
+    return map.incomplete()?'UNKNOWN':'BLOCKED'
   }
 
   function initialRoute (grant,map,destination) {
@@ -568,7 +618,10 @@ export function observedSteps (
     const run={grant,destination,path:{previousGoal:null,visits:new Set()}}
     const target=navigationTarget(run)
     if (!target) return {status:'UNKNOWN',cause:'TARGET_LOST'}
-    return plannedLeg(run,map,grant.origin,target,true)
+    if(!destination.frontier && arrivalFooting(grant.origin,target)==='BLOCKED')
+      return {status:'BLOCKED',cause:'NO_ROUTE'}
+    const first=plannedLeg(run,map,grant.origin,target)
+    return first.brake ? {status:'UNKNOWN',cause:'STANCE'} : first
   }
 
   function continuePath (run) {
@@ -664,10 +717,9 @@ export function observedSteps (
     } else if (!ground || !Number.isInteger(p.y)) return stop('INTERRUPTED')
     if (now() - state.progressed >= 1200) return stop('NO_PROGRESS')
 
-    const dx = -Math.sin(yaw), dz = -Math.cos(yaw)
     const speed = Math.hypot(v.x,v.z)
     if (ground && Number.isInteger(p.y) && driveArrived(p,run.destination.frontier ? run.destination : target,run.grant)) {
-      const safe = guardedLane(map,p,{dx,dz},groundCoast(speed),run)
+      const safe = guardedLane(map,p,{dx:0,dz:0},0,run)
       if (safe !== 'CLEAR') return stop(safe)
       // Let the current owner's watchdog remain armed until actual arrival
       // is stationary; then normal host STOP and two quiet windows still run.
@@ -690,10 +742,35 @@ export function observedSteps (
       state.leg = leg = null
     }
 
+    const brakeForReplan = () => {
+      const coast = guardedLane(map,p,{dx:0,dz:0},0,run)
+      if (coast !== 'CLEAR') return stop(coast)
+      if (!keep(null)) return
+      state.replanning = true
+      state.leg = null
+    }
+    if (state.replanning && speed > .018) return brakeForReplan()
+    state.replanning = false
     if (!leg) {
       const result = plannedLeg(run,map,p,target)
-      if (result.status !== 'STEP') return stop(result.status,result.cause)
+      if (result.status !== 'STEP') {
+        // A moving pose can make all first-edge sweeps unsafe although its
+        // actual zero-input coast is still supported. Re-evaluate once
+        // stationary; never claim an unsafe coast or renew the deadline.
+        if (speed > .018) return brakeForReplan()
+        // Retain the physical cause only if the rejected edge still fails
+        // at the settled pose. An old moving sweep is not current evidence.
+        if (result.status==='NO_PROGRESS' && state.blockedEdge &&
+            grid(p.floored(),state.blockedEdge.from)) {
+          const checked=firstEdge(map,p,state.blockedEdge.from,state.blockedEdge.to)
+          if (checked.status==='BLOCKED') return stop('BLOCKED',checked.cause)
+          if (checked.status==='UNKNOWN') return stop('UNKNOWN',checked.cause)
+        }
+        return stop(result.status,result.cause)
+      }
+      if (result.brake) return brakeForReplan()
       leg = state.leg = result.leg
+      state.blockedEdge = null
     }
     // A short step's lookahead may reveal that its landing is the next
     // jump take-off. Transfer to the same jump preparation once the actor is
@@ -763,7 +840,7 @@ export function observedSteps (
     const desired = (leg.jump || leg.drop) ? Math.atan2(leg.from.x-leg.to.x,leg.from.z-leg.to.z) : Math.atan2(-toX,-toZ)
     if (!nearYaw(yaw,desired)) {
       if (speed > .018) {
-        const safe = guardedLane(map,p,{dx,dz},groundCoast(speed),run)
+        const safe = guardedLane(map,p,{dx:0,dz:0},0,run)
         if (safe !== 'CLEAR') return stop(safe)
         keep(null)
         return
@@ -814,24 +891,30 @@ export function observedSteps (
         return stop('LIMIT','DISTANCE_LIMIT')
       }
     }
-    const safe = guardedLane(map,p,{dx:vx,dz:vz},Math.min(overrun,Math.max(braking, groundCoast(speed) + .24, dis)),run)
+    const safe = guardedLane(map,p,{dx:vx,dz:vz},flatReach(p,leg.to),run)
     if (safe !== 'CLEAR') {
       const cause = state.failure
-      // The next known leg may turn at this cell. If forward thrust would
-      // hit a barrier but the current coast is still verified, brake here
-      // and replan from actual stationary footing, rather than giving up
-      // near a corner or driving all the way up to the barrier.
-      if (leg.following && leg.following.y === leg.to.y && grid(p.floored(),leg.to) &&
-          (leg.to.x-leg.from.x !== leg.following.x-leg.to.x ||
-            leg.to.z-leg.from.z !== leg.following.z-leg.to.z) &&
-          guardedLane(map,p,{dx:vx,dz:vz},groundCoast(speed),run) === 'CLEAR') {
-        if (!keep(null)) return
-        if (speed <= .018) {
+      // At the next verified cell we can also choose another first edge
+      // when stopped. No assumed corner or speculative thrust is needed.
+      if (speed > .018) {
+        if(safe==='BLOCKED')state.blockedEdge={from:p.floored(),to:leg.to}
+        if (!grid(leg.from,leg.to) && grid(p.floored(),leg.to)) {
           state.visits.add(navigationKey(leg.from))
           if (state.visits.size > 6) state.visits.delete(state.visits.values().next().value)
-          state.leg = null
-          state.progressed = now()
         }
+        return brakeForReplan()
+      }
+      // At rest, the old leg can also have been invalidated since it was
+      // planned. Query a different physically proven edge once using
+      // this same pose/evidence, without retaining a blacklist.
+      const actual=p.floored()
+      const alternate=plannedLeg(run,map,p,target,{from:actual,to:leg.to})
+      if (alternate.status==='STEP'&&!alternate.brake&&!grid(alternate.leg.to,leg.to)) {
+        const coast=guardedLane(map,p,{dx:0,dz:0},0,run)
+        if(coast!=='CLEAR')return stop(coast)
+        if(!keep(null))return
+        state.leg=alternate.leg
+        state.blockedEdge=null
         return
       }
       return stop(safe,cause)
@@ -1021,7 +1104,7 @@ export function observedSteps (
     a.level === b.level && a.epoch === b.epoch && a.yaw === b.yaw
 
   function sameFoodDrop (entity, item) {
-    try { return pickupItems.has(item) && entity.getDroppedItem()?.name === item } catch { return false }
+    try { return typeof item === 'string' && entity.getDroppedItem()?.name === item } catch { return false }
   }
 
   function subjectObservation (cue, timestamp) {
@@ -1039,47 +1122,74 @@ export function observedSteps (
     if (candidate.walk.destination?.kind === 'home' && !equal(home(),candidate.walk.destination)) return false
     if (!ref) return true
     const d = candidate.walk.destination
-    const id = d.subject.entity_id
-    const entity = bot.entities?.[id]
-    const p = entity?.position
-    const elapsed = now() - ref.timestamp
-    if (seq < d.seq || entity !== ref.entity || incarnation(entity) !== ref.birth ||
-        ref.birth.bornAt !== d.subject.born_seq || entity.name !== d.kind ||
-        !trackable(bot,{id,kind:d.kind}) ||
-        (d.kind === 'item' && !sameFoodDrop(entity, ref.item)) || !position(p)) return false
-    // A fresh observation of the identical subject renews the intent, not an
-    // old coordinate. Never renew on a reused ID, absent fact or unknown scope.
-    const current = snapshot?.readiness?.nearby !== false && snapshot?.nearby_entities?.some(
-      e => e.id === id && e.name === d.kind && !e.protected && equal(e.position, p) &&
-        (e.born_seq === undefined || e.born_seq === ref.birth.bornAt))
-    if (current) return true
-    return seq - d.seq <= approachFrames && elapsed >= 0 && elapsed <= approachMs &&
-      [p.x,p.y,p.z].every((v,i)=>Math.floor(v)===[d.x,d.y,d.z][i])
+    // The ordinary primary may retain a lane, but never a subject which
+    // the current independent-approach predicate has withdrawn.
+    return !!currentSubject(snapshot,{...candidate,source:seq,origin:bot.entity.position},
+      {dest:d,ref}).dest
+  }
+
+  // Recognition belongs to the current observation (or a still-valid LOOK).
+  // The following geometry only determines whether an approach is suitable;
+  // it says nothing about the existence/identity of the target itself.
+  function subjectCues(snapshot, base) {
+    const nearby=readNearby(snapshot,base,bot)
+    const far=focus && sameBody(focus,base) && equal(focus.origin,base.origin) ? focus.cues : []
+    return [...nearby,...far]
+  }
+
+  function subjectCandidate(cue, base) {
+    const p=base.origin
+    const ref=subjectObservation(cue,now())
+    if (!ref) return {reason:'SUBJECT_OBSERVATION_CHANGED'}
+    if (cue.source==='look' && (!cue.approachRef ||
+        ref.birth!==cue.approachRef.birth || ref.entity!==cue.approachRef.entity ||
+        base.source-cue.seq>approachFrames || now()<cue.approachRef.timestamp ||
+        now()-cue.approachRef.timestamp>approachMs)) return {reason:'SUBJECT_OBSERVATION_EXPIRED'}
+    if (!position(cue) || Math.abs(cue.y)>2048 ||
+        Math.max(Math.abs(cue.x),Math.abs(cue.z))>29999980 ||
+        Math.hypot(cue.x-p.x,cue.y-p.y,cue.z-p.z)>(cue.source==='look'?40:16))
+      return {reason:'SUBJECT_OUT_OF_RANGE'}
+    const dest={seq:base.source,x:Math.floor(cue.x),y:Math.floor(cue.y),z:Math.floor(cue.z),
+      source:cue.source,kind:cue.kind,subject:{entity_id:cue.id,born_seq:ref.birth.bornAt}}
+    if(arrived(p,{...dest,actual:cue})) return {reason:'SUBJECT_ALREADY_REACHED'}
+    return {dest:Object.freeze(dest),ref}
   }
 
   function observedSubjects(snapshot, base) {
     const out = new Map()
     if (!approach || !destinations || typeof pulse?.steer !== 'function' || typeof bot.look !== 'function') return out
-    const p=base.origin
-    const nearby=readNearby(snapshot,base,bot)
-    const far=focus && sameBody(focus,base) && equal(focus.origin,p) ? focus.cues : []
-    for(const cue of [...nearby,...far]) {
-      if (!trackable(bot,cue) || !position(cue) ||
-          Math.floor(cue.y)-p.y>1 || Math.abs(cue.y)>2048 ||
-          Math.max(Math.abs(cue.x),Math.abs(cue.z))>29999980 ||
-          Math.hypot(cue.x-p.x,cue.y-p.y,cue.z-p.z)>(cue.source==='look'?40:16)) continue
-      const ref=subjectObservation(cue,now())
-      if (!ref) continue
-      if (cue.source==='look' && (!cue.approachRef ||
-          ref.birth!==cue.approachRef.birth || ref.entity!==cue.approachRef.entity ||
-          base.source-cue.seq>approachFrames || now()-cue.approachRef.timestamp>approachMs)) continue
-      const dest={seq:base.source,x:Math.floor(cue.x),y:Math.floor(cue.y),z:Math.floor(cue.z),
-        source:cue.source,kind:cue.kind,subject:{entity_id:cue.id,born_seq:ref.birth.bornAt}}
-      if(arrived(p,{...dest,actual:cue})) continue
-      const key=subjectKey(dest)
-      if(!out.has(key)) out.set(key,{dest:Object.freeze(dest),ref})
+    for (const cue of subjectCues(snapshot,base)) {
+      const row=subjectCandidate(cue,base)
+      if (!row.dest) continue
+      const key=subjectKey(row.dest)
+      if (!out.has(key)) out.set(key,row)
     }
     return out
+  }
+
+  // START re-binds only the selected, prior physically offered incarnation.
+  // A registry object alone is not a current observation. Distinguish a
+  // missing observation, changed identity and an ineligible approach so a
+  // physical rejection is never diagnosed as a lost subject.
+  function currentSubject(snapshot, base, selected) {
+    const {dest,ref}=selected
+    const id=dest.subject.entity_id
+    const entity=bot.entities?.[id]
+    if (!entity) return {reason:'SUBJECT_MISSING'}
+    if (entity!==ref.entity || incarnation(entity)!==ref.birth ||
+        ref.birth.bornAt!==dest.subject.born_seq || entity.name!==dest.kind)
+      return {reason:'SUBJECT_REPLACED'}
+    if (!trackable(bot,{id,kind:dest.kind}) ||
+        (dest.kind==='item' && !sameFoodDrop(entity,ref.item)))
+      return {reason:'SUBJECT_INELIGIBLE'}
+    let reason='SUBJECT_OBSERVATION_MISSING'
+    for (const cue of subjectCues(snapshot,base)) {
+      if (cue.id!==id) continue
+      const row=subjectCandidate(cue,base)
+      if (row.dest && row.ref.entity===ref.entity && row.ref.birth===ref.birth) return row
+      reason=row.reason ?? 'SUBJECT_REPLACED'
+    }
+    return {reason}
   }
 
   // A subject observation is not a movement qualification. Re-use the same
@@ -1124,7 +1234,20 @@ export function observedSteps (
     return x*d.dx+z*d.dz>Math.abs(x*d.dz-z*d.dx)/3+1e-8
   }
 
-  function choose (snapshot, base, map, excluded = null, destination = null, observation = null) {
+  // Reuse only within one synchronous current observation; never across
+  // frames or the independent START recheck. A fixed route does not depend
+  // on the primary lane's heading or the cue's sequence label.
+  function fixedFirst(base,dest,proofs) {
+    const key=JSON.stringify([dest.x,dest.y,dest.z,dest.kind,dest.source,dest.drop_height??null])
+    if(proofs?.has(key))return proofs.get(key)
+    let first
+    try { first=initialRoute(base,terrain(bot,q=>columns.has(q),true),dest) }
+    catch { first={status:'UNKNOWN',cause:'TERRAIN_UNKNOWN'} }
+    proofs?.set(key,first)
+    return first
+  }
+
+  function choose (snapshot, base, map, excluded = null, destination = null, observation = null, fixedProofs=null) {
     if (!quiet()) {
       observation?.(true)
       return null
@@ -1143,7 +1266,7 @@ export function observedSteps (
       }) : []
     const objects = snapshot?.observed_objects
     const localBlocks = destinations && objects?.level === base.level && objects.epoch === base.epoch
-      ? blockCues(bot, objects.blocks, p, base.source, 'nearby') : []
+      ? blockCues(bot, objects.blocks, base.source, 'nearby') : []
     const farBlocks = destinations && focus && sameBody(focus, base) && equal(focus.origin, p)
       ? focus.blocks : []
     const cues = destination ? [] : [...readNearby(snapshot, base, bot), ...far, ...localBlocks, ...farBlocks]
@@ -1152,6 +1275,7 @@ export function observedSteps (
     const d0 = destination ? distance(destination) : 0
     const hint=destination ? null : nearestHazardHint(snapshot)
     const ranked = []
+    fixedProofs??=new Map()
     for (const direction of directions(base.yaw)) {
       if (direction.control === excluded) continue
       const { control, dx, dz } = direction
@@ -1165,8 +1289,8 @@ export function observedSteps (
       const seen = destination ?? best
       const observed = seen ? { source: seen.source, kind: seen.kind } : null
       let dest = destination, approachRef = null
-      if (!dest && destinations && best && Math.floor(best.y)-p.y <= 1 && Math.abs(best.y)<=2048 &&
-          Math.hypot(best.x - p.x, best.z - p.z) <= (best.source === 'look' ? 40 : 16) + 1e-9 &&
+      if (!dest && destinations && best && Math.abs(best.y)<=2048 &&
+          Math.hypot(best.x - p.x, best.y - p.y, best.z - p.z) <= (best.source === 'look' ? 40 : 16) + 1e-9 &&
           Math.max(Math.abs(best.x), Math.abs(best.z)) <= 29999980) {
         const point = { seq: best.seq, x: Math.floor(best.x), y: Math.floor(best.y), z: Math.floor(best.z),
           source: best.source, kind: best.kind }
@@ -1186,6 +1310,8 @@ export function observedSteps (
         const first=subjectFirst({...base,dx,dz},dest,approachRef)
         if(first.status!=='STEP') { dest=null; approachRef=null }
         else dest={...dest,route_key:first.route_key}
+      } else if(!destination&&dest&&typeof pulse?.steer==='function'&&typeof bot.look==='function') {
+        if(fixedFirst(base,dest,fixedProofs).status!=='STEP') dest=null
       }
       const choice = { ...base, ...(lane ?? {}), dx, dz,
         walk: { control, observed, ...(dest ? { destination: dest } : {}) }, approachRef, move: null }
@@ -1203,7 +1329,9 @@ export function observedSteps (
     for (const option of ranked) {
       if (option.direct) { choice=option.choice; break }
       const grant=option.choice
-      const route=initialRoute(grant,map,grant.walk.destination ?? {frontier:true,seq:grant.source})
+      const dest=grant.walk.destination
+      const route=dest&&!dest.subject?fixedFirst(grant,dest,fixedProofs):
+        initialRoute(grant,map,dest??{frontier:true,seq:grant.source})
       if (route.status==='UNKNOWN') uncertain=true
       if (route.status!=='STEP') continue
       choice={...grant,...route.envelope,firstLeg:route.leg,
@@ -1250,9 +1378,9 @@ export function observedSteps (
   // Primary preference must not turn a bounded read failure into a physical
   // no-route claim. Each alternate uses an independent map budget and its
   // own live first-edge proof, exactly as the ordinary candidate projection.
-  function freshChoice (snapshot,s,map,onUncertain=null) {
+  function freshChoice (snapshot,s,map,onUncertain=null,fixedProofs=null) {
     let primary=null
-    try { if(!s.aquatic) primary=choose(snapshot,s,map,null,null,onUncertain) }
+    try { if(!s.aquatic) primary=choose(snapshot,s,map,null,null,onUncertain,fixedProofs) }
     catch { onUncertain?.(true) }
     if (primary) return primary
     const alt=frontierOffers(snapshot,s,null,onUncertain).values().next().value
@@ -1297,13 +1425,13 @@ export function observedSteps (
     return result
   }
 
-  function fixedOffers(snapshot, base) {
+  function fixedOffers(snapshot, base, proofs=null) {
     const out = new Map()
     if (!destinations || typeof pulse?.steer !== 'function' || typeof bot.look !== 'function' || !quiet()) return out
     const p=base.origin
     const objects=snapshot.observed_objects
     const local=objects?.level===base.level && objects.epoch===base.epoch
-      ? blockCues(bot, objects.blocks,p,base.source,'nearby') : []
+      ? blockCues(bot, objects.blocks,base.source,'nearby') : []
     const far=focus && sameBody(focus,base) && equal(focus.origin,p) ? focus.blocks : []
     const h=home()
     const cues=[...local,...far,...(h ? [{...h,kind:'home',source:'nearby'}]:[])]
@@ -1311,7 +1439,7 @@ export function observedSteps (
     // no useful/food/material ordering, and all independently rechecked.
     const unique=new Map()
     for(const cue of cues) {
-      if (!position(cue) || Math.abs(cue.y-p.y)>1 ||
+      if (!position(cue) || Math.abs(cue.y)>2048 ||
           Math.hypot(cue.x-p.x,cue.y-p.y,cue.z-p.z)>(cue.source==='look'?40:16) ||
           Math.max(Math.abs(cue.x),Math.abs(cue.z))>29999980) continue
       const dest={seq:base.source,x:Math.floor(cue.x),y:Math.floor(cue.y),z:Math.floor(cue.z),
@@ -1321,12 +1449,17 @@ export function observedSteps (
     const ordered=[...unique.values()].sort((a,b)=>
       Math.hypot(a.x-p.x,a.z-p.z)-Math.hypot(b.x-p.x,b.z-p.z)||a.x-b.x||a.y-b.y||a.z-b.z)
     const drops=descentOffers(base)
-    const bounded=ordered.filter(d=>d.kind!=='home').slice(0,7-drops.size).concat(ordered.filter(d=>d.kind==='home'))
-    for(const dest of bounded) {
-      let first
-      try { first=initialRoute(base,terrain(bot,q=>columns.has(q),true),dest) }
-      catch { continue }
-      if(first.status==='STEP') out.set(destinationKey(dest),{dest:Object.freeze(dest),first})
+    // The input observations are already bounded (nearby and LOOK).
+    // Count a slot only after its own current physical route proof.
+    const ordinaryLimit=7-drops.size
+    let qualified=0
+    for(const dest of ordered) {
+      if(dest.kind!=='home'&&qualified>=ordinaryLimit) continue
+      const first=fixedFirst(base,dest,proofs)
+      if(first.status==='STEP') {
+        out.set(destinationKey(dest),{dest:Object.freeze(dest),first})
+        if(dest.kind!=='home') qualified++
+      }
     }
     for(const [key,drop] of drops)out.set(key,drop)
     return out
@@ -1388,11 +1521,15 @@ export function observedSteps (
       return site
     }
     if (!quiet()) { if(site) invalidate(); qualify(seq,'QUIET_UNCONFIRMED'); return null }
+    const fixedProofs=new Map()
     const pinnedFirst=site?.walk.destination?.subject && equal(site.origin,s.origin)
       ? subjectFirst(site,site.walk.destination,site.approachRef) : null
+    const pinnedFixed=site?.walk.destination&&!site.walk.destination.subject&&equal(site.origin,s.origin)&&
+      typeof pulse?.steer==='function'&&typeof bot.look==='function'
+      ? fixedFirst(s,site.walk.destination,fixedProofs):null
     const pin = site && equal(site.origin,s.origin) && site.walk.destination &&
-      (!site.walk.destination.subject || pinnedFirst?.status==='STEP' &&
-        pinnedFirst.route_key===site.walk.destination.route_key)
+      (site.walk.destination.subject ? pinnedFirst?.status==='STEP' &&
+        pinnedFirst.route_key===site.walk.destination.route_key : !pinnedFixed||pinnedFixed.status==='STEP')
     // Never mutate the material primary route witness at a retained source.
     // A changed first edge is rebuilt from the current observation, with a
     // new source; a lost subject cannot veto unrelated current directions.
@@ -1407,7 +1544,7 @@ export function observedSteps (
         ...(direct?{}:{firstLeg:pinnedFirst.leg}),approachRef:site.approachRef,move:null,
         walk:{control,observed:site.walk.observed,...(direct?{}:{route_only:true}),
           destination:{...site.walk.destination,route_key:pinnedFirst.route_key}}}
-    } else next=freshChoice(snapshot,s,map,value=>{uncertain ||= value})
+    } else next=freshChoice(snapshot,s,map,value=>{uncertain ||= value},fixedProofs)
     if (!site || !next || !currentOrigin(site,s.origin) ||
         site.dx !== next.dx || site.dz !== next.dz || !sameWalk(site.walk,next.walk) ||
         (site.walk.route_only && !sameLeg(site.firstLeg,next.firstLeg))) {
@@ -1417,7 +1554,7 @@ export function observedSteps (
     if(site) {
       if(site.aquatic)site.origin=s.origin  // current qualified pose, unchanged horizontal authority
       site.approaches=site.aquatic?new Map():observedApproaches(snapshot,s)
-      site.fixed=site.aquatic?new Map():fixedOffers(snapshot,site)
+      site.fixed=site.aquatic?new Map():fixedOffers(snapshot,site,fixedProofs)
       site.frontiers=destinations && typeof pulse?.steer==='function' &&
         typeof bot.look==='function' ? frontierOffers(snapshot,site) : undefined
       qualify(seq,renewed?'REQUALIFIED':'CANDIDATE')
@@ -1426,7 +1563,7 @@ export function observedSteps (
       // physical closure for unsupported providers, an unproven map, or
       // any independently feasible fixed/subject opportunity.
       const adaptive=destinations&&typeof pulse?.steer==='function'&&typeof bot.look==='function'
-      const other=adaptive&&!s.aquatic&&(observedApproaches(snapshot,s).size||fixedOffers(snapshot,s).size)
+      const other=adaptive&&!s.aquatic&&(observedApproaches(snapshot,s).size||fixedOffers(snapshot,s,fixedProofs).size)
       qualify(seq,!adaptive||uncertain||other?'ROUTE_UNKNOWN':'NO_LANE')
     }
     return site
@@ -1525,7 +1662,7 @@ export function observedSteps (
             .map(cue => approach && trackable(bot,cue)
               ? { ...cue, approachRef: subjectObservation(cue, now()) } : cue),
             blocks: blockCues(bot, [...(Array.isArray(sample.terrain) ? sample.terrain : []), sample.front_surface],
-              s.origin, seq, 'look') } : null
+              seq, 'look') } : null
       }
       if (settled === undefined) {
         const result = checked(snapshot, seq)
@@ -1639,11 +1776,16 @@ export function observedSteps (
         selectedFirst=current.first
       } else if (selected) {
         const offered=witness.footing.walk.approaches?.find(d=>subjectKey(d)===command.destination)
-        const current=observedSubjects(snapshot,{...site,source:last}).get(command.destination)
-        if (!offered || !current || selected.ref.entity!==current.ref.entity ||
-            selected.ref.birth!==current.ref.birth || offered.kind!==current.dest.kind) return reject("SUBJECT_NO_CURRENT_MATCH")
-        dest={...current.dest,identity:true}
-        selectedGrant={...site,approachRef:current.ref}
+        if (!offered || offered.kind!==selected.dest.kind) return reject('SUBJECT_NOT_WITNESSED')
+        const current=currentSubject(snapshot,{...body,source:last},selected)
+        if (!current.dest) return reject(current.reason)
+        // A new coherent coordinate is not enough on its own: explicitly
+        // prove the current first edge before granting this exact subject.
+        const first=subjectFirst({...site,origin:body.origin},current.dest,current.ref)
+        if(first.status!=='STEP') return reject(first.status==='BLOCKED'?'ROUTE_BLOCKED':first.status==='UNKNOWN'?'ROUTE_UNKNOWN':'ROUTE_UNCONFIRMED')
+        dest={...current.dest,route_key:first.route_key,identity:true}
+        selectedGrant={...site,origin:body.origin,approachRef:current.ref}
+        selectedFirst=first
       } else if (typeof command.destination==='string' && command.destination.startsWith('subject:')) return reject('SUBJECT_NOT_OFFERED')
       if (dest?.kind==='descent' && (!fixed || command.destination!==destinationKey(dest)))return reject('FIXED_NO_CURRENT_MATCH')
       if (dest?.kind === 'home' && !equal(home(),dest)) return reject('HOME_UNCONFIRMED')

@@ -201,6 +201,10 @@ def test_farm_cycle_normal_runtime(tmp_path, monkeypatch, mode):
                 "OBSERVED_FARM_HAND",
                 "OBSERVED_SOW",
             ]
+            from relay_v02.observed_effects import measured_effect
+            for row in (rows[0], rows[2]):
+                proof = measured_effect(row["operation"], row["target"], row["native_evidence"], row["request_id"])
+                assert proof is not None and 9 <= proof["source_slot"] <= 35 and 36 <= proof["hand_slot"] <= 44
             assert child.stage == "planted" and not any(
                 r["reason"] == "OBSERVED_HARVEST" for r in rows
             )

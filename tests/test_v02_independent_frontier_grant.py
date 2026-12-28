@@ -83,7 +83,7 @@ def test_actual_runtime_uses_a_new_direct_grant_after_same_subject_arrival(tmp_p
             cap = execution.capability
             first, = events(session, "RUN_ENDED")
             assert first["goal_id"] == APPROACH_GOAL and first["reason"] == "DESTINATION_ARRIVED"
-            assert cap.exploration._approached == {ApproachSubject(37, 2)}
+            assert set(cap.exploration._approached) == {ApproachSubject(37, 2)}
             assert len(backend.decisions) == 1
             offered = {row["goal_id"]: row for row in backend.decisions[0]["options"].values()
                        if row != "DEFER"}
@@ -147,7 +147,7 @@ def test_actual_runtime_uses_a_new_direct_grant_after_same_subject_arrival(tmp_p
             )
             assert second["native_evidence"]["progress_blocks"] == pytest.approx(15.5)
             assert len(backend.decisions) == 2
-            assert cap.exploration._approached == {ApproachSubject(37, 2)}
+            assert set(cap.exploration._approached) == {ApproachSubject(37, 2)}
             assert child.sent == ["start", "stop", "start", "stop"]
             assert len(rows(journal.path)) == 2
             assert journal_runs(journal.path, child) == {first["run_id"], second["run_id"]}

@@ -97,3 +97,19 @@ def test_chest_is_exact_ground_placement_with_carried_count_readback():
     assert State("Inventory", 2, "chest") in tuple(creation_states(before_snapshot))
     assert creation_binding(before, "PLACE", cell.target) is not None
     assert creation_effect_evidence("PLACE", cell.target, before, after) is not None
+
+def test_repair_cache_retirement_can_only_forget_observed_placement():
+    frame = current()
+    home = frame.current_home
+    tracker = HomeMaintenance()
+    cells = [(x, y, z) for x in range(-2,3) for y in range(64,67) for z in range(-1,4)]
+    targets = [f"{LEVEL}@1:{x}:{y}:{z}" for x,y,z in cells]
+    for seq, target in enumerate(targets[:65], 10):
+        tracker.completed(replace(frame, sequence=seq, percepts=(State("PlaceCell",1,target),)),
+                          1, home, SCOPE, target)
+    assert len(tracker._placements) == 64
+    empty = replace(frame, percepts=tuple(State("PlaceCell",0,t) for t in (targets[0],targets[64],targets[65])))
+    assert tracker.observe(empty, 1, home, SCOPE, (targets[0],targets[64],targets[65]))
+    assert tracker.targets == (targets[64],)
+    tracker.observe(empty, 2, home, SCOPE, (targets[64],))
+    assert not tracker.targets

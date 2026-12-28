@@ -361,3 +361,34 @@ def test_aged_admitted_look_still_rejects_later_hard_loss(tmp_path, ending):
             await asyncio.wait_for(worker, 2)
 
     asyncio.run(scenario())
+
+
+def test_generic_look_block_reaches_ordinary_question(tmp_path):
+    class GenericRegion(RegionWorld):
+        def publish(self, *, probe=None, look=None):
+            if look is not None and look.witness is not None:
+                look = replace(look, terrain=(LookTerrain("block", 0, 65, -7, "furnace"),))
+            return super().publish(probe=probe, look=look)
+
+    async def scenario():
+        root = tmp_path / "generic"
+        create(root, "観測をもとに考える。", [])
+        world = GenericRegion(20, 0)
+        world.walk = world.source = None
+        backend = QuestionBackend()
+        stop, worker, session = await started(root, backend, world, explore_regions=True)
+        try:
+            await until(lambda: len(events(session, "RUN_ENDED")) >= 2)
+            assert events(session, "RUN_ENDED")[-1]["reason"] in ("QUESTION_REGISTERED", "QUESTION_HISTORICAL")
+            [request] = backend.requests
+            assert json.loads(request["messages"][1]["content"])["goal"]["observed_look"]["subject"] == {
+                "kind": "block", "block": "furnace",
+            }
+            for _ in range(8):
+                await quiet_one(session, world)
+            assert len(backend.requests) == 1
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
+    asyncio.run(scenario())

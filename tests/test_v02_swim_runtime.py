@@ -69,6 +69,8 @@ class WaterChild(ScriptedChild):
         else:
             self.water.update(submerged=False,escape=None)
             self.escape_y=65.5
+        if "escape_status" in self.water:
+            self.water["escape_status"] = "INAPPLICABLE"
         self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","applied",None,
                                                    authority_released=None if self.water_mode=="applied-no-release" else True))
 
@@ -109,3 +111,107 @@ def test_water_escape_observed_actor_and_wal(tmp_path,monkeypatch,mode):
             stop.set()
             await asyncio.wait_for(worker,3)
     asyncio.run(case())
+
+
+@pytest.mark.parametrize("initial", ["no-effect", "no-route", "unreleased"])
+def test_water_escape_requires_positive_requalification_at_same_pose(tmp_path, monkeypatch, initial):
+    async def case():
+        root = tmp_path / "self"
+        journal = EffectJournal.create(root / "world.sqlite3", create(root, "安全に呼吸する。", []))
+        child = WaterChild(journal, initial)
+        child.oxygen = 0
+        child.water["escape_status"] = "OBSTRUCTED" if initial == "no-route" else "CLEAR"
+
+        async def launch(*args, **kwargs):
+            return child
+
+        monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+        body = LiveBody(SETTINGS, journal=journal, operations=frozenset({"MOVE"}))
+        stop, worker, session = await started(root, MockBackend(), body)
+
+        async def observe(n=1):
+            for _ in range(n):
+                child.emit("move")
+                await session.perception.wait_through(child.seq)
+
+        def ends():
+            return [row for row in events(session, "RUN_ENDED")
+                    if row.get("goal_id") == "reflex:breathing"]
+
+        try:
+            if initial != "no-route":
+                await until(lambda: len(ends()) == 1)
+            else:
+                await observe(6)
+            initial_count = int(initial != "no-route")
+            assert len(child.sent) == initial_count
+            child.water.update(escape=None, escape_status="UNKNOWN")
+            await observe(5)
+            assert session.perception.get("WaterEscapeStatus").state.value == 2
+            child.water.update(escape="surface", escape_status="CLEAR")
+            await observe(5)
+            if initial == "no-route":
+                await until(lambda: len(ends()) == 1)
+                assert ends()[0]["reason"] == "OBSERVED_BREATHABLE_ESCAPE"
+            else:
+                assert len(child.sent) == initial_count
+                child.water.update(escape=None, escape_status="OBSTRUCTED")
+                await observe(5)
+                child.water_mode = "surface"
+                child.water.update(escape="surface", escape_status="CLEAR")
+                await observe()
+                if initial == "unreleased":
+                    await observe(5)
+                    assert len(child.sent) == 1 and not journal.ready()
+                else:
+                    await until(lambda: len(ends()) == 2)
+                    assert ends()[-1]["reason"] == "OBSERVED_BREATHABLE_ESCAPE"
+                    assert journal.ready()
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
+    asyncio.run(case())
+
+
+def test_water_reflex_actor_scope_and_availability():
+    from types import SimpleNamespace
+
+    from relay_v02.perception import State
+    from relay_v02.reflex import Reflex
+
+    p = SimpleNamespace(body_available=True, body_epoch=1, self_id="self", session_id="s")
+    ready = True
+    action = SimpleNamespace(
+        capability=SimpleNamespace(operations={"SWIM"}, perception=p),
+        world=SimpleNamespace(confirmed_available=lambda *_: ready),
+    )
+    reflex = Reflex(action, None, asyncio.Event())
+    offered = []
+    reflex._offer = lambda _, skill: offered.append(skill.target)
+
+    def frame(oxygen):
+        return SimpleNamespace(percepts=tuple(State(k, v) for k, v in {
+            "BodyInWater": 1, "BodySubmerged": 1, "BodyOxygen": oxygen,
+            "WaterEscape": 1, "WaterEscapeStatus": 1,
+            "PositionX": 0, "PositionY": 64, "PositionZ": 0,
+        }.items()))
+
+    first = p.body_frame = frame(10)
+    reflex.observe_water(first)
+    for oxygen in range(9, -1, -1):
+        p.body_frame = frame(oxygen)
+        reflex.observe_water(p.body_frame)
+    assert len(offered) == 1  # Oxygen loss alone is not a new physical grant.
+    ready = False
+    reflex.observe_water(p.body_frame)
+    assert len(offered) == 1
+    ready = True
+    reflex.observe_water(p.body_frame)
+    assert len(offered) == 2
+    p.body_epoch += 1
+    p.body_frame = frame(0)
+    reflex.observe_water(first)  # Old body frame cannot offer the new action.
+    assert len(offered) == 2
+    reflex.observe_water(p.body_frame)
+    assert len(offered) == 3

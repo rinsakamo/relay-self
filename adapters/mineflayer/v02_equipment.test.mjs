@@ -250,12 +250,12 @@ test('equipment preflight remains unissued but a failed later readback is dispat
  }
 })
 
-test('common armor effects choose exact upgrade and equip all four roles with real window updates', async () => {
+test('common armor effects honor explicitly selected gear item and slot across all four roles', async () => {
   const f=fixture({generic:true,head:'leather_helmet',worn:{6:'iron_chestplate'},
     carried:{9:'diamond_boots',10:'golden_helmet',11:'netherite_chestplate',12:'chainmail_leggings'}})
   assert.equal(parseArgs(['--port','25579','--version','1.21.8','--equipment','armor']).equipment,true)
-  const perform=async (req,op)=>{
-    const c=effect(req,op)
+  const perform=async (req,op,target)=>{
+    const c={...effect(req,op),target}
     await f.provider.perform(c,witness(c,f.provider),()=>true)
     assert.equal(f.provider.read().proof,c.action_id)
   }
@@ -263,16 +263,16 @@ test('common armor effects choose exact upgrade and equip all four roles with re
   const old=effect('old','equip_head')
   await assert.rejects(f.provider.perform(old,witness(old,f.provider),()=>true),/unavailable_equipment_transfer/)
   assert.deepEqual(f.writes,[])
-  await perform('offChest','unequip_armor')
-  await perform('chest','equip_armor')
-  await perform('boots','equip_armor')
-  await perform('legs','equip_armor')
-  await perform('offHead','unequip_armor')
-  await perform('helmet','equip_armor')
+  await perform('offChest','unequip_armor','armor:chest:iron_chestplate:13')
+  await perform('chest','equip_armor','armor:chest:netherite_chestplate:11')
+  await perform('boots','equip_armor','armor:feet:diamond_boots:9')
+  await perform('legs','equip_armor','armor:legs:chainmail_leggings:12')
+  await perform('offHead','unequip_armor','armor:head:leather_helmet:9')
+  await perform('helmet','equip_armor','armor:head:golden_helmet:10')
   assert.deepEqual(f.bot.inventory.slots.slice(5,9).map(i=>i?.name),
     ['golden_helmet','netherite_chestplate','chainmail_leggings','diamond_boots'])
   assert.deepEqual(f.writes,[6,13,11,6,9,8,12,7,5,9,10,5])
-  const no=effect('no','unequip_armor')
+  const no={...effect('no','unequip_armor'),target:'armor:head:diamond_helmet:10'}
   await assert.rejects(f.provider.perform(no,witness(no,f.provider),()=>true),/unavailable_equipment/)
   assert.equal(f.writes.length,12)
 })

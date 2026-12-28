@@ -20,7 +20,7 @@ def test_extended_profile_is_explicit():
     assert cfg.argv("bridge.mjs")[-2:] == ("--menu","extended")
 
 
-def sample(stock, operation, item, count=4, owned=False):
+def sample(stock, operation, item, count=4, owned=False, required_quantities=None):
     p = Perception("self", "session")
     target = f"{operation.lower()}:1:2:7:5:28:{IDS[item]}:{count}:{item}"
     frame = Frame("self","session",1,1, (
@@ -30,7 +30,8 @@ def sample(stock, operation, item, count=4, owned=False):
         *(State("MenuStock",n,k) for k,n in stock.items()),
     ))
     assert p.receive(frame)
-    return bool(current_menu_targets(p,operation,food_items={"apple","bread"},material_items={"cobblestone","oak_log"}))
+    return bool(current_menu_targets(p,operation,food_items={"apple","bread"},material_items={"cobblestone","oak_log"},
+                                     required_quantities=required_quantities))
 
 
 def test_extended_stock_requires_need_and_protects_vital_stock():
@@ -106,3 +107,12 @@ def test_loaded_wooden_pickaxe_requires_five_materials_and_same_planks():
     other[2]["id"] = 20
     assert not proof_valid(proof | {"recipe":recipe | {"inputs":other}},after,IDS | {"spruce_planks":20})
     assert not sample({"wooden_pickaxe":3},"DEPOSIT","wooden_pickaxe")
+
+
+def test_storage_respects_current_explicit_quantities_without_changing_ownership():
+    need = {"cobblestone": 100}
+    assert not sample({"cobblestone": 102}, "DEPOSIT", "cobblestone", owned=True, required_quantities=need)
+    assert sample({"cobblestone": 104}, "DEPOSIT", "cobblestone", owned=True, required_quantities=need)
+    assert not sample({"cobblestone": 104}, "DEPOSIT", "cobblestone", required_quantities=need)
+    assert not sample({"apple": 0, "bread": 12}, "DEPOSIT", "bread", owned=True, required_quantities={"bread":9})
+    assert sample({"apple": 0, "bread": 12}, "DEPOSIT", "bread", owned=True, required_quantities={"bread":8})

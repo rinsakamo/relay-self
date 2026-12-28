@@ -542,10 +542,13 @@ class MineflayerWaterState:
     in_water: bool | None
     grounded: bool | None
     escape: str | None
+    escape_status: str | None = None
 
     def __post_init__(self):
         if (any(v is not None and type(v) is not bool for v in (self.submerged,self.in_water,self.grounded))
                 or self.escape not in (None,"surface","shore")
+                or self.escape_status not in (None,"CLEAR","UNKNOWN","STANCE","UNQUALIFIED","OBSTRUCTED","BOUNDED","INAPPLICABLE")
+                or self.escape_status is not None and ((self.escape is not None) != (self.escape_status == "CLEAR"))
                 or self.escape == "surface" and (self.submerged is not True or self.in_water is not True)
                 or self.escape == "shore" and (self.submerged is not False or self.in_water is not True)):
             raise MineflayerAdapterProtocolError("invalid aquatic MOVE observation")
@@ -1830,14 +1833,14 @@ def encode_agro(action_id: str, *, witness: str, cancel: bool = False, target: s
     )
 
 
-def encode_drop(action_id: str, *, witness: str, cancel: bool = False) -> str:
+def encode_drop(action_id: str, *, witness: str, cancel: bool = False, target=None) -> str:
     _require_probe_request_id(action_id)
     _require_probe_request_id(witness)
     if type(cancel) is not bool or not witness.endswith(":before") or action_id != witness[:-7] + ":" + DROP_EFFECT:
         raise MineflayerAdapterProtocolError("invalid DROP effect binding")
     base = dict(action_id=action_id, witness=witness)
     return _encode_command(
-        dict(base, type="cancel_drop") if cancel else dict(base, type="effect", effect=DROP_EFFECT)
+        dict(base, type="cancel_drop") if cancel else dict(base, type="effect", effect=DROP_EFFECT, **({"target": target} if target is not None else {}))
     )
 
 
@@ -1906,8 +1909,10 @@ def encode_swim_effect(action_id: str, witness: str, target: str) -> str:
 
 def _decode_water_state(value):
     row=_require_mapping("water_state",value)
-    _require_exact_keys("water_state",row,{"submerged","in_water","grounded","escape"})
-    return MineflayerWaterState(row["submerged"],row["in_water"],row["grounded"],row["escape"])
+    _require_exact_keys("water_state",row,{"submerged","in_water","grounded","escape"}
+                        | ({"escape_status"} if "escape_status" in row else set()))
+    return MineflayerWaterState(row["submerged"],row["in_water"],row["grounded"],row["escape"],
+                               row.get("escape_status"))
 
 
 def encode_sleep_effect(action_id: str, effect: str, *, witness: str, bed=None) -> str:
@@ -1938,14 +1943,14 @@ def encode_chat_reply(request_id: str, input_seq: int, text: str, expires_at: in
     ))
 
 
-def encode_equipment(action_id: str, effect: str, witness: str) -> str:
+def encode_equipment(action_id: str, effect: str, witness: str, *, target=None) -> str:
     _require_probe_request_id(witness)
     if (
         effect not in EQUIPMENT_WIRE_EFFECTS or not witness.endswith(":before")
         or action_id != witness[:-7] + ":" + effect
     ):
         raise MineflayerAdapterProtocolError("invalid equipment effect binding")
-    return _encode_command(dict(type="effect", action_id=action_id, effect=effect, witness=witness))
+    return _encode_command(dict(type="effect", action_id=action_id, effect=effect, witness=witness, **({"target": target} if target is not None else {})))
 
 
 def encode_cancel_equipment(action_id: str, *, witness: str) -> str:
@@ -1984,10 +1989,10 @@ def encode_creation(action_id: str, effect: str, witness: str, target: str | Non
         raise MineflayerAdapterProtocolError("invalid creation effect binding")
     command = dict(type="effect", action_id=action_id, effect=effect, witness=witness)
     if target is not None:
-        from relay_v02.creation import PLACE_PRODUCTS, RECIPES
+        from relay_v02.creation import INVENTORY_RECIPES, PLACE_PRODUCTS
 
         if type(target) is not str or (
-            target not in RECIPES if effect == CREATION_EFFECT["CRAFT"] else
+            target not in INVENTORY_RECIPES if effect == CREATION_EFFECT["CRAFT"] else
             not re.fullmatch(r"[a-z0-9_.:/-]{1,128}@[1-9][0-9]{0,15}:-?[0-9]{1,9}:-?[0-9]{1,5}:-?[0-9]{1,9}(#[a-z0-9_]+)?", target)
             or "#" in target and target.rpartition("#")[2] not in PLACE_PRODUCTS
         ):
@@ -2306,7 +2311,7 @@ def _decode_agro(value, *, nested=False):
     try:
         def hand_plan(raw):
             plan = dict(_require_mapping("hand transfer", raw))
-            _require_exact_keys("hand transfer", plan, {"cell", "source", "hand", "item", "count", "carried", "carried_count"})
+            _require_exact_keys("hand transfer", plan, {"cell", "source", "hand", "item", "count", "carried", "carried_count"} | (plan.keys() & {"generic", "damage", "carried_damage"}))
             plan["cell"] = tuple(_require_list("hand cell", plan["cell"]))
             return HandTransfer(**plan)
         if row.get("tool") is not None:
@@ -2341,14 +2346,14 @@ def _decode_drop(value):
     if value is None:
         return None
     row = _require_mapping("DROP view", value)
-    _require_exact_keys("DROP view", row, {"level", "epoch", "slot", "readback"})
+    _require_exact_keys("DROP view", row, {"level", "epoch", "slot", "readback"} | (row.keys() & {"offers"}))
     proof = row["readback"]
     try:
         if proof is not None:
             proof = _require_mapping("DROP readback", proof)
-            _require_exact_keys("DROP readback", proof, {"witness", "slot", "entity_id", "born_seq"})
+            _require_exact_keys("DROP readback", proof, {"witness", "slot", "entity_id", "born_seq"} | (proof.keys() & {"item", "count"}))
             proof = DropReadback(**proof)
-        return DropView(row["level"], row["epoch"], row["slot"], proof)
+        return DropView(row["level"], row["epoch"], row["slot"], proof, tuple(row["offers"]) if "offers" in row else None)
     except (ValueError, TypeError) as exc:
         raise MineflayerAdapterProtocolError("invalid DROP observation") from exc
 
@@ -2387,7 +2392,9 @@ def _decode_creation(value: object, mode: str) -> CreationView | None:
         proof = None
         if fields["readback"] is not None:
             row = dict(_require_mapping("creation readback", fields["readback"]))
-            _require_exact_keys("creation readback", row, {"witness", "effect", "logs", "planks", "cell"} | ({"recipe"} if "recipe" in row else set()))
+            _require_exact_keys("creation readback", row, {"witness", "effect", "logs", "planks", "cell"} | (row.keys() & {"recipe", "quantities"}))
+            if "quantities" in row:
+                row["quantities"] = tuple(_require_list("creation quantities", row["quantities"]))
             row["cell"] = parse_cell(row["cell"])
             proof = CreateReadback(**row)
         enabled = CREATION_MODES[mode]

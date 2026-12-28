@@ -319,9 +319,11 @@ test('focused terrain confirms sparse rise, descent, opening, water edge and obj
   const rows = scene.observer.focus({ ...scene.bot.entity, level: 'fixture', epoch: 1 })
   assert.ok(scene.touches.size <= 64)
   assert.deepEqual(new Set(rows.map(row => row.kind)), new Set([
-    'rise', 'descent', 'drop_opening', 'water_edge', 'chest', 'tree_part'
+    'rise', 'descent', 'drop_opening', 'water_edge', 'block'
   ]))
   assert.equal(rows.find(row => row.kind === 'drop_opening').block, 'air')
+  assert.ok(rows.some(row => row.block === 'oak_log'))
+  assert.ok(rows.some(row => row.block === 'chest'))
 })
 
 test('focus only reports loaded positive cells with correct scope, band and cone', () => {
@@ -335,7 +337,7 @@ test('focus only reports loaded positive cells with correct scope, band and cone
   assert.deepEqual(scene.observer.focus({ ...mark, epoch: 2 }), [])
   assert.equal(checks, 0)
   assert.deepEqual(scene.observer.focus(mark), [
-    { kind: 'unclassified_block', block: 'stone_bricks', x: 0, y: 64, z: -6 }
+    { kind: 'rise', block: 'stone_bricks', x: 0, y: 64, z: -6 }
   ])
   assert.ok(checks <= 128) // fixture also checks each actual blockAt consults a loaded column
 })
@@ -410,4 +412,17 @@ test('deliberate LOOK retains the exact visible nonlegacy gaze block', () => {
   const view = o.read()
   assert.deepEqual(view.gaze,{bearing:'front',block:{x:0,y:65,z:-3,block:'furnace'}})
   assert.ok(view.blocks.some(b => b.block === 'furnace'))
+})
+
+test('focus observes distinct arbitrary manufactured blocks with no preferred object class', () => {
+  const scene = scenario(p => {
+    if (p.y !== 65) return null
+    if (p.x === 0 && p.z === -6) return { name: 'furnace', shapes: solid }
+    if (p.x === 0 && p.z === -9) return { name: 'crafting_table', shapes: solid }
+    return null
+  })
+  const mark = { ...scene.bot.entity, level: 'fixture', epoch: 1 }
+  assert.deepEqual(scene.observer.focus(mark).map(row => [row.kind, row.block]), [
+    ['block', 'furnace'], ['block', 'crafting_table']
+  ])
 })

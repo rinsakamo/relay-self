@@ -58,12 +58,28 @@ class WorkingWorld:
         self._learning: dict[Cell, tuple[ObservedBlock, Cell]] = {}
         self._expected: dict[Cell, tuple[ObservedBlock, int]] = {}
         self._emitted: dict[tuple[Cell, str], int] = {}
+        self._recent: dict[Cell, None] = {}
 
     def _reset(self):
         self._scope = None
         self._learning.clear()
         self._expected.clear()
         self._emitted.clear()
+        self._recent.clear()
+
+    def _retire(self, cell):
+        self._recent.pop(cell, None)
+        self._learning.pop(cell, None)
+        self._expected.pop(cell, None)
+        for key in tuple(self._emitted):
+            if key[0] == cell:
+                del self._emitted[key]
+
+    def _touch(self, cell, current):
+        if cell not in self._recent and len(self._recent) >= _MAX_SITES:
+            self._retire(next(key for key in self._recent if key not in current))
+        self._recent.pop(cell, None)
+        self._recent[cell] = None
 
     def observe(self, frame: Frame, body_epoch: int) -> WorldMismatch | None:
         identity = frame.self_id, frame.session_id, body_epoch
@@ -87,26 +103,42 @@ class WorkingWorld:
             self._scope = scope
         vantage = _vantage(frame)
         found = None
+        current = {block.key[:3] for block in objects.blocks}
         for block in objects.blocks:
             cell = block.key[:3]
             known = self._expected.get(cell)
             if known is None:
                 if vantage is None:
                     continue
+                self._touch(cell, current)
                 prior = self._learning.get(cell)
                 if prior is not None and prior[0] == block and prior[1] != vantage:
                     self._expected[cell] = (block, frame.sequence)
                     del self._learning[cell]
-                elif prior is not None or len(self._learning) + len(self._expected) < _MAX_SITES:
+                else:
                     # Repeated sightings at the same position are one witness.
                     self._learning[cell] = (block, vantage)
                 continue
+            self._touch(cell, current)
             expected, sequence = known
             mismatch_key = (cell, block.block)
-            if (
-                found is None and expected != block
-                and mismatch_key not in self._emitted and len(self._emitted) < _MAX_MISMATCHES
-            ):
+            if found is None and expected != block and mismatch_key not in self._emitted:
+                if len(self._emitted) >= _MAX_MISMATCHES:
+                    # A contradiction is tied to retained expectation evidence.
+                    # Retire the oldest non-current site as one unit; never
+                    # drop a suppression record and re-emit the same mismatch.
+                    other = next((key for key in self._recent if key not in current
+                                  and any(k[0] == key for k in self._emitted)), None)
+                    if other is None:
+                        # No older unrelated site can be retired. The present
+                        # expectation is now uncertain, requiring two fresh,
+                        # independent sightings to establish a replacement.
+                        self._retire(cell)
+                        if vantage is not None:
+                            self._touch(cell, current)
+                            self._learning[cell] = (block, vantage)
+                        continue
+                    self._retire(other)
                 self._emitted[mismatch_key] = frame.sequence
                 found = WorldMismatch(scope, expected, block, sequence, frame.sequence)
         return found

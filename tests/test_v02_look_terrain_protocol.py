@@ -109,3 +109,21 @@ def test_ordinary_object_observation_without_look_sample_is_unmodified(look):
     assert decoded.snapshot.look_focus is None
     [chest] = decoded.snapshot.observed_objects.blocks
     assert chest.key == (1, 64, 0, "chest")
+
+def test_generic_block_cells_share_shape_kind_but_remain_distinct():
+    frame, sample = terrain_frame()
+    row = sample["terrain"][0]
+    row.update(kind="block", block="furnace")
+    sample["terrain"].append(row | {"block": "crafting_table", "z": row["z"] - 1})
+    view = _decode(frame)
+    assert [r.block for r in view.terrain] == ["furnace", "crafting_table"]
+    sample["terrain"][1] = sample["terrain"][1] | {"block": "furnace"}
+    with pytest.raises(MineflayerAdapterProtocolError):
+        _decode(frame)
+
+@pytest.mark.parametrize("block", [[], {}])
+def test_generic_block_malformed_name_is_protocol_rejection(block):
+    frame, sample = terrain_frame()
+    sample["terrain"][0].update(kind="block", block=block)
+    with pytest.raises(MineflayerAdapterProtocolError):
+        _decode(frame)

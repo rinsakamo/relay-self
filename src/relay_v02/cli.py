@@ -215,7 +215,8 @@ def active(session):
 
     session.individual.continuity.subscribe(report)
     p = session.perception
-    budget = {"cognition_budgets": asdict(session.budgets)} if session.budgets else {}
+    budget = {"cognition_budgets": {key: value for key, value in asdict(session.budgets).items()
+                                      if value is not None}} if session.budgets else {}
     print(
         json.dumps(
             dict(
@@ -330,7 +331,7 @@ async def launch(
                         stop,
                         on_active,
                         interval=interval,
-                        timeout=30 if profile_preparation else 10,
+                        timeout=60 if profile_preparation else 10,
                         profile_preparation=profile_preparation,
                         budget_targets=budget_targets,
                         backup_options=backup_options,
