@@ -8,15 +8,27 @@ periodic L1 trigger. It does not certify an actual Paper world.
   submerged/grounded state and checked escape opportunity. An internal SWIM
   shares the displayed MOVE skill and extended physical journal with the
   existing observed-steps adapter. Low known oxygen enables the ordinary
-  same-body Reflex to attempt a visible source-water ascent (at most six
-  above-head cells); in breathable shallow water a directly qualified dry
-  shore exit may be attempted. World Body rechecks voxel sweep, entity
-  clearance, exact current actor, controls and available support; it uses
-  one bounded operation. Unknown air, blocked/flowing/unqualified fluid or
-  unknown authority may close the opportunity, not imply safe travel.
+  same-body Reflex to request a source-water ascent at oxygen <= 10. A
+  confirmed surface may be reached within one operation, but a full route
+  to air is not required to begin a positively observed bounded ascent
+  segment. If straight up is obstructed, a checked lateral segment toward
+  a nearby positively qualified upward column can be used. Failed local
+  upward sweeps retain a witnessed obstruction even when the center-column
+  scan is bounded. A known stable full-cube bottom covering the entire
+  horizontal sweep can support a lateral segment: it is separate from
+  occupied body volume. Unknown, partial, unstable or unsafe support never
+  waives downward clearance. A safe known prefix is not a proof of what
+  lies beyond it. In breathable shallow water
+  a directly qualified dry shore exit may be attempted. World Body rechecks
+  voxel sweep, entity clearance, exact current actor, controls and available
+  support; it releases each bounded operation before fresh qualification.
+  Unknown immediate clearance, flowing/unqualified fluid or unknown
+  authority may close the opportunity, not imply safe travel.
   Native completion alone does not establish arrival; fresh post-observation
   verifies actual head air or dry grounded exit, with control release. A
-  confirmed released but unverified effect remains UNKNOWN; uncertain
+  segment ending while submerged, even with measured progress and confirmed
+  release, is not a successful breathing escape. A released but unverified
+  effect remains UNKNOWN; uncertain
   authority remains HOLD. There is no general open-water route search,
   current navigation, diving, or guaranteed rescue from an already busy body.
 * **Food:** reserve motives use classification and current complete quantities

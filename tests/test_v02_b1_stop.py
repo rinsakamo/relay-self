@@ -229,3 +229,121 @@ def test_cancel_pick_holds_the_shared_slot_and_does_not_start_child_action(root)
             await asyncio.wait_for(worker, 3)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("proof", ["positive", "negative", "missing", "cancelled"])
+def test_death_reader_fault_drains_one_stop_proof_before_runtime_error(root, proof):
+    from relay_v02.perception import Frame, State
+
+    class FaultyBody(SurvivalWorld):
+        async def observe(self):
+            row = await super().observe()
+            if row is None:
+                raise ConnectionError("independent reader fault")
+            return row
+
+    async def scenario():
+        backend, body = ControlledBackend(), FaultyBody(health=20)
+        _, worker, session = await started(root, backend, body, confirmation=0.25)
+        cog = session.execution.cognition
+        await until(lambda: len(backend.requests) == 1)
+        first = backend.requests[0]
+
+        # Body death cancels the old answer wait, and a subsequent receive
+        # fault cancels the execution worker while its proof is still pending.
+        body.sequence += 1
+        body.frames.put_nowait(Frame(*body.identity, body.sequence, 1,
+                                     (State("BodyHealth", 0),), body_change="DIED"))
+        await asyncio.wait_for(first.stop_requested.wait(), 1)
+        body.frames.put_nowait(None)
+        await until(lambda: any(t.get_name() == "execution" and t.cancelling()
+                                for t in asyncio.all_tasks()))
+        assert cog.slot.locked() and cog.latest["status"] == "STOPPING" and not cog._reusable
+        assert not worker.done() and backend.connected
+        assert first.stop_calls == len(backend.requests) == 1
+        first.reply.set_result("A")
+        if proof == "positive":
+            first.proof.set_result(True)
+        elif proof == "negative":
+            first.proof.set_result(False)
+        elif proof == "cancelled":
+            first.proof.cancel()
+
+        expected = ("CANCELLED" if proof == "positive" else "STOP_UNKNOWN")
+        exceptions = (ConnectionError,) if proof == "positive" else (ConnectionError, BackendStopUnknown)
+        with pytest.RaisesGroup(*exceptions, flatten_subgroups=True):
+            await asyncio.wait_for(worker, 3)
+        assert cog.latest["status"] == expected
+        assert cog._reusable is (proof == "positive")
+        assert cog.phase == ("IDLE" if proof == "positive" else "STOP_UNKNOWN")
+        assert first.stop_calls == len(backend.requests) == 1
+        assert not events(session, "SELECTED")
+        assert not backend.connected and not body.connected
+        if not first.proof.done():
+            first.proof.cancel()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("terminal", ["matched", "missing", "busy"])
+def test_reader_fault_retains_real_completion_handle_until_stop_result(root, terminal):
+    """The actual llama request lifecycle runs against a local HTTP fixture."""
+    from threading import Event
+
+    from relay_v02.perception import Frame, State
+    from test_v02_b1_llama_profile import FakeLlama
+
+    class FaultyBody(SurvivalWorld):
+        async def observe(self):
+            row = await super().observe()
+            if row is None:
+                raise ConnectionError("independent reader fault")
+            return row
+
+    class DelayedLlama(FakeLlama):
+        def __init__(self):
+            super().__init__()
+            self.posting, self.release = Event(), Event()
+            self.posts = 0
+
+        def _http(self, path, payload=None):
+            if path == "/v1/chat/completions":
+                self.posts += 1
+                self.posting.set()
+                if not self.release.wait(3):
+                    raise TimeoutError("fixture gate")
+                if terminal == "missing":
+                    raise ConnectionError("completion missing")
+            if path == "/slots" and self.posts and terminal == "busy":
+                return [{"n_ctx": 8192, "is_processing": True}]
+            return super()._http(path, payload)
+
+    async def scenario():
+        backend, body = DelayedLlama(), FaultyBody(health=20)
+        _, worker, session = await started(root, backend, body, confirmation=1)
+        cog = session.execution.cognition
+        try:
+            await until(backend.posting.is_set)
+            handle = backend._active
+            body.sequence += 1
+            body.frames.put_nowait(Frame(*body.identity, body.sequence, 1,
+                                         (State("BodyHealth", 0),), body_change="DIED"))
+            await until(lambda: handle.stop_requested)
+            body.frames.put_nowait(None)
+            await until(lambda: any(t.get_name() == "execution" and t.cancelling()
+                                    for t in asyncio.all_tasks()))
+            assert cog.slot.locked() and cog.latest["status"] == "STOPPING"
+            assert not handle.confirmed and not cog._reusable and backend.posts == 1
+            backend.release.set()
+            expected = terminal == "matched"
+            exceptions = (ConnectionError,) if expected else (ConnectionError, BackendStopUnknown)
+            with pytest.RaisesGroup(*exceptions, flatten_subgroups=True):
+                await asyncio.wait_for(worker, 3)
+            assert handle.confirmed is expected and cog._reusable is expected
+            assert cog.latest["status"] == ("CANCELLED" if expected else "STOP_UNKNOWN")
+            assert backend.restart_safe is expected
+            assert backend.posts == 1 and not events(session, "SELECTED")
+        finally:
+            backend.release.set()
+
+    asyncio.run(scenario())

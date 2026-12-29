@@ -13,6 +13,7 @@ from test_v02_b1_stop import events, started
 from test_v02_b2_live_effects import records
 from test_v02_c_creation import CreateChild
 from test_v02_c_walk_native import WalkOnce
+from test_v02_choice_restoration import ordinary_context_fit
 
 
 class Site(CreateChild):
@@ -51,7 +52,7 @@ async def audit(root):
             assert (event["skill_id"], event["outcome"], event["reason"]) == ("PLACE", None, "STALE_TARGET")
             assert event["before"]["place_site"] == child.site.target and event["after"]["place_site"] is None
             assert event["after"]["hand_ready"] == event["after"]["nearby_ready"] == 1
-            assert len(model.decisions) == 1 and not context.presentable()
+            assert len(model.decisions) == 1 and not ordinary_context_fit(context)
             assert not child.sent and not records(journal)
             child.valid_site = True
             for _ in range(20):
@@ -61,9 +62,9 @@ async def audit(root):
             actual = tuple((c.skill.operation, c.skill.target) for c in capability.candidates())
             assert actual == (("PLACE", child.site.target),)
             assert len(model.decisions) == 2
-            assert [(c.skill.operation, c.skill.target) for c in context.presentable()] == list(actual)
+            assert [(c.skill.operation, c.skill.target) for c in ordinary_context_fit(context)] == list(actual)
             assert session.execution.defers == 1
-            candidate, = context.presentable()
+            candidate, = ordinary_context_fit(context)
             for unconfirmed in (dict(outcome="UNKNOWN", reason="HOLD"),
                                 dict(outcome="UNKNOWN", reason="STALE_TARGET")):
                 assert not context._preflight_requalified(event | unconfirmed, candidate.skill)

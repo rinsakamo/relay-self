@@ -16,6 +16,7 @@ from relay_v02.storage import create, restore
 from test_v02_a2 import until
 from test_v02_b4_chat import events, running
 from test_v02_c2_question import QuestionBackend
+from test_v02_choice_restoration import ignoring_defer_for_qualification
 
 ANSWER = {
     "result": {
@@ -330,7 +331,14 @@ def test_idle_binding_is_rechecked_at_the_shared_backend_dispatch_boundary(root)
 
 def test_look_and_sleep_keep_both_ordinary_slots_when_idle_just_opened(root):
     async def case():
-        backend, world = QuestionBackend(result=ANSWER, mode="defer-first"), Scene()
+        class DeferEveryPage(QuestionBackend):
+            def _http(self, path, payload=None):
+                result = super()._http(path, payload)
+                if path == "/v1/chat/completions" and "grammar" in payload:
+                    options = self.selects[-1]["options"]
+                    result["choices"][0]["message"]["content"] = next(k for k, v in options.items() if v == "DEFER")
+                return result
+        backend, world = DeferEveryPage(result=ANSWER), Scene()
         world.handlers.update(LOOK=None, SLEEP=None)
         world.facts.update(Daylight=0, BedX=0, BedY=64, BedZ=2)
         stop, worker, session = await running(root, backend, world)
@@ -344,12 +352,15 @@ def test_look_and_sleep_keep_both_ordinary_slots_when_idle_just_opened(root):
             await session.perception.wait_through(world.publish())
             await until(lambda: session.execution.defers == 1)
             cap = session.execution.capability
-            assert cap.imagine() is not None  # Truly a competing current opening.
             assert {option.skill.skill_id for option in cap.candidates()} == {"LOOK", "SLEEP"}
-            prompt, options, _ = session.execution.cognition.context.compile(1500)
+            with ignoring_defer_for_qualification(session.execution.cognition.context):
+                prompt, options, _ = session.execution.cognition.context.compile(1500)
             assert len(prompt) <= 1500 and list(options.values())[-1] is None
             assert {option.skill.skill_id for option in options.values() if option} == {"LOOK", "SLEEP"}
-            assert len(backend.selects) == 1 and not backend.requests and not world.operations_called
+            await until(lambda: session.execution.defers == 2)
+            assert [{r["skill"]["skill_id"] for r in page["options"].values() if r != "DEFER"}
+                    for page in backend.selects] == [{"LOOK", "SLEEP"}, {"IMAGINE"}]
+            assert not backend.requests and not world.operations_called
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)

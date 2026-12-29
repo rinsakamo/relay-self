@@ -10,6 +10,7 @@ from relay_v02.storage import create
 from test_v02_a2 import until
 from test_v02_b1_stop import events
 from test_v02_c_walk_runtime import Flat
+from test_v02_choice_restoration import ordinary_context_fit
 from test_v02_think_input_recovery import ThinkBackend, choose, opened, options
 
 
@@ -35,7 +36,7 @@ class IdleWorld(Flat):
 
 
 @pytest.mark.parametrize("hunger,interruption", [(19, None), (20, None), (19, "death"), (20, "danger")])
-def test_expired_look_question_wakes_only_for_previously_hidden_choice(tmp_path, hunger, interruption):
+def test_declined_look_question_pages_hidden_choice_before_expiry_and_stays_quiet(tmp_path, hunger, interruption):
     async def exercise():
         root = tmp_path / "self"
         create(root, "落ち着いて観察する。", [])
@@ -51,6 +52,14 @@ def test_expired_look_question_wakes_only_for_previously_hidden_choice(tmp_path,
             assert [r["reason"] for r in events(session, "RUN_ENDED")] == ["OBSERVED_FOCUS"]
             choose(backend, 1)
             await until(lambda: exe.defers == 1)
+            expected_prompts = 3 if hunger == 19 else 2
+            if hunger == 19:
+                await until(lambda: len(backend.prompts) == 3)
+                # The hidden EAT is offered now, rather than waiting for
+                # unrelated LOOK evidence to age out 65 observations later.
+                assert set(options(backend.prompts[2])) == {"EAT"}
+                choose(backend, 2)
+                await until(lambda: exe.defers == 2)
             if interruption == "death":
                 world.sequence += 1
                 world.frames.put_nowait(Frame(
@@ -61,7 +70,7 @@ def test_expired_look_question_wakes_only_for_previously_hidden_choice(tmp_path,
                 await asyncio.sleep(.02)
                 assert not session.perception.body_available
                 assert not exe.cognition.context.presentable()
-                assert len(backend.prompts) == 2
+                assert len(backend.prompts) == expected_prompts
                 assert [r["reason"] for r in events(session, "RUN_ENDED")] == ["OBSERVED_FOCUS"]
                 return
             if interruption == "danger":
@@ -70,28 +79,24 @@ def test_expired_look_question_wakes_only_for_previously_hidden_choice(tmp_path,
                 await asyncio.sleep(.02)
                 assert exe.capability.curiosity_question() is None
                 assert not exe.cognition.context.presentable()
-                assert len(backend.prompts) == 2
+                assert len(backend.prompts) == expected_prompts
                 return
             # No facts change. Only the original LOOK opening's 64-sample TTL expires.
             sample = exe.capability.goals[CURIOSITY_GOAL].observed_look.sequence
             while session.perception.sequence < sample + 64:
                 await session.perception.wait_through(world.publish())
             assert exe.capability.curiosity_question() is not None
-            assert len(backend.prompts) == 2
+            assert len(backend.prompts) == expected_prompts
             await session.perception.wait_through(world.publish())
             assert session.perception.sequence == sample + 65
             assert exe.capability.curiosity_question() is None
-            presentable = {c.skill.skill_id for c in exe.cognition.context.presentable()}
+            assert not exe.cognition.context.presentable()
+            presentable = {c.skill.skill_id for c in ordinary_context_fit(exe.cognition.context)}
             assert presentable == ({"EAT", "REST"} if hunger == 19 else {"REST"})
-            if hunger == 19:
-                await until(lambda: len(backend.prompts) == 3)
-                assert set(options(backend.prompts[2])) == {"EAT", "REST"}
-                choose(backend, 2)
-                await until(lambda: exe.defers == 2)
             for _ in range(20):
                 await session.perception.wait_through(world.publish())
             await asyncio.sleep(.02)
-            assert len(backend.prompts) == (3 if hunger == 19 else 2)
+            assert len(backend.prompts) == expected_prompts
             assert [r["reason"] for r in events(session, "RUN_ENDED")] == ["OBSERVED_FOCUS"]
         finally:
             for i, request in enumerate(backend.requests):

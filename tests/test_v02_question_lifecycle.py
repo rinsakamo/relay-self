@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from relay_v02.decision import CURIOSITY_GOAL, MISMATCH_GOAL
+from relay_v02.decision import MISMATCH_GOAL
 from relay_v02.observations import ObservedBlock, ObservedObjects
 from relay_v02.perception import Frame, State
 from relay_v02.plugins import MockBackend, MockInference, MockWorldBody
@@ -15,7 +15,7 @@ from test_v02_choice_restoration import Backend, Body, choices, unchanged
 
 
 @pytest.mark.parametrize("loss", [0, None])
-def test_unoffered_pig_survives_a_transient_cow_before_priority_falls(tmp_path, loss):
+def test_lower_priority_pig_gets_its_own_page_and_is_not_revived_by_cow(tmp_path, loss):
     async def run():
         root = tmp_path / "self"
         create(root, "体調に無理がなければ周りの動物を確かめたい。", [])
@@ -24,18 +24,19 @@ def test_unoffered_pig_survives_a_transient_cow_before_priority_falls(tmp_path, 
         stop, task, session = await started(root, backend, world)
         try:
             cap = session.execution.capability
-            await until(lambda: session.execution.defers == 1)
-            assert choices(backend) == [["EAT", "REST"]]  # Pig was not rendered.
-            for kinds in (("pig", "cow"), ("pig",)):
-                world.kinds = kinds
-                await session.perception.wait_through(world.publish())
-            assert cap.goals[CURIOSITY_GOAL].observed_kind == "pig"
-            assert len(backend.prompts) == 1  # It did not climb past the higher priorities.
+            await until(lambda: session.execution.defers == 2)
+            assert choices(backend) == [["EAT", "REST"], ["QUESTION"]]
+            # Pig was actually fitted and declined before a fresh cow arrives.
+            world.kinds = ("pig", "cow")
+            await session.perception.wait_through(world.publish())
+            await until(lambda: session.execution.defers == 3)
+            world.kinds = ("pig",)
+            await session.perception.wait_through(world.publish())
+            assert cap.curiosity_question() is None
             world.hand = loss
             await session.perception.wait_through(world.publish())
-            await until(lambda: session.execution.defers == 2)
             await unchanged(session, world)
-            assert choices(backend) == [["EAT", "REST"], ["REST", "QUESTION"]]
+            assert choices(backend) == [["EAT", "REST"], ["QUESTION"], ["QUESTION"]]
             assert not backend.admissions and not world.writes
         finally:
             stop.set()

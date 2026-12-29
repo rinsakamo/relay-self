@@ -175,10 +175,10 @@ def test_initial_compile_consumes_later_notification_only_if_it_actually_starts(
         pending.set()
         if admit:
             backend.requests[0].reply.set_result("B")
-            await until(lambda: len(backend.requests) == 2)
-            assert not pending.is_set()
-            backend.requests[1].reply.set_result("B")
-            assert await requested == ("B", None)
+            # The slot became available but the first valid DEFER exhausted
+            # that exact menu. Its obsolete pending edge produces no POST.
+            assert await requested is None
+            assert not pending.is_set() and len(backend.requests) == 1
         else:
             assert await requested is None and pending.is_set()
             assert cog.slot.locked() and len(backend.requests) == 1

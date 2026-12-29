@@ -1,6 +1,17 @@
-import { buildingBlocks, wallDigProducts } from './materials_profile.mjs'
+import { buildingBlocks } from './materials_profile.mjs'
 
-export const terrainDig = new Set(['dirt', 'grass_block', ...Object.keys(wallDigProducts)])
+// Product identity is not a movement or DIG qualification. Keep positive
+// loaded collision/registry and the existing bounded native DIG capability.
+export function terrainDiggable(bot, block) {
+  try {
+    return !!block && Number.isSafeInteger(block.stateId) && !block.missingStateShape &&
+      !!bot.registry?.blocksByName?.[block.name] && Array.isArray(block.shapes) && block.shapes.length>0 &&
+      !['air','cave_air','void_air','water','lava','unknown'].includes(block.name) &&
+      ![true,'true'].includes(block.getProperties?.()?.waterlogged) &&
+      bot.canDigBlock(block)===true && validDigTime(bot.digTime(block))
+  } catch { return false }
+}
+const validDigTime = ms => Number.isFinite(ms) && ms>=0 && ms<=6000
 export function terrainWall (bot, columns, at, read = null) {
   const position=bot.entity?.position
   if (!position || !Number.isInteger(position.y) ||

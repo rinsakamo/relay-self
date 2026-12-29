@@ -1,6 +1,6 @@
 import { seedPlants } from './materials_profile.mjs'
 import { isBenignSmallFlower } from './v02_flora.mjs'
-import { terrainDig, terrainWall } from './v02_terrain_wall.mjs'
+import { terrainDiggable, terrainWall } from './v02_terrain_wall.mjs'
 
 // C3 sensory projection only. Each ray stops at its first non-air cell or unknown.
 const RANGE = 5
@@ -283,8 +283,7 @@ function observeEnvironment (bot, columns, Iterator, watch, emptied, look, colle
           if (![p.x, p.y, p.z].every(Number.isSafeInteger) || Math.abs(p.x) > 30000000 ||
               Math.abs(p.y) > 2048 || Math.abs(p.z) > 30000000) continue
           const block = at(p)
-          if (!block || !terrainDig.has(block.name) || !terrainWall(bot, columns, p, at) ||
-              block.shapes.length !== 1 || !BOX[0].every((value, i) => value === block.shapes[0][i])) continue
+          if (!terrainWall(bot, columns, p, at) || !terrainDiggable(bot,block)) continue
           // Aim just inside the near face. A ray that hits another cell,
           // unknown terrain or geometry is never a positive wall witness.
           const endpoint = p.offset(.5 - .49 * dx, .5, .5 - .49 * dz)

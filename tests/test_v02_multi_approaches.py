@@ -15,6 +15,7 @@ from relay_v02.walk import ApproachSubject, WalkDestination, WalkView
 from test_v02_a2 import until
 from test_v02_b1_stop import started
 from test_v02_c_walk_runtime import Trace
+from test_v02_choice_restoration import ordinary_context_fit
 from test_v02_destination_move_wire import ANCHOR, add_step, parse, wire
 from test_v02_hunt_automatic import HuntWorld
 
@@ -57,7 +58,7 @@ def test_same_cell_two_food_sources_and_horse_keep_independent_current_candidate
             # AUTOmatic hunting and DIRECT investigation are distinct presets.
             # Key by both; a target-only map overwrites the hunting option.
             initial = {(c.skill.target, c.skill.profile): c
-                       for c in session.execution.cognition.context.presentable()}
+                       for c in ordinary_context_fit(session.execution.cognition.context)}
             assert {k for k,c in initial.items() if c.goal_id == HUNGER_GOAL and c.approach is not None} == {
                 ("subject:8:1", "AUTOMATIC"), ("subject:9:1", "AUTOMATIC") }
             prior = initial["subject:8:1", "AUTOMATIC"]

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from adapters.mineflayer import v02_live, v02_move
+from adapters.mineflayer import v02_move
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.python_protocol import MineflayerObservation
 from adapters.mineflayer.v02_effects import EffectJournal
@@ -172,8 +172,6 @@ def test_actual_blocked_move_two_same_kind_walls_normal_route_plan(tmp_path, mon
             return child
         monkeypatch.setattr(MineflayerProcessSession,"launch",launch)
         monkeypatch.setattr(v02_move,"monotonic_ns",count(1_000_000_000,220_000_000).__next__)
-        monkeypatch.setattr(v02_move,"_RPC_S",.15)
-        monkeypatch.setattr(v02_live,"_NEXT_PROBE_SECONDS",.15)
         body=LiveBody(child.started.config,journal=journal,operations=frozenset({"MOVE","LOOK","DIG"}))
         backend=PlanBackend(mode)
         stop,worker,s=await started(root,backend,body)
@@ -228,11 +226,25 @@ def test_actual_blocked_move_two_same_kind_walls_normal_route_plan(tmp_path, mon
             # A new fixture lane was independently offered only once both walls
             # were actually removed. Existing Body and Capability requalify it.
             assert s.perception.body_frame.walk is not None
+            # Normal long-goal edits did not need a prior ACT_OBSERVE
+            # prediction. Their independently corroborated individual
+            # effects are eligible for ordinary DREAM, not global passage.
+            assert all(e["ordinary_observed_outcome"]["observed_outcome"]=="SUCCESS" for e in ends)
             backend.capture("result.json",dict(cells=child.applied,book=book,events=events(s,"RUN_ENDED"),
                 physical_prompts=backend.physical_prompts,wal=records(journal),route_cleared=True))
         finally:
             stop.set()
             await asyncio.wait_for(worker,3)
+        if mode == "normal":
+            from relay_v02.memory import memory
+            from relay_v02.storage import restore
+            saved=restore(root)
+            with memory(root,saved.self_id) as db:
+                dreams=db.dream_candidates(str(saved.self_id),saved.generation)
+                learned=next(dict(row.facts)["local_action_observation"] for row in dreams
+                             if "local_action_observation" in dict(row.facts))
+                assert learned["basis"]=="SINGLE_ORDINARY_OBSERVED_ACTION_CURRENT_UNVERIFIED"
+                assert learned["subject"]=="dirt" and learned["observed_outcome"]=="SUCCESS"
     asyncio.run(run())
 
 

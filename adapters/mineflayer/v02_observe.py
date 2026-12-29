@@ -17,6 +17,7 @@ from adapters.mineflayer.process_session import (
 from adapters.mineflayer.python_protocol import (
     MineflayerAdapterErrorMessage,
     MineflayerChatInput,
+    MineflayerCommandError,
     MineflayerConnectionEnd,
     MineflayerEntityHurt,
     MineflayerLaunchConfig,
@@ -26,8 +27,9 @@ from adapters.mineflayer.python_protocol import (
 from adapters.mineflayer.v02_body_epoch import BodyObservationFence, BodyPhase
 from adapters.mineflayer.v02_production import carried_totals
 from adapters.mineflayer.v02_return import known_daylight
+from relay_v02 import dev_trace as trace
 from relay_v02.classification_profiles import minecraft_food_profile
-from relay_v02.observations import WATER_ESCAPE_STATUS
+from relay_v02.observations import WATER_ESCAPE_STATUS, WATER_RETURN_STATUS
 from relay_v02.perception import Frame, State
 from relay_v02.plugins import BodyTransportLost, PaperUnavailable, Receipt, Ref
 
@@ -54,6 +56,9 @@ def _meters(snapshot):
         yield State("WaterGrounded", None if water.grounded is None else int(water.grounded))
         yield State("WaterEscape", {"surface": 1, "shore": 2}.get(water.escape))
         yield State("WaterEscapeStatus", WATER_ESCAPE_STATUS.get(water.escape_status))
+        if water.return_status is not None:
+            yield State("WaterReturnStatus", WATER_RETURN_STATUS[water.return_status])
+            yield State("WaterReturnDistance", water.return_distance)
     stock = carried_totals(snapshot.inventory)
     for name in _FOODS:
         yield State("Inventory", stock[name] if stock is not None else None, name)
@@ -160,6 +165,19 @@ class MineflayerObservationBody:
                 speech = self._speech(event)
                 return Frame(*self._identity, event.seq, time_ns() // 1_000_000, (), (speech,))
             if not isinstance(event, MineflayerObservation):
+                channel = getattr(self, "channel", None)
+                reply = getattr(channel, "_waiting", None)
+                reason_code = (event.message if event.message in {
+                    "retired_body_command", "observe_before_spawn", "duplicate_probe_request_id", "invalid_json",
+                } else "OTHER") if isinstance(event, MineflayerCommandError) else None
+                trace.emit("world.native_unexpected_message", kind=type(event).__name__, seq=event.seq,
+                           reason_code=reason_code,
+                           phase=self._fence.phase.name if self._fence is not None else None,
+                           request_id=getattr(event, "request_id", None),
+                           action_id=getattr(event, "action_id", None),
+                           actor=getattr(channel, "actor", None), epoch=getattr(channel, "epoch", None),
+                           live=getattr(channel, "live", None), consumer_pending=reply.effect if reply else None,
+                           spawning=spawn)
                 raise ConnectionError("unexpected message in receive-only Mineflayer bridge")
             transition = None
             if self._fence is not None:

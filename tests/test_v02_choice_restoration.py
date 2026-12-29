@@ -1,6 +1,7 @@
 """Ordinary Runtime wakes on a genuinely restored choice, not on a poll."""
 import asyncio
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -93,6 +94,26 @@ def choices(backend):
     ]
 
 
+@contextmanager
+def ignoring_defer_for_qualification(context):
+    """Inspect current rank/qualification, not the already-declined next page.
+
+    No await or cognition request is issued with this test-only projection.
+    All current physical authority, repeat gates, and the ordinary fit remain.
+    """
+    saved = context._deferred_choices
+    context._deferred_choices = set()
+    try:
+        yield
+    finally:
+        context._deferred_choices = saved
+
+
+def ordinary_context_fit(context):
+    with ignoring_defer_for_qualification(context):
+        return context.presentable()
+
+
 async def unchanged(session, body):
     for _ in range(20):
         await session.perception.wait_through(body.publish())
@@ -101,7 +122,7 @@ async def unchanged(session, body):
 
 @pytest.mark.parametrize("loss", [0, None])
 @pytest.mark.parametrize("new_choice", [True, False])
-def test_loss_of_top_option_only_notifies_for_new_fitted_choice(tmp_path, loss, new_choice):
+def test_declined_top_page_exposes_unoffered_choice_before_readiness_loss(tmp_path, loss, new_choice):
     async def run():
         root = tmp_path / "self"
         create(root, "体力を大事にしながら、周りを確かめたい。", [])
@@ -110,19 +131,17 @@ def test_loss_of_top_option_only_notifies_for_new_fitted_choice(tmp_path, loss, 
         backend = Backend()
         stop, task, session = await started(root, backend, body)
         try:
-            await until(lambda: session.execution.defers == 1)
-            assert choices(backend) == [["EAT", "REST"]]
+            await until(lambda: session.execution.defers == (2 if new_choice else 1))
+            expected = [["EAT", "REST"], ["QUESTION"]] if new_choice else [["EAT", "REST"]]
+            assert choices(backend) == expected
             body.hand = loss
             await session.perception.wait_through(body.publish())
-            if new_choice:
-                await until(lambda: session.execution.defers == 2)
             # Switching between false and unknown is neither a usable hand nor
             # another unpresented choice. Same observations do not wake L1.
             for hand in (loss, 0, None, loss):
                 body.hand = hand
                 await session.perception.wait_through(body.publish())
             await unchanged(session, body)
-            expected = [["EAT", "REST"], ["REST", "QUESTION"]] if new_choice else [["EAT", "REST"]]
             assert choices(backend) == expected
             assert not backend.admissions and not body.writes
         finally:

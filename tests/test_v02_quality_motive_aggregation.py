@@ -60,9 +60,10 @@ def test_actual_context_one_physical_choice_per_independent_motive(tmp_path, hun
             raw = tuple(c for c in cap.candidates(goal_limit=None, all_motives=True)
                         if c.frontier or c.skill.operation == "LOOK")
             assert len(raw) == 2 * (1 + len(aliases))
-            physical = tuple(c for c in session.execution.cognition.context.presentable()
+            physical = tuple(c for c in session.execution.cognition.context._last_choices
                              if c.frontier or c.skill.operation == "LOOK")
             assert len(physical) == 2 and len({c.skill for c in physical}) == 2
+            assert not session.execution.cognition.context.presentable()
             assert all(c.goal_id == primary and c.motive_refs == aliases for c in physical)
             offered = [r for r in backend.prompts[0].values() if r != "DEFER"
                        and r["skill"]["operation"] in ("MOVE", "LOOK")]

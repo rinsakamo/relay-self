@@ -10,8 +10,9 @@ from uuid import UUID
 
 from .chat import Speech, SpeechBinding
 from .decision import Capability, Context, Schema
+from .equipment import EquipmentView
 from .memory import INNATE
-from .perception import Frame, Perception, State
+from .perception import Frame, NearbySubject, Perception, State
 from .plugins import Ref
 from .state import Continuity, Soul, Understanding
 
@@ -80,7 +81,9 @@ def _case(index, soul, question):
     p = Perception(_id(1), _id(2))
     cap = Capability(p, food)
     cap.operations = frozenset(("EAT", "REST", "MOVE", "CHAT"))
-    schema = Schema(cap.replace)
+    schema = Schema(cap.replace, subject_judgement=(lambda *_: ("HARDER", 2)) if index == 2 else None)
+    if index == 2:
+        cap.exploration = schema
     p.subscribe(schema.rules, schema.observe)
     facts = (
         State("BodyHealth", (20, 17, 14)[index]),
@@ -91,8 +94,18 @@ def _case(index, soul, question):
         State("ReturnMargin", 3 if index == 2 else 18),
     )
     speech = (Speech(17, question, None, "synthetic"),) if question else ()
-    frame = Frame(p.self_id, p.session_id, 17, 1700000000000, facts, speech)
+    frame = Frame(p.self_id, p.session_id, 17, 1700000000000, facts + ((State("BodyOxygen", 13), State("BodyInWater", 1),
+                                             State("BodySubmerged", 1), State("WaterReturnStatus", 2),
+                                             State("WaterReturnDistance", 12)) if index == 2 else ()), speech)
     p.receive(frame)
+    if index == 2:
+        # Synthetic historical judgment exercises the actual optional L1 projection.
+        from dataclasses import replace
+        evidence = replace(frame, equipment=EquipmentView((0,) * 40),
+                           nearby_subjects=(NearbySubject(7, 1, "fixture", (8., 0., 0.), False),),
+                           nearby_subjects_complete=True, nearby_subjects_range=16.,
+                           subject_origin=(0., 0., 0.), subject_scope=("minecraft:overworld", 1))
+        schema.appraisal.observe(evidence, {"BodyHealth": 14, "BodyInWater": 0, "BodySubmerged": 0})
     schema.observe_speech(frame, lambda: None)
 
     notes = _notes(_NOTES[: (0, 2, 6)[index]])
@@ -146,6 +159,53 @@ def _case(index, soul, question):
     return (prompt, tuple(options)), replies
 
 
+def _combat_case():
+    """Bounded actual SELECT shape for a current fight-or-retreat choice."""
+    from .perception import DamageEvent
+    from .walk import WalkView
+
+    food = SimpleNamespace(
+        classify=INNATE["mock"].get,
+        classified=lambda category: tuple(k for k, v in INNATE["mock"].items() if v == category),
+    )
+    p = Perception(_id(500), _id(501))
+    cap = Capability(p, food)
+    cap.operations = frozenset(("ATTACK", "MOVE"))
+    schema = cap.exploration = Schema(cap.replace, danger_known=lambda _, hint: hint)
+    p.subscribe(schema.rules, schema.observe)
+    p.subscribe_frames(schema.observe_surroundings)
+
+    def sample(sequence, hp, distance):
+        return Frame(
+            p.self_id, p.session_id, sequence, 1700000000000 + sequence * 1000,
+            (State("BodyHealth", hp), State("BodyHunger", 20), State("Stationary", 1),
+             State("Inventory", 2, "bread"), State("Threat", 1),
+             State("StepTarget", sequence), State("StepOpen", 1), State("AtStep", 0),
+             State("HandReady", 1), State("NearbyReady", 1),
+             State("BodyInWater", 0), State("BodySubmerged", 0)),
+            nearby_subjects=(NearbySubject(7, 1, "fixture", (distance, 0., 0.), True),),
+            nearby_subjects_complete=True, nearby_subjects_range=16,
+            subject_origin=(0., 0., 0.), subject_scope=("minecraft:overworld", 1),
+            equipment=EquipmentView((0,) * 40),
+            walk=WalkView("left", origin_xz=(0., 0.), direction_xz=(-1., 0.), retreat_clearance=True),
+            attack_offers=(("fixture", "7:1"),),
+        )
+    p.receive(sample(16, 16, 2.))
+    p.receive(Frame(p.self_id, p.session_id, 17, 1700000017000, (), damage=DamageEvent(7, 1)))
+    p.receive(sample(18, 12, 1.5))
+    context = Context(SimpleNamespace(
+        soul=Soul("Compare the present options carefully. Do not confuse an observed fact with an estimate."),
+        understanding=_notes(_NOTES[:2]), continuity=Continuity(),
+    ), cap)
+    compiled = context.compile(4096)
+    if compiled is None:
+        raise ValueError("ordinary combat SELECT calibration context unavailable")
+    prompt, options, _ = compiled
+    if {c.skill.operation for c in options.values() if c} != {"ATTACK", "MOVE"}:
+        raise ValueError("ordinary combat SELECT lacks both physical tactics")
+    return (prompt, tuple(options)), ()
+
+
 def calibration_inputs():
     cases = (
         _case(0, "仲間のことも気にしながら、元気に過ごしたい。", None),
@@ -155,6 +215,7 @@ def calibration_inputs():
             "仲間との約束を大切にする。Remember the difference between a report and a sighting.",
             "Can you still see the bridge, or should we wait by the farm until morning?",
         ),
+        _combat_case(),
     )
     return tuple(s for s, _ in cases), tuple(t for _, group in cases for t in group)
 
@@ -167,9 +228,11 @@ def question_calibration_inputs():
     live Memory, Self, file, World or previous request supplies a premise.
     """
     from .decision import ROUTE_REVIEW_GOAL
+    from .home_knowledge import CurrentHome
     from .observations import ObservedBlock, ObservedObjects
     from .prerequisites import ProductionRule
     from .route_construction import RouteObstruction, TerrainChoice
+    from .walk import WalkDestination, WalkView
 
     def empty(*_args, **_kwargs):
         return ()
@@ -243,8 +306,13 @@ def question_calibration_inputs():
                 ("wooden_shovel", 0), ("ladder", 0), ("oak_slab", 0), ("oak_stairs", 0),
                 ("furnace", 0), ("torch", 0),
             ))
+        if not walls:
+            facts += (State("StepTarget", 17), State("StepOpen", 1), State("AtStep", 0))
         frame = Frame(
             p.self_id, p.session_id, 17, 1700000000000, facts,
+            walk=WalkView("forward", route_only=True, origin_xz=(0., 0.), direction_xz=(0., 1.),
+                          fixed_destinations=(WalkDestination(17, 0, 64, 4, "nearby", "home"),)) if not walls else None,
+            current_home=CurrentHome(*scope,(0,64,4)) if not walls else None,
             observed_objects=ObservedObjects(*scope, (), (), adjacent_walls=blocks) if walls else
             ObservedObjects(*scope, (ObservedBlock(1, 64, 0, "grass_block"),), ()),
             route_obstruction=route, terrain_choices=choices, terrain_dig_refs=tuple(c.target for c in choices),
@@ -253,6 +321,24 @@ def question_calibration_inputs():
             production_rules=rules,
         )
         p.receive(frame)
+        # Dense calibration also measures the optional historical analogy
+        # envelope and its actual constrained QUESTION output contract.
+        # Its contents are synthetic, never inserted into a Self or Memory.
+        if walls == 8:
+            def analogy(_scope, probes):
+                if not probes:
+                    return ()
+                probe = probes[0]
+                old = [probe.cell[0]+20, probe.cell[1], probe.cell[2]]
+                return ((dict(record_id="probe-prior-measurement", verification_status="SUPPORTED",
+                              epistemic_status="REMEMBERED",
+                              evidence_scope="HISTORICAL_ANALOGY_CURRENT_OUTCOME_UNVERIFIED",
+                              predicate=probe.predicate, operation=probe.operation, subject=probe.subject,
+                              expected_outcome="SUCCESS", observed_outcome="SUCCESS",
+                              observed_sequence=12, observed_at="2000-01-01T00:00:00+00:00",
+                              action_cell=old, related_cell=list(probe.cell),
+                              matched_condition="OPERATION_SUBJECT_AND_SCOPE"), probe),)
+            food.action_analogy_candidates = analogy
         if walls:
             cap.refresh_route_construction()
             candidate = cap.curiosity_question(ROUTE_REVIEW_GOAL)
@@ -273,4 +359,68 @@ def question_calibration_inputs():
         if request is None or (walls and not request.action_refs):
             raise ValueError("ordinary QUESTION calibration context unavailable")
         requests.append(request)
+
+    # Will has additional typed branches (purpose without a method, a
+    # grounded condition plan, and revision/withdrawal of a presented Will).
+    # Measure its actual QUESTION serializer, not a guessed token multiplier.
+    from .decision import LONG_GOAL_REVIEW
+    from .long_goal import LongGoalCondition, LongGoalProposal
+    from .will import WILL_GOAL
+    food = SimpleNamespace(
+        classify=INNATE["mock"].get,
+        classified=lambda category: tuple(k for k, v in INNATE["mock"].items() if v == category),
+        recent_experience=empty, retrieve=empty, retrieve_historical=empty,
+        action_verification_candidates=empty, verification_candidates=empty, retrieve_questions=empty,
+    )
+    p = Perception(_id(690), _id(691))
+    cap = Capability(p, food)
+    cap.operations = frozenset(("EAT", "CRAFT"))
+    cap.question_enabled = True
+    schema = Schema(cap.replace)
+    cap.exploration = schema
+    p.subscribe(schema.rules, schema.observe)
+    state = SimpleNamespace(
+        soul=Soul("経験したことから、これからの自分の目的を考えたい。"),
+        understanding=_notes(("以前の経験を覚えているが、未来の目的の手段はまだ決まっていない。",)),
+        continuity=Continuity(),
+    )
+    for sequence, hunger in enumerate((20, 10, 20, 10, 20), 20):
+        p.receive(Frame(p.self_id, p.session_id, sequence, 1700000000000+sequence,
+                        (State("BodyHealth", 20), State("BodyHunger", hunger), State("Threat", 0),
+                         State("Stationary", 1), State("HandReady", 1), State("NearbyReady", 1),
+                         State("Inventory", 2, "oak_log"), State("Inventory", 0, "oak_planks")),
+                        observed_objects=ObservedObjects("minecraft:overworld", 1,
+                                                         (ObservedBlock(1, 64, 0, "oak_log"),), ()),
+                        production_rules=(ProductionRule("probe-planks", "CRAFT", "oak_planks",
+                                                         (("oak_log", 1),), 4),)))
+        cap.note_motive_frame(p.body_frame)
+    context = Context(state, cap)
+    candidate = cap.curiosity_question(WILL_GOAL)
+    if candidate is None:
+        raise ValueError("Will QUESTION calibration candidate unavailable")
+    request = context.compile_question(candidate, Ref(p.self_id,p.session_id,_id(692),_id(693)), 4096)
+    if request is None or not request.will_enabled:
+        raise ValueError("Will QUESTION calibration input unavailable")
+    requests.append(request)
+    plan_id = cap.long_goals.accept(LongGoalProposal(
+        "将来の生活を安定させたい", (), reason="空腹を繰り返した", importance="MID", will_mode="PURPOSE"),
+        cap.long_goal_scope())
+    if not plan_id or not cap.long_goals.reconsider(plan_id):
+        raise ValueError("Will review calibration purpose unavailable")
+    completed_id = cap.long_goals.accept(LongGoalProposal(
+        "木材を確保したい", (LongGoalCondition("inventory", "oak_log", 2),),
+        reason="木材の確保が自分の役に立つと考えた", importance="LOW", will_mode="PLAN"),
+        cap.long_goal_scope())
+    if not completed_id:
+        raise ValueError("Will completion calibration plan unavailable")
+    cap.finish_question(candidate)
+    cap.refresh_long_goals()
+    review = cap.curiosity_question(LONG_GOAL_REVIEW)
+    if review is None:
+        raise ValueError("Will review calibration candidate unavailable")
+    request = context.compile_question(review, Ref(p.self_id,p.session_id,_id(694),_id(695)), 6144)
+    if (request is None or request.will_plan_ids != (plan_id, completed_id)
+            or request.will_complete_ids != (completed_id,)):
+        raise ValueError("Will review calibration input unavailable")
+    requests.append(request)
     return tuple(requests)

@@ -21,7 +21,6 @@ _LOGS = frozenset(_PROFILE["logs"])
 _BASE_MATERIALS = _LOGS | frozenset(_PROFILE["collectibles"]) | frozenset(_PROFILE["hoes"])
 _BUILDING = minecraft_building_profile()
 _WALL_DIG = {**_BUILDING['dig'], 'dirt': 'dirt', 'grass_block': 'dirt'}
-TERRAIN_DIG = frozenset(_WALL_DIG)
 _FOODS = frozenset(minecraft_food_profile()["edible"])
 
 
@@ -114,7 +113,7 @@ def food_drop_offers(row):
 def terrain_dig_source(row, cell, kind):
     """A distinct, positively surveyed adjacent wall, not a material label."""
     objects = row.snapshot.observed_objects
-    return objects is not None and kind in TERRAIN_DIG and any(
+    return objects is not None and any(
         (block.x, block.y, block.z) == cell and block.block == kind
         for block in objects.adjacent_walls
     )
@@ -139,7 +138,7 @@ def gather_bindings(operation, row, *, excluded=(), include_food=False):
     ordinary = objects.blocks
     # Additional facts are scoped to adjacent editable walls; they are not a
     # generic grant to collect every kind of block outside ordinary gaze.
-    walls = tuple(b for b in objects.adjacent_walls if b.block in TERRAIN_DIG)
+    walls = objects.adjacent_walls
     for block in dict.fromkeys((*ordinary, *walls)):
         if block in walls:
             # The Body may expose a separate exact normal DIG target on a

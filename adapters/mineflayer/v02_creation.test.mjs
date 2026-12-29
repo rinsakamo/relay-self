@@ -537,7 +537,7 @@ function bridgeCreation(f,command=place,provider=f.provider){
     try {await run(command)} finally {fence.end()}
     return receipts.at(-1)
   }
-  return {perform,bumpEpoch:()=>epoch++,receipts}
+  return {perform,bumpEpoch:()=>epoch++,receipts,proof:(request)=>fence.effectProof(request,actor),fence}
 }
 test('actual PLACE rejected after equip changed hand; terminal writer proof is not no-effect or success',async()=>{
   const f=fixture('place'),bridge=bridgeCreation(f)
@@ -580,6 +580,43 @@ test('authority release is withheld for stale epoch, unknown transport, active c
   assert.equal(row.dispatch,undefined,kind)
  }
 })
+test('actual post-dispatch PLACE refusal later proves independent terminal authority only',async()=>{
+ const f=fixture('place'),bridge=bridgeCreation(f)
+ f.bot._placeBlockWithOptions=async()=>{f.bot.inventory.selectedItem={name:'oak_planks'};throw Error('Server refused to place; the block is still air')}
+ const row=await bridge.perform()
+ assert.equal(row.result,'rejected');assert.equal(row.dispatch,undefined);assert.equal(row.authority_released,undefined)
+ const request=W.slice(0,-7)+':effect_release:'+place.effect
+ assert.equal(bridge.proof(request),null)
+ f.bot.inventory.selectedItem=null
+ const expected={action_id:place.action_id,actor:{entity_id:f.bot.entity.id,spawn_seq:1}}
+ assert.deepEqual(bridge.proof(request),expected)
+ assert.equal(bridge.proof('other:effect_release:'+place.effect),null)
+ assert.equal(bridge.proof(W),null)
+ f.bot._client.socket.writable=false
+ assert.equal(bridge.proof(request),null)
+ f.bot._client.socket.writable=true
+ assert.deepEqual(bridge.proof(request),expected)
+ bridge.bumpEpoch()
+ assert.equal(bridge.proof(request),null)
+})
+test('a subsequent queued write or replay invalidates the exact prior terminal effect witness',async()=>{
+ const f=fixture('place'),bridge=bridgeCreation(f)
+ await bridge.perform()
+ const request=W.slice(0,-7)+':effect_release:'+place.effect
+ assert.ok(bridge.proof(request))
+ bridge.fence.capture({type:'effect',effect:'dig_block'})
+ assert.equal(bridge.proof(request),null)
+ await bridge.perform() // duplicate same request cannot restore terminal
+ assert.equal(bridge.receipts.at(-1).error,'duplicate_action_id')
+ assert.equal(bridge.proof(request),null)
+})
+test('terminal marker from an unaudited or unfinished provider is no recovery proof',async()=>{
+ const f=fixture('place'),bridge=bridgeCreation(f,place,{perform:async(_cmd,_w,_current,mark)=>{mark();throw Error('pending writer')}})
+ const row=await bridge.perform()
+ assert.equal(row.authority_released,undefined)
+ assert.equal(bridge.proof(W.slice(0,-7)+':effect_release:'+place.effect),null)
+})
+
 test('creation explicit pre-effect refusal remains NOT_APPLIED without authority_released',async()=>{
  const f=fixture('place'),bridge=bridgeCreation(f)
  f.bot.entity.position.x=3

@@ -7,7 +7,7 @@ from itertools import count
 
 import pytest
 
-from adapters.mineflayer import v02_live, v02_move
+from adapters.mineflayer import v02_move
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.python_protocol import parse_mineflayer_line
 from adapters.mineflayer.v02_effects import EffectJournal
@@ -150,10 +150,10 @@ def test_real_runtime_retires_only_independently_released_old_authority(
 
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-        monkeypatch.setattr(v02_move, "_RPC_S", 0.2)
-        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.3)
         world = LiveBody(CONFIGURED, journal=journal, operations=frozenset({"MOVE"}))
         backend = ChooseTwice()
+        if mode == "lost-stop":
+            monkeypatch.setattr(v02_move, "_RPC_S", 0.2)
         stop, worker, session = await started(root, backend, world)
         try:
             await until(lambda: len(events(session, "RUN_ENDED")) >= 1)

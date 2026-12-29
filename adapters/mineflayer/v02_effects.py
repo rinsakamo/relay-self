@@ -34,6 +34,7 @@ from .v02_move import (
     MoveHold,
     MoveJournal,
     NativeNotApplied,
+    PreflightReadTimeout,
     StaleBeforeDispatch,
     StoppedBeforeDispatch,
     _ack,
@@ -165,6 +166,31 @@ def released_prefix(operation, before, ref, acks):
     return True
 
 
+def fresh_release_prefix(operation, before, ref, acks, effect, after, issued, rejected=None):
+    """An exact sent prefix, including its final writer's independent proof."""
+    expected = authority_effects(operation, before)
+    if (len(acks) >= len(expected) or effect != expected[len(acks)]
+            or acks and (not released_prefix(operation, before, ref, acks)
+                         or any(ack.result != "applied" for ack in acks))):
+        return False
+    minimum = max(issued, acks[-1].seq if acks else before.seq)
+    if rejected is not None:
+        if (not isinstance(rejected, MineflayerEffectResult)
+                or rejected.result not in {"rejected", "applied"}
+                or rejected.session_id != before.session_id
+                or rejected.action_id != _id(ref, effect) or rejected.effect != effect
+                or rejected.seq <= minimum or rejected.dispatch is not None):
+            return False
+        minimum = rejected.seq
+    proof = after.snapshot.effect_release
+    return (proof is not None and proof.action_id == _id(ref, effect)
+            and proof.actor == before.snapshot.actor
+            and after.snapshot.actor == before.snapshot.actor
+            and after.session_id == before.session_id and after.kind == "probe"
+            and after.request_id == _id(ref, f"effect_release:{effect}")
+            and after.seq > minimum)
+
+
 def _observed_scopes(snapshot):
     # No geometry or inventory is inferred from an empty current view. But
     # an explicitly different world/column epoch cannot certify old work.
@@ -246,15 +272,22 @@ class EffectJournal(MoveJournal):
         if not self.ready():
             raise MoveHold("another unresolved physical reservation remains")
 
-    def retire_released_effect(self, ref, operation, target, before, acks, after):
+    def retire_released_effect(self, ref, operation, target, before, acks, after, fresh=None):
         """Archive only the exact old reservation, without asserting its effect."""
         native = before.session_id
         actor = before.snapshot.actor
         _probe(before, native, _id(ref, "before"), -1)
-        if actor is None or ref.self_id != self.self_id or not released_prefix(operation, before, ref, acks):
+        if actor is None or ref.self_id != self.self_id:
             raise MoveHold("unmatched effect authority release")
-        ack = acks[-1]
-        _probe(after, native, _id(ref, "authority_release"), ack.seq)
+        if fresh is None:
+            if not released_prefix(operation, before, ref, acks):
+                raise MoveHold("unmatched effect authority release")
+            ack = acks[-1]
+            _probe(after, native, _id(ref, "authority_release"), ack.seq)
+        else:
+            effect, issued, ack = fresh
+            if not fresh_release_prefix(operation, before, ref, acks, effect, after, issued, ack):
+                raise MoveHold("unmatched fresh effect authority release")
         previous_scope = _observed_scopes(before.snapshot)
         current_scope = _observed_scopes(after.snapshot)
         if after.snapshot.actor != actor or (
@@ -271,8 +304,9 @@ class EffectJournal(MoveJournal):
             if row is None:
                 raise MoveHold("effect authority release does not match old reservation")
             expected = self._archive(db, "effects", row, "EFFECT_AUTHORITY_RELEASED", dict(
-                actor=asdict(actor), before=before.seq, ack=asdict(ack),
+                actor=asdict(actor), before=before.seq, ack=asdict(ack) if ack else None,
                 acks=[asdict(a) for a in acks], probe=after.seq, probe_id=after.request_id,
+                **({"effect_release": asdict(after.snapshot.effect_release), "issued": issued} if fresh else {}),
             ))
         if not self._retired_readback(expected) or not self.ready():
             raise MoveHold("unknown effect retirement not confirmed")
@@ -425,6 +459,8 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
         before = await channel.probe(epoch, _id(ref, "before"))
     except asyncio.CancelledError:
         raise CancelledBeforeDispatch
+    except TimeoutError as error:
+        raise PreflightReadTimeout(_id(ref, "before")) from error
     if not valid(before):
         raise StaleTarget
     dispatch_phase(ref, operation, "RESERVING", observed=before.seq)
@@ -525,6 +561,29 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
                        cancelled=cancelled)
         return Receipt(ref, None, "EFFECT_AUTHORITY_RELEASED")
 
+    async def retire_fresh(effect, ack=None):
+        expected = authority_effects(operation, before)
+        if (len(acks) >= len(expected) or effect != expected[len(acks)]
+                or acks and (not released_prefix(operation, before, ref, acks)
+                             or any(previous.result != "applied" for previous in acks))):
+            raise MoveHold("effect release prefix not proven")
+        if (not channel.live or channel.epoch != epoch or channel._waiting is not None
+                or channel.actor != before.snapshot.actor):
+            raise MoveHold("effect release probe lacks live owner")
+        release = await channel.probe(epoch, _id(ref, f"effect_release:{effect}"))
+        if (not channel.live or channel.epoch != epoch or channel._waiting is not None
+                or channel.actor != before.snapshot.actor
+                or not fresh_release_prefix(operation, before, ref, acks, effect, release, issued, ack)):
+            raise MoveHold("fresh effect authority release not proven")
+        retired, cancelled = await _fenced_io(
+            joined_io, journal.retire_released_effect, ref, operation, target, before,
+            tuple(acks), release, (effect, issued, ack),
+        )
+        if retired is not True:
+            raise MoveHold("effect authority release not durable")
+        dispatch_phase(ref, operation, "EFFECT_AUTHORITY_RELEASED", seq=release.seq, cancelled=cancelled)
+        return Receipt(ref, None, "EFFECT_AUTHORITY_RELEASED")
+
     for effect, send, fields in steps:
         if operation == "EAT" and (
             not valid(channel.latest)
@@ -567,6 +626,10 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
                             child.send_drop(key, witness=before.request_id, cancel=True), timeout=0.5,
                         )
             raise
+        except TimeoutError:
+            # The timed-out call is never re-issued. If the receive owner
+            # survives, only independently linked terminal evidence can retire it.
+            return await retire_fresh(effect)
         dispatch_phase(ref, operation, "EFFECT_REPLY", effect=effect, action_id=key, seq=ack.seq,
                        result=ack.result, certainty=ack.dispatch, error=ack.error,
                        authority_released=ack.authority_released)
@@ -578,9 +641,15 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
             receipts = [*acks, ack]
             if released_prefix(operation, before, ref, receipts):
                 return await retire_released(receipts)
-        _ack(ack, channel.session, key, effect, acks[-1].seq if acks else issued)
+            if (ack.session_id == channel.session and ack.action_id == key and ack.effect == effect
+                    and ack.dispatch is None and effect in authority_effects(operation, before)):
+                return await retire_fresh(effect, ack)
+        try:
+            _ack(ack, channel.session, key, effect, acks[-1].seq if acks else issued)
+        except MoveHold as error:
+            raise MoveHold("unmatched effect acknowledgement") from error
         if operation == "SWIM" and ack.authority_released is not True:
-            raise MoveHold("aquatic controls release unconfirmed")
+            return await retire_fresh(effect, ack)
         acks.append(ack)
     for index in range(1 if operation == "LOOK" else 5):
         if index:
@@ -644,6 +713,12 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
             )
     if released_prefix(operation, before, ref, acks):
         return await retire_released(acks)
+    if acks and acks[-1].effect in authority_effects(operation, before):
+        ack = acks.pop()
+        try:
+            return await retire_fresh(ack.effect, ack)
+        except MoveHold as error:
+            raise MoveHold(f"ACK without independently observed effect; {error}") from error
     raise MoveHold("ACK without independently observed effect")
 
 

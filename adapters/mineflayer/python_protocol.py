@@ -57,7 +57,7 @@ from relay_v02.walk import (
 
 from .v02_agro import qualified_view
 from .v02_creation import CREATION_EFFECT, CREATION_MODES, CreateReadback, CreationView, PlaceCell
-from .v02_gather import GATHER_MODES, TERRAIN_DIG, Collection, GatherObservation
+from .v02_gather import GATHER_MODES, Collection, GatherObservation
 from .v02_look import LOOK_EFFECT
 from .v02_menu import MENU_EFFECTS, MenuView, decode_menu
 from .v02_release import DropReadback, DropView
@@ -409,6 +409,23 @@ class MineflayerControlRelease:
 
 
 @dataclass(frozen=True, slots=True)
+class MineflayerEffectRelease:
+    """A correlated terminal writer observation, not an effect outcome."""
+    action_id: str
+    actor: MineflayerActor
+
+    def __post_init__(self):
+        _require_probe_request_id(self.action_id)
+        base, sep, effect = self.action_id.rpartition(":")
+        if (not base or not sep or effect not in {
+            *CREATION_EFFECT.values(), *EQUIPMENT_WIRE_EFFECTS, *AGRO_EFFECTS.values(),
+            DROP_EFFECT, "attack_entity", "swim_escape", "dig_block",
+            "look_at_observed", "equip_item", "consume_held",
+        } or type(self.actor) is not MineflayerActor):
+            raise MineflayerAdapterProtocolError("invalid effect release")
+
+
+@dataclass(frozen=True, slots=True)
 class MineflayerRetiredBody:
     """Old incarnation and its observed death, never authority of a new body."""
     entity_id: int
@@ -543,12 +560,20 @@ class MineflayerWaterState:
     grounded: bool | None
     escape: str | None
     escape_status: str | None = None
+    return_status: str | None = None
+    return_distance: int | None = None
 
     def __post_init__(self):
         if (any(v is not None and type(v) is not bool for v in (self.submerged,self.in_water,self.grounded))
                 or self.escape not in (None,"surface","shore")
                 or self.escape_status not in (None,"CLEAR","UNKNOWN","STANCE","UNQUALIFIED","OBSTRUCTED","BOUNDED","INAPPLICABLE")
                 or self.escape_status is not None and ((self.escape is not None) != (self.escape_status == "CLEAR"))
+                or self.return_status not in (None,"NONE","QUALIFIED","BLOCKED","UNKNOWN")
+                or self.return_distance is not None and (
+                    type(self.return_distance) is not int or not 0 <= self.return_distance <= 128
+                    or self.return_status in (None,"NONE"))
+                or self.return_status == "QUALIFIED" and (self.submerged is not True or self.in_water is not True
+                                                         or self.return_distance is None)
                 or self.escape == "surface" and (self.submerged is not True or self.in_water is not True)
                 or self.escape == "shore" and (self.submerged is not False or self.in_water is not True)):
             raise MineflayerAdapterProtocolError("invalid aquatic MOVE observation")
@@ -582,6 +607,7 @@ class MineflayerSnapshot:
     destination_status: MineflayerDestinationStatus | None = None
     menu: MenuView | None = None
     control_release: MineflayerControlRelease | None = None
+    effect_release: MineflayerEffectRelease | None = None
     retired_body: MineflayerRetiredBody | None = None
     water_state: MineflayerWaterState | None = None
     # Optional ordinary observed-step qualification, never a MOVE grant.
@@ -603,6 +629,12 @@ class MineflayerSnapshot:
             or self.actor != self.control_release.actor or self.retired_body is not None
         ):
             raise MineflayerAdapterProtocolError("unmatched MOVE control release")
+        if self.effect_release is not None and (
+            type(self.effect_release) is not MineflayerEffectRelease
+            or self.actor != self.effect_release.actor or self.retired_body is not None
+            or self.control_release is not None
+        ):
+            raise MineflayerAdapterProtocolError("unmatched effect release")
         if self.retired_body is not None and (
             type(self.retired_body) is not MineflayerRetiredBody
             or type(self.actor) is not MineflayerActor
@@ -651,7 +683,7 @@ class MineflayerSnapshot:
             p = self.position
             for block in self.observed_objects.adjacent_walls:
                 if (
-                    block.block not in TERRAIN_DIG
+                    block.block in {"air", "cave_air", "void_air", "water", "lava", "unknown"}
                     or abs(block.x - math.floor(p.x)) + abs(block.z - math.floor(p.z)) != 1
                     or block.y not in (math.floor(p.y), math.floor(p.y) + 1)
                     or math.dist((p.x, p.y + 1.6, p.z),
@@ -847,6 +879,12 @@ class MineflayerObservation(MineflayerMessage):
             if (self.kind != "probe" or match is None or int(match[1]) > 127
                     or self.snapshot.health <= 0 or not stop_proof.actor.spawn_seq < self.seq < 2**53):
                 raise MineflayerAdapterProtocolError("MOVE control release outside linked live probe")
+        effect_release = self.snapshot.effect_release
+        if effect_release is not None:
+            base, _, effect = effect_release.action_id.rpartition(":")
+            if (self.kind != "probe" or self.request_id != base + ":effect_release:" + effect
+                    or self.snapshot.health <= 0 or not effect_release.actor.spawn_seq < self.seq < 2**53):
+                raise MineflayerAdapterProtocolError("effect release outside linked live probe")
         retired = self.snapshot.retired_body
         if retired is not None and (
             self.kind != "spawn" or self.request_id is not None or self.snapshot.health <= 0
@@ -1012,6 +1050,12 @@ class MineflayerObservation(MineflayerMessage):
                    or abs(math.floor(pos.x) - d.x) + abs(math.floor(pos.z) - d.z) != 1
                    for d in drops):
                 raise MineflayerAdapterProtocolError("descent not bound to current adjacent landing")
+            local = [d for d in (*step.walk.fixed_destinations, destination)
+                     if d is not None and d.kind == "step"]
+            if any(pos.y != math.floor(pos.y) or not -3 <= d.y - pos.y <= 1
+                   or abs(math.floor(pos.x) - d.x) + abs(math.floor(pos.z) - d.z) != 1
+                   for d in local):
+                raise MineflayerAdapterProtocolError("step not bound to current adjacent landing")
         if step is not None and step.walk is not None and (
             not valid_approaches(step.walk.approaches, self.seq)
             or not valid_fixed_destinations(step.walk.fixed_destinations, step.source_seq)
@@ -1274,6 +1318,24 @@ class MineflayerCommandError(MineflayerMessage):
 
 
 @dataclass(frozen=True, slots=True)
+class MineflayerRetiredObserve(MineflayerMessage):
+    """Refused queued old-body read, not an observation or effect result."""
+    request_id: str
+    actor: MineflayerActor
+    death_seq: int
+    capture: str
+
+    def __post_init__(self) -> None:
+        MineflayerMessage.__post_init__(self)
+        _require_probe_request_id(self.request_id)
+        _require_seq(self.death_seq)
+        if (type(self.actor) is not MineflayerActor or not 0 <= self.actor.entity_id < 2**53
+                or not 0 < self.actor.spawn_seq < self.death_seq < self.seq < 2**53
+                or self.capture not in ("BOUND_OLD", "DEAD_UNBOUND")):
+            raise MineflayerAdapterProtocolError("invalid retired observe scope")
+
+
+@dataclass(frozen=True, slots=True)
 class MineflayerShutdownAck(MineflayerMessage):
     pass
 
@@ -1290,6 +1352,7 @@ MineflayerDecodedMessage = Union[
     MineflayerConnectionEnd,
     MineflayerAdapterErrorMessage,
     MineflayerCommandError,
+    MineflayerRetiredObserve,
     MineflayerShutdownAck,
 ]
 
@@ -1361,6 +1424,8 @@ class MineflayerStreamDecoder:
             if stop is not None and (self._last_stop != (stop.action_id, stop.actor)
                                      or self._body_actor != stop.actor):
                 raise MineflayerAdapterProtocolError("control release has no matching stream STOP")
+            if snapshot.effect_release is not None and self._body_actor != snapshot.effect_release.actor:
+                raise MineflayerAdapterProtocolError("effect release has no matching stream body")
             retired = snapshot.retired_body
             if retired is not None and self._last_death != (retired.actor, retired.death_seq):
                 raise MineflayerAdapterProtocolError("retired body has no matching stream death")
@@ -1678,6 +1743,14 @@ def parse_mineflayer_line(
             message=_decoded_text("command error message", payload["message"]),
         )
 
+    if message_type == "retired_observe":
+        _require_exact_keys("retired_observe", payload,
+                            {"type", "session_id", "seq", "request_id", "actor", "death_seq", "capture"})
+        actor = _require_mapping("retired observe actor", payload["actor"])
+        _require_exact_keys("retired observe actor", actor, {"entity_id", "spawn_seq"})
+        return MineflayerRetiredObserve(session_id, seq, payload["request_id"],
+                                       MineflayerActor(**actor), payload["death_seq"], payload["capture"])
+
     if message_type == "shutdown_ack":
         _require_exact_keys(
             "shutdown_ack",
@@ -1910,9 +1983,9 @@ def encode_swim_effect(action_id: str, witness: str, target: str) -> str:
 def _decode_water_state(value):
     row=_require_mapping("water_state",value)
     _require_exact_keys("water_state",row,{"submerged","in_water","grounded","escape"}
-                        | ({"escape_status"} if "escape_status" in row else set()))
+                        | (set(row) & {"escape_status","return_status","return_distance"}))
     return MineflayerWaterState(row["submerged"],row["in_water"],row["grounded"],row["escape"],
-                               row.get("escape_status"))
+                               row.get("escape_status"),row.get("return_status"),row.get("return_distance"))
 
 
 def encode_sleep_effect(action_id: str, effect: str, *, witness: str, bed=None) -> str:
@@ -2108,7 +2181,7 @@ def _decode_snapshot(
             "nearby_entities_coverage",
         } | (payload.keys() & {
             "readiness", "actor", "environment_features", "environment_cells", "observed_objects",
-            "control_release", "retired_body",
+            "control_release", "effect_release", "retired_body",
         })
         | ({"look_focus"} if look and "look_focus" in payload else set())
         | ({"water_state"} if move == OBSERVED_STEPS and "water_state" in payload else set())
@@ -2203,6 +2276,13 @@ def _decode_snapshot(
         binding = _require_mapping("control release actor", proof["actor"])
         _require_exact_keys("control release actor", binding, {"entity_id", "spawn_seq"})
         control_release = MineflayerControlRelease(proof["action_id"], MineflayerActor(**binding))
+    effect_release = None
+    if "effect_release" in payload:
+        proof = _require_mapping("effect release", payload["effect_release"])
+        _require_exact_keys("effect release", proof, {"action_id", "actor"})
+        binding = _require_mapping("effect release actor", proof["actor"])
+        _require_exact_keys("effect release actor", binding, {"entity_id", "spawn_seq"})
+        effect_release = MineflayerEffectRelease(proof["action_id"], MineflayerActor(**binding))
     retired_body = None
     if "retired_body" in payload:
         proof = _require_mapping("retired body", payload["retired_body"])
@@ -2251,7 +2331,7 @@ def _decode_snapshot(
         nearby_entities=nearby_entities,
         nearby_entities_coverage=nearby_entities_coverage,
         actor=actor,
-        control_release=control_release, retired_body=retired_body,
+        control_release=control_release, effect_release=effect_release, retired_body=retired_body,
         footing=footing,
         walk_qualification=payload.get("walk_qualification"),
         destination_status=destination_status,

@@ -320,3 +320,30 @@ def test_uncertain_unmatched_landing_does_not_infer_alternate_authority():
                      reason="POSE_UNCONFIRMED", goal_ids=("explore",))
     assert offer(area, frame(2)) is None
     assert not area.current_obstructions(area._frame)
+
+
+def test_uncertain_search_fades_with_positive_current_grant_but_not_physical_block():
+    area = AreaExploration()
+    first = offer(area, frame(1))
+    terminal = frame(2, walk=False)
+    area.finish_move(first, terminal, blocked=False, uncertain=True,
+                     reason="PLAN_NO_PROGRESS", goal_ids=("explore",))
+    current = replace(frame(3), observed_at=60_019)
+    attempt = offer(area, current)
+    assert area.repeated_search(attempt, "explore", current)
+    current = replace(frame(4), observed_at=60_020)
+    attempt = offer(area, current)
+    assert not area.repeated_search(attempt, "explore", current)
+    ended = replace(frame(5, walk=False), observed_at=60_030)
+    area.finish_move(attempt, ended, blocked=False, uncertain=True,
+                     reason="PLAN_NO_PROGRESS", goal_ids=("explore",))
+    # The second independent refusal reinforces the remaining judgement.
+    current = replace(frame(6), observed_at=120_030)
+    attempt = offer(area, current)
+    assert area.repeated_search(attempt, "explore", current)
+    current = replace(frame(7), observed_at=180_030)
+    attempt = offer(area, current)
+    assert not area.repeated_search(attempt, "explore", current)
+    area.finish_move(attempt, replace(frame(8, walk=False), observed_at=180_040),
+                     blocked=True, reason="FOOT_CLEARANCE", goal_ids=("explore",))
+    assert offer(area, replace(frame(9), observed_at=1_000_000)) is None

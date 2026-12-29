@@ -13,6 +13,17 @@ Ordinary push and uncorrelated probe formats remain compatible. IDs are
 bounded ASCII in both languages. This does not enable MOVE, reserve a WAL
 row, authorize an effect, or claim that a correlated probe proves settling.
 
+When an `observe` with a fresh request ID is refused at a positively observed
+body-death fence, `retired_observe` may identify its Native session, sequence,
+request ID, old actor incarnation and death sequence. Its capture distinguishes
+an admitted old-body queue entry from a read decoded without a live body in
+the same known death scope. The host consumes a refusal only once, for an
+exact already-pending or timed-out old read recorded at that actor's death;
+there is no body sample, current grant, effect result, control release or WAL
+settlement. A late refusal cannot complete a concurrent new-body read. Unknown,
+duplicate, contradictory, uncorrelated and non-read replies remain strict
+faults; a new body or elapsed time alone never authorizes a refusal.
+
 The legacy `PhysicalActionJournal` and `PhysicalIssueAdmission` with verified
 canonical MOVE source/proof requirements are not present on current main.
 The bounded DEV issuer uses a single explicitly provisioned ledger only

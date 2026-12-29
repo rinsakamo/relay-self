@@ -177,6 +177,12 @@ def question_payload(source: QuestionInput, *, model: str, max_tokens: int) -> d
             "Consider a different feasible means grounded in current facts and known conditions, "
             "not another identical retry. If the original purpose is inactive, only reflect on the past."
         )
+    if '"purpose_progress":' in source.prompt:
+        instructions += (
+            " purpose_progress is the unverified aim. retrieved_verification is a past effect. Prefer a useful"
+            " direct_tests alias or new offered condition; remeasure_tests need new evidence to be useful. Empty"
+            " direct_tests means no fitted direct test, not impossibility. REFLECT is valid."
+        )
     if source.recalled_hypotheses:
         instructions += (
             " Retrieved hypotheses are old untested ideas, not observations or knowledge."
@@ -202,7 +208,7 @@ def question_payload(source: QuestionInput, *, model: str, max_tokens: int) -> d
             " This is a suggestion for one prerequisite goal, never an action, recipe, or plan."
             " Do not invent or change any requirement."
         )
-    if source.long_goal_options or source.long_goal_plan_ids:
+    if source.long_goal_options or source.long_goal_plan_ids or source.will_enabled:
         # Separate optional branches keep enum aliases exact; grammar never
         # accepts an arbitrary symbolic condition or action name.
         steps = []
@@ -219,16 +225,30 @@ def question_payload(source: QuestionInput, *, model: str, max_tokens: int) -> d
             maintain={"type": "array", "items": _bounded_text(64), "maxItems": 3},
         )
         allowed = [{"type": "null"}]
-        if steps:
+        if steps and not source.will_enabled:
             allowed.append(_record(**fields))
-        if source.long_goal_plan_ids:
-            existing = {"enum": list(source.long_goal_plan_ids)}
+        ordinary_ids = [key for key in source.long_goal_plan_ids if key not in source.will_plan_ids]
+        if ordinary_ids:
+            existing = {"enum": ordinary_ids}
             # Empty steps with an exact existing ID explicitly cancel;
             # otherwise revise by stating a new bounded condition sequence.
             allowed.append(_record(**(fields | {
                 "steps": dict(fields["steps"], minItems=0, maxItems=12 if steps else 0),
                 "replace_id": existing,
             })))
+        if source.will_enabled or source.will_plan_ids:
+            meta = dict(reason=_bounded_text(128), importance={"enum": ["LOW", "MID", "HIGH"]})
+            for mode in ("PURPOSE", "PLAN", "WITHDRAW", "COMPLETE"):
+                if mode == "PLAN" and not steps:
+                    continue
+                typed = fields | meta | {"will_mode": {"const": mode}}
+                if mode != "PLAN":
+                    typed["steps"] = {"type": "array", "items": {}, "maxItems": 0}
+                if source.will_enabled and mode in ("PURPOSE", "PLAN"):
+                    allowed.append(_record(**typed))
+                eligible = source.will_complete_ids if mode == "COMPLETE" else source.will_plan_ids
+                if eligible:
+                    allowed.append(_record(**typed, replace_id={"enum": list(eligible)}))
         schema["properties"]["result"]["properties"]["long_goal"] = {"anyOf": allowed}
         instructions += (
             " LONG_GOAL: intent.proposal contains purpose, ordered steps by exact long_goal_options refs, and maintain."
@@ -236,6 +256,21 @@ def question_payload(source: QuestionInput, *, model: str, max_tokens: int) -> d
             " Choose useful plausible conditions, not invented facts. Use existing plan replace_id to revise"
             " or empty steps to cancel that ID. L1 remains free; use only necessary steps and short text."
         )
+        if source.will_enabled or source.will_plan_ids:
+            instructions += (
+                " Will is a self-chosen future purpose, not a fixed task or action."
+                " Consider the Self's Soul, understanding, recurrent needs and lived experiences."
+                " Different Selves may choose different purposes; REFLECT/no new purpose is valid."
+                " To form or review Will use LONG_GOAL with reason, importance LOW/MID/HIGH and will_mode:"
+                " PURPOSE with empty steps to retain an aim without a known method,"
+                " PLAN with grounded condition refs, or WITHDRAW with an exact existing Will ID and empty steps."
+                " After all current plan conditions are observed, choose COMPLETE only if that same Will's"
+                " purpose was actually achieved; otherwise plan another condition or keep the purpose."
+                " COMPLETE has empty steps and the exact existing Will ID."
+                " Revise a presented Will only by its exact replace_id; do not erase it for temporary danger,"
+                " missing resources or interrupted work. Reduce importance or withdraw only if the aim changed."
+                " No invented fact or forced action; L1 remains free."
+            )
         if isinstance(source.review, FailureEvidence) and source.review.strategy.recipe[0] == "purpose":
             instructions += (
                 " If active reviewed_goal is still unmet and the supplied condition refs give a useful "
@@ -290,6 +325,9 @@ def question_payload(source: QuestionInput, *, model: str, max_tokens: int) -> d
     if source.knowledge_refs:
         operations = _operations(source.presented_ids)
         operations[0]["properties"]["lenses"] = {"const": ["WORLD"]}
+        if source.analogy_ref is not None:
+            for operation in operations:
+                operation["properties"]["epistemic_status"] = {"enum": ["INFERRED", "HYPOTHETICAL", "UNKNOWN"]}
         schema["properties"]["understanding_delta"] = {"anyOf": [
             {"type": "null"}, _record(
                 knowledge_id={"enum": list(source.knowledge_refs)},
@@ -310,6 +348,15 @@ def question_payload(source: QuestionInput, *, model: str, max_tokens: int) -> d
     if source.knowledge_refs:
         instructions += (" ACTION_OBSERVED_OUTCOME is one historical local execution at the stated cell;"
                          " not a general rule, current physical authority or evidence of another Skill's result.")
+    if '"related_understanding":' in source.prompt:
+        instructions += (" Related understanding is read-only: use it as conditional past reasoning; "
+                         "the present World, body and observed outcome still need separate confirmation.")
+    if source.analogy_ref is not None:
+        instructions += (" HISTORICAL_ANALOGY relates only the stated past measurement and a currently "
+                         "qualified similar operation. You may use it to form a conditional INFERRED "
+                         "understanding or propose an ordinary current goal, not as a current result or "
+                         "permission. The conditions of the new place and its result remain unverified; "
+                         "a block removal is not a successful MOVE. Revise the condition on contrary evidence.")
     if source.material_offer:
         offer = source.material_offer
         fields = dict(evidence_id={"const": offer.record_id}, subject={"const": offer.subject},
@@ -398,6 +445,9 @@ def dream_payload(source: DreamInput, *, model: str, max_tokens: int) -> dict:
             " may be unknown. Preserve uncertainty: REMEMBERED for past evidence, INFERRED or HYPOTHETICAL"
             " for tentative conclusions. Neither a past experience nor a hypothesis is present authority."
             " Prioritize useful Self-specific or World-specific results and exceptions over ordinary common knowledge."
+            " Compress repeated related evidence into conditional INFERRED understanding when justified."
+            " A single measured action supports only that effect, not another action or a causal chain."
+            " Preserve counterexamples and note the conditions needed to test applicability again."
             " Do not infer a universal rule, current target or permission. ADD only when justified;"
             " if no Understanding IDs are supplied, ADD is the only allowed change. [] is valid."
         )

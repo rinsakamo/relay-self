@@ -19,6 +19,7 @@ from relay_v02.storage import create
 from test_v02_a2 import until
 from test_v02_b1_stop import events, started
 from test_v02_c_sleep import BED, SETTINGS, SelectSleep, SleepChild
+from test_v02_choice_restoration import ignoring_defer_for_qualification
 
 
 class ScopedSleep(SleepChild):
@@ -109,7 +110,8 @@ def test_actual_sleep_records_historical_bed_but_cannot_restore_home(tmp_path, m
             assert candidate.historical_bed_match
             # A subsequent ordinary SELECT compile may include the current
             # hint; no new L1 request is forced merely by the annotation.
-            compiled, _, _ = second.execution.cognition.context.compile(4096)
+            with ignoring_defer_for_qualification(second.execution.cognition.context):
+                compiled, _, _ = second.execution.cognition.context.compile(4096)
             visible = next(v for v in json.loads(compiled)["options"].values()
                            if v != "DEFER" and v["skill"]["skill_id"]=="SLEEP")
             assert visible["remembered_bed"]["relationship"] == "MATCHES_CURRENT_OBSERVED_BED_CELL_WORLD_IDENTITY_UNKNOWN"

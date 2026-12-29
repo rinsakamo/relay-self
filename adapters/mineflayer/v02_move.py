@@ -56,6 +56,15 @@ class NotDispatched(RuntimeError):
     stage = "NOT_DISPATCHED"
 
 
+class PreflightReadTimeout(NotDispatched):
+    """A read-only preflight timed out before reservation or physical dispatch."""
+    stage = "PRE_START_READ_TIMEOUT"
+
+    def __init__(self, key):
+        super().__init__("read-only observation timed out before reservation")
+        self.key = key
+
+
 class StoppedBeforeDispatch(NotDispatched):
     """The local stop fence refused the operation before any START/send."""
 
@@ -592,8 +601,6 @@ class _Settling:
         if type(now_ns) is not int or now_ns <= self.last_ns:
             raise MoveHold("invalid monotonic MOVE witness")
         elapsed = now_ns - self.stop_ns
-        if elapsed > _SETTLING_NS:
-            raise MoveHold("MOVE settling deadline exceeded")
         tick = _tick(probe)
         if tick < self.tick:
             raise MoveHold(
@@ -602,6 +609,8 @@ class _Settling:
         position = _position(probe)
         if not all(map(math.isfinite, position)):
             raise MoveHold("invalid MOVE position")
+        if elapsed > _SETTLING_NS:
+            raise PoseUnsettled("MOVE settling deadline exceeded")
         delta = math.dist(self.position, position) if self.position is not None else 0.0
         self.tick, self.position, self.last_ns = tick, position, now_ns
         if elapsed <= _COAST_NS:
@@ -700,6 +709,12 @@ async def issue_move_dev(
         before = await _bounded(transport.probe, _id(ref, "before"))
     except asyncio.CancelledError:
         raise CancelledBeforeDispatch
+    except TimeoutError as error:
+        # The runtime has a sole, independently correlated observation reader.
+        # The direct DEV reader cannot safely consume a timed-out reply later.
+        if getattr(transport, "correlated_preflight_reads", False) is not True:
+            raise
+        raise PreflightReadTimeout(_id(ref, "before")) from error
     _probe(before, native_session, _id(ref, "before"), -1)
     _tick(before)
     scope = {"step": before} if before.snapshot.footing is not None else {}
@@ -763,10 +778,16 @@ async def issue_move_dev(
     windows = _Settling(before, stop_ack_ns)
     proofs, observed_ns = [], []
 
+    # Bound Runtime retains a single read owner across read-only timeouts.
+    # The exclusive DEV transport cannot prove that correlation survived a
+    # cancelled receive, so it cannot reuse an older STOP witness.
+    release_current = getattr(transport, "release_current", None)
+
     async def retire_unknown(probe, error):
         release = probe.snapshot.control_release
         if (release is None or release.action_id != _id(ref, "stop")
-                or release.actor != before.snapshot.actor or probe.snapshot.actor != release.actor):
+                or release.actor != before.snapshot.actor or probe.snapshot.actor != release.actor
+                or release_current is not None and not release_current(probe)):
             raise error
         retired, cancelled = await _fenced_io(
             joined_io, journal.retire_move_after_stop, ref, native_session,
@@ -774,41 +795,58 @@ async def issue_move_dev(
         )
         if retired is not True:
             raise MoveHold("released MOVE could not be durably retired") from error
+        if release_current is not None and not release_current(probe):
+            # The old release remains archived; do not admit follow-up reads
+            # or motion on a changed/uncertain attachment.
+            raise MoveHold("MOVE body changed during control retirement") from error
         dispatch_phase(ref, "MOVE", "CONTROL_RELEASED_POSE_UNKNOWN", seq=probe.seq,
                        reason=str(error)[:200], cancelled=cancelled)
         return MoveEvidence(before, started, stopped, tuple(proofs), tuple(observed_ns),
                             stop_ack_ns, cancelled_after_settlement=cancelled,
                             released_without_pose=True)
 
-    async with asyncio.timeout(_SETTLING_NS / 1e9):
-        for index in range(_MAX_PROBES):
-            probe = await _bounded(transport.probe, _id(ref, f"after:{index}"))
-            _probe(
-                probe,
-                native_session,
-                _id(ref, f"after:{index}"),
-                proofs[-1].seq if proofs else stopped.seq,
-            )
-            proofs.append(probe)
-            observed_ns.append(monotonic_ns())
-            if watch_error is not None:
-                return await retire_unknown(probe, watch_error)
-            try:
-                settled = windows.add(probe, observed_ns[-1])
-            except PoseUnsettled as error:
-                # The separate fresh Native control-release observation,
-                # not a STOP ACK alone, can retire this unknown outcome.
-                return await retire_unknown(probe, error)
-            if settled:
-                break
-            if index + 1 < _MAX_PROBES:
-                await asyncio.sleep(0.05)
-        else:
-            # All bounded probes were read but no settled position emerged.
-            # Only the latest correlated positive release is sufficient.
-            if not proofs:
-                raise MoveHold("MOVE settling observation windows incomplete")
-            return await retire_unknown(proofs[-1], MoveHold("MOVE settling observation windows incomplete"))
+    retirement = None
+    try:
+        async with asyncio.timeout(_SETTLING_NS / 1e9):
+            for index in range(_MAX_PROBES):
+                probe = await _bounded(transport.probe, _id(ref, f"after:{index}"))
+                _probe(
+                    probe,
+                    native_session,
+                    _id(ref, f"after:{index}"),
+                    proofs[-1].seq if proofs else stopped.seq,
+                )
+                proofs.append(probe)
+                observed_ns.append(monotonic_ns())
+                if watch_error is not None:
+                    retirement = (probe, watch_error)
+                    break
+                try:
+                    settled = windows.add(probe, observed_ns[-1])
+                except PoseUnsettled as error:
+                    # Separate release from pose proof, never infer release
+                    # from the STOP ACK alone.
+                    retirement = (probe, error)
+                    break
+                if settled:
+                    break
+                if index + 1 < _MAX_PROBES:
+                    await asyncio.sleep(0.05)
+            else:
+                if not proofs:
+                    raise MoveHold("MOVE settling observation windows incomplete")
+                retirement = (proofs[-1], MoveHold("MOVE settling observation windows incomplete"))
+    except TimeoutError as error:
+        # Missing a later read-only observation does not revoke the last
+        # independently accepted, still-current physical release witness.
+        # No proof, contradictory evidence, or a lost owner stays HOLD.
+        if not proofs or release_current is None or not release_current(proofs[-1]):
+            raise
+        retirement = (proofs[-1], error)
+    # Retire outside the pose sampling deadline. The durable writer must
+    # finish/read back independently of that deadline, never be retried.
+    if retirement is not None:
+        return await retire_unknown(*retirement)
     proof = MoveEvidence(before, started, stopped, tuple(proofs), tuple(observed_ns), stop_ack_ns)
     cancelled = await settle_confirmed(joined_io,
                                        lambda: journal.confirmed_move(ref, native_session, control),

@@ -174,3 +174,66 @@ test('two independently settled wall edits reopen a supported direction, not the
   assert.equal(s.writes(),2)
   assert.deepEqual([s.actor.position.x,s.actor.position.y,s.actor.position.z],[.5,64,.5])
 })
+
+test('observed non-legacy solid wall qualifies DIG while unsafe upper remains excluded', async () => {
+  const s=pit()
+  s.bot.registry.blocksByName.oak_log={defaultState:12}
+  s.bot.registry.blocksByName.sand={defaultState:13}
+  const timber={name:'oak_log',stateId:12,shapes:cube}
+  s.blocks.set('-1:65:0',timber)
+  s.blocks.set('0:65:-1',timber)
+  s.blocks.set('0:66:-1',{name:'sand',stateId:13,shapes:cube})
+  const seen=s.read()
+  assert.ok(seen.adjacentWalls.some(b=>b.x===-1&&b.y===65&&b.block==='oak_log'))
+  assert.ok(!seen.adjacentWalls.some(b=>b.x===0&&b.y===65&&b.z===-1))
+  const gather=gatherObserver(s.bot,s.columns,s.environment,{ handKnown:()=>true,serverIncarnation:()=>null },()=>true,'both')
+  s.bot.emit('inject_allowed')
+  const row={readiness:{hand:true,nearby:true},nearby_entities_coverage:{truncated:false},
+    observed_objects:{level:'fixture',epoch:1,blocks:seen.blocks,drops:[],adjacent_walls:seen.adjacentWalls}}
+  gather.before('edge:before',row)
+  const pending=gather.dig({witness:'edge:before',action_id:'edge:dig_block',cell:[-1,65,0]},
+    {id:'edge:before',stage:'ready'},false)
+  s.settle(new Vec3(-1,65,0));await pending
+  assert.deepEqual(gather.proof('edge:after:0').removed,[-1,65,0])
+})
+
+test('long route broad occupancy does not veto independently swept adjacent step', () => {
+  const s=pit()
+  const registry=require('prismarine-registry')('1.21.8')
+  const Block=require('prismarine-block')(registry)
+  const {Physics}=require('prismarine-physics')
+  for(const x of [1,2])s.blocks.set(`${x}:63:0`,dirt)
+  Object.assign(s.actor,{uuid:'fixture-self',type:'player',effects:{},attributes:{},velocity:new Vec3(0,-.0784,0)})
+  const obstacle={id:3,position:new Vec3(1.5,64,.99),width:.02,height:.2}
+  Object.assign(s.bot,{version:'1.21.8',registry,physics:Physics(registry,{}),physicsEnabled:true,
+    world:{},entities:{2:s.actor,3:obstacle},food:20,foodSaturation:0,inventory:{slots:[],items:()=>[]},
+    time:{timeOfDay:100,day:0,isDay:true},look:assert.fail,getControlState:()=>false,
+    blockAt(point){const p=point.floored();const name=s.blocks.get(key(p))?.name??(p.y<=59?'dirt':'air')
+      const block=Block.fromStateId(registry.blocksByName[name].defaultState,0);block.position=p;return block}})
+  s.bot._client.state='play';s.bot.game.dimension='overworld'
+  const steps=observedSteps(s.bot,{active:()=>false,steer:assert.fail,stop:assert.fail},s.columns,()=>null,true,true,()=>0)
+  s.bot.emit('inject_allowed')
+  const sample=()=>({...snapshotFromBot(s.bot,undefined,{handKnown:()=>true,currentEntity:()=>true}),actor:{entity_id:2,spawn_seq:1}})
+  const before=steps.project(sample(),1)
+  assert.ok(before?.walk)
+  assert.deepEqual(before.walk.frontiers??[],[])
+  const step=before.walk.fixed_destinations?.find(row=>row.kind==='step')
+  assert.deepEqual(step&&[step.x,step.y,step.z],[1,64,0])
+  // Move the same actual obstacle onto the swept player path, invalidating
+  // the current short grant. No motion is authorized from its old witness.
+  obstacle.position.z=.5
+  const command={witness:'local:before',action_id:'local:start',step_seq:before.source_seq,
+    pulse_ms:200,state:true,control:before.walk.control,remaining:1,
+    destination:`place:${step.seq}:${step.x}:${step.y}:${step.z}`}
+  assert.equal(steps.admit(sample(),{id:command.witness,footing:before},command),false)
+  const after=steps.project(sample(),2)
+  assert.ok(!after?.walk.fixed_destinations?.some(row=>row.kind==='step'))
+  obstacle.position.z=.99
+  const recovered=steps.project(sample(),3)
+  const fresh=recovered?.walk.fixed_destinations?.find(row=>row.kind==='step')
+  assert.ok(fresh)
+  Object.assign(command,{step_seq:recovered.source_seq,control:recovered.walk.control,
+    destination:`place:${fresh.seq}:${fresh.x}:${fresh.y}:${fresh.z}`})
+  assert.equal(steps.admit(sample(),{id:command.witness,footing:recovered},command),true)
+  assert.deepEqual([s.actor.position.x,s.actor.position.y,s.actor.position.z],[.5,64,.5])
+})

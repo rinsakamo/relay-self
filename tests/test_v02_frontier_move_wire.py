@@ -83,8 +83,8 @@ def test_frontier_uses_one_wal_and_only_observed_terminal_progress(tmp_path, mon
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
+    if terminal == "LOST_STOP":
+        monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
 
     async def scenario():
         world = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"LOOK", "MOVE"}))
@@ -205,8 +205,6 @@ def test_frontier_common_route_requires_actual_direction_and_radial_settled_pose
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
 
     async def scenario():
         world = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"MOVE", "LOOK"}))
@@ -254,8 +252,6 @@ def test_frontier_stop_diagnostic_once_then_only_a_fresh_real_lane_can_reopen(
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
     monkeypatch.setattr(v02_live.trace, "emit", emit)
 
     async def scenario():
@@ -308,8 +304,6 @@ def test_frontier_action_rejects_success_without_matching_precise_pose(tmp_path,
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
 
     async def scenario():
         world = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"MOVE", "LOOK"}))

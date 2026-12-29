@@ -202,8 +202,8 @@ def configured(tmp_path, monkeypatch, case, *, approach=False, height_delta=0, r
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
+    if case == "timeout":  # Missing drive-watch reply.
+        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
     return root, journal, child, world
 
 
@@ -353,6 +353,7 @@ def test_normal_shutdown_missing_stop_ack_is_not_settled(tmp_path, monkeypatch):
         child.sent.append("stop")
 
     monkeypatch.setattr(child, "send_clear_controls", drop_ack)
+    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
 
     async def scenario():
         backend = WalkOnce()

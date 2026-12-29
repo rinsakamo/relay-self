@@ -163,7 +163,8 @@ def test_same_open_meter_new_world_offer_wakes_once_and_ordinary_goal_stays_weak
             await session.perception.wait_through(seq)
             await until(lambda: session.execution.defers == 2)
             second = by_skill(backend.prompts[1])
-            assert second.keys() == {"MOVE", "EAT"}
+            assert second.keys() == {"MOVE"}  # The unchanged EAT was already declined.
+            assert any(c.skill.operation == "EAT" for c in session.execution.capability.candidates())
             assert second["MOVE"]["skill"]["target"] == f"step:{seq}"
             assert session.perception.get("StepTarget").state.value != old
             assert session.perception.get("StepOpen").state.value == 1

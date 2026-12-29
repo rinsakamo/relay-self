@@ -1868,3 +1868,34 @@ test('bare START vs canonical sampled subject: 31 same-birth drop requests and t
     assert.equal(f.writes.length,0) // Admission alone never actuates.
   }
 })
+
+// Return from the far arm of a U hallway. The initial reverse direction
+// increases distance to home for more than the ordinary eight-edge horizon.
+for(const change of ['none','no_history','forced','world','wall'])test('actual traversed flat route resolves local no-progress toward same fixed home: '+change,()=>{
+ let home=null,blocked=false
+ const f=fixture({home:()=>home,blockMap:p=>p.y===-1?'grass_block':
+   blocked&&p.x===1&&p.z===4&&p.y>=0&&p.y<=2?'stone':
+   p.y>=0&&p.y<=2&&!(p.x>=0&&p.x<=11&&(p.z===0||p.z===4)||p.x===11&&p.z>=0&&p.z<=4)?'stone':'air'})
+ function travel(yaw,stop){
+   f.self.yaw=yaw;f.bot.setControlState('forward',true)
+   for(let i=0;i<200&&!stop();i++)f.tick()
+   f.bot.setControlState('forward',false)
+   for(let i=0;i<20;i++)f.tick()
+   assert.ok(stop(),JSON.stringify(xyz(f.self.position)))
+ }
+ travel(-Math.PI/2,()=>f.self.position.x>11.05)
+ travel(Math.PI,()=>f.self.position.z>4.05)
+ travel(Math.PI/2,()=>f.self.position.x<.95)
+ home={x:0,y:0,z:0}
+ if(change==='no_history')f.bot.emit('respawn')
+ if(change==='forced')f.bot.emit('forcedMove')
+ if(change==='world')f.bot.world={}
+ if(change==='wall')blocked=true
+ if(change!=='none'){
+   assert.ok(!f.project()?.walk.fixed_destinations?.some(d=>d.kind==='home'))
+   return
+ }
+ const r=f.begin('witness-return',false,'home')
+ assert.equal(f.follow(r).status,'ARRIVED',JSON.stringify(f.trajectory.slice(-5)))
+ assert.equal(f.finish(r).status,'ARRIVED')
+})

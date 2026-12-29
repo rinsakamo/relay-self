@@ -94,13 +94,14 @@ def test_same_safe_defer_does_not_consume_or_repeat_question(tmp_path):
             assert cap.question(RESERVE_FOOD_NEED) is not None
             assert not body.calls and not events(session, "RUN_ENDED")
             # An independently observed ingredient now creates a material
-            # choice. DEFER was not consumption: the same QUESTION can still
-            # compete on a genuine separate ordinary decision.
+            # choice. DEFER was not consumption: the same QUESTION remains
+            # a Goal, but its unchanged premise is not the fresh option.
             body.drop_ids = [40]
             await session.perception.wait_through(body.publish())
             await until(lambda: len(backend.selects) == 2)
             rows = [r for r in backend.selects[-1]["options"].values() if r != "DEFER"]
-            assert {r["skill"]["skill_id"] for r in rows} >= {"QUESTION", "PICKUP"}
+            assert {r["skill"]["skill_id"] for r in rows} == {"PICKUP"}
+            assert cap.question(RESERVE_FOOD_NEED) is not None
             assert not cap.exploration.target_need(RESERVE_FOOD_NEED).attempted
             assert not body.calls
         finally:

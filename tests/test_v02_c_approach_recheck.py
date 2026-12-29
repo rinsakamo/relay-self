@@ -17,10 +17,11 @@ from test_v02_c_walk_native import WalkOnce
 @pytest.mark.parametrize("alternate", [False, True])
 def test_stale_offer_reconsideration_is_bounded(tmp_path, monkeypatch, alternate):
     root, journal, child, world = configured(tmp_path, monkeypatch, "arrival", approach=True)
-    lost = []
+    lost, details = [], []
     def trace(name, **data):
         if name == "execution.not_applied":
             lost.append(data["reason"])
+            details.append(data)
 
     monkeypatch.setattr(dev_trace, "emit", trace)
 
@@ -52,6 +53,10 @@ def test_stale_offer_reconsideration_is_bounded(tmp_path, monkeypatch, alternate
                 s.execution.pending.clear()
             model.requests[0].reply.set_result("A")
             await until(lambda: lost == ["RECHECK_UNAVAILABLE"])
+            row, = details
+            assert row["recheck_reason"] == ("APPROACH_GRANT_MISSING" if alternate else "WALK_GRANT_UNAVAILABLE")
+            assert row["recheck_target"] == original.skill.target
+            assert row["observed_sequence"] > row["input_sequence"]
             if alternate:
                 await until(lambda: len(model.requests) == 2)
                 assert model.prompts[1]["options"]["A"]["goal_id"] == APPROACH_GOAL

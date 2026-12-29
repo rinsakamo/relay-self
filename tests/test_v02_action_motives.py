@@ -30,7 +30,12 @@ def hostile(x, z, *, kind="hostile", name="creeper"):
     ([hostile(0, 5), hostile(2, 0, name="zombie")], False, True),
     ([hostile(0, 14, name="skeleton")], False, True),
     ([hostile(0, -2)], False, False),
-    ([hostile(2, 0)], False, False),
+    # A tangent and a nearly lateral outward lane are positive alternatives;
+    # a slightly inward lane still fails.
+    ([hostile(2, 0)], False, True),
+    ([hostile(5, .1)], False, True),
+    ([hostile(5, -.1)], False, False),
+    ([], False, False),
     ([hostile(0, 2), hostile(0, -4)], False, True),
     ([hostile(0, 2)], True, False),
     ([hostile(0, 2), hostile(0, 7, kind="other", name="unknown")], False, True),
@@ -106,7 +111,8 @@ def test_material_and_food_explain_existing_goals_only(monkeypatch, known_zero):
         assert (result.goal_id, result.strength, result.sequence) == (key, .3, 1)
 
 
-def test_native_before_probe_rejects_a_hostile_that_crosses_without_start_or_wal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["crossed", "tangent", "unobserved"])
+def test_native_retreat_before_probe_checks_the_current_direct_lane(tmp_path, monkeypatch, case):
     from dataclasses import replace
 
     from adapters.mineflayer import v02_move
@@ -128,34 +134,49 @@ def test_native_before_probe_rejects_a_hostile_that_crosses_without_start_or_wal
             self.seq += 1
             row = incoming(self.seq, site=self.site, kind=kind, z=self.coords[1])
             row["snapshot"]["position"]["x"] = self.coords[0]
+            row["snapshot"]["time"]["time_of_day"] = 100 + self.tick
             if request_id:
                 row["request_id"] = request_id
             parsed = parse_mineflayer_line(json.dumps(row), move=CONFIGURED.move)
-            # Before selection, `left` goes away from the creeper. At before,
-            # it moves to the forward/off-lane side; footing remains identical.
+            # The same subject initially lies behind the granted left
+            # direction. The private before-probe may still attest a tangent
+            # or distinguish a genuine inward direction / loss of the observed subject.
+            probe = bool(request_id and request_id.endswith(":before"))
             distance = 2 * DIAGONAL
-            sign = 1 if request_id and request_id.endswith(":before") else -1
             x, z = self.coords
+            dx, dz = -distance, 0
+            if probe and case == "crossed":
+                dx = distance
+            elif probe and case == "tangent":
+                dx, dz = distance, -distance
             hostile = MineflayerEntityFact(
-                99, "creeper", "hostile", distance,
-                MineflayerPosition(x + sign * 2 * DIAGONAL, 64, z),
+                99, "creeper", "hostile", (dx * dx + dz * dz) ** .5,
+                MineflayerPosition(x + dx, 64, z + dz),
             )
+            observed = () if probe and case == "unobserved" else (hostile,)
             snapshot = replace(
                 parsed.snapshot,
-                nearby_entities=(hostile,),
-                nearby_entities_coverage=replace(parsed.snapshot.nearby_entities_coverage, candidate_count=1),
+                nearby_entities=observed,
+                nearby_entities_coverage=replace(parsed.snapshot.nearby_entities_coverage,
+                                                 candidate_count=len(observed)),
             )
             self.inbox.put_nowait(replace(parsed, snapshot=snapshot))
 
     root = tmp_path / "self"
     journal = EffectJournal.create(root / "world.sqlite3", create(root, "危険から離れたい。", []))
-    child = CrossingChild(journal, "stalled")
+    child = CrossingChild(journal, "progress" if case == "tangent" else "stalled")
+    traced = []
+    def emit(event, **detail):
+        traced.append((event, detail))
+    monkeypatch.setattr(v02_move.trace, "emit", emit)
 
     async def launch(*_args, **_kwargs):
         return child
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.2)
+    if case == "tangent":
+        from itertools import count
+        monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
     world = LiveBody(CONFIGURED, journal=journal, operations=frozenset({"MOVE"}))
 
     async def scenario():
@@ -163,10 +184,16 @@ def test_native_before_probe_rejects_a_hostile_that_crosses_without_start_or_wal
         stop, worker, session = await started(root, backend, world)
         try:
             await until(lambda: events(session, "RUN_ENDED"))
-            entry, = events(session, "RUN_ENDED")
-            assert entry["reason"] == "STALE_TARGET"
+            entry = events(session, "RUN_ENDED")[0]
             assert any(request.endswith(":before") for request in child.probes)
-            assert child.sent == [] and rows(journal.path) == [] and journal.ready()
+            if case == "tangent":
+                assert entry["reason"] == "OBSERVED_PROGRESS", traced[-20:]
+                assert child.sent == ["start", "stop"] and len(rows(journal.path)) == 1 and journal.ready()
+            else:
+                assert entry["reason"] == "STALE_TARGET"
+                assert child.sent == [] and rows(journal.path) == [] and journal.ready()
+                assert any(event == "world.move_denial" and d["phase"] == "BEFORE_PROBE"
+                           and d["reason"] == "RETREAT_DIRECTION_UNCONFIRMED" for event, d in traced)
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)

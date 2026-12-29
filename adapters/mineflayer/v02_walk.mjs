@@ -8,6 +8,7 @@ import { protectedMob } from './entity_spatial.mjs'
 import { mobDanger } from './danger_profile.mjs'
 import { controlsReleased } from './v02_body_fence.mjs'
 import { swimWire,waterLane } from './v02_swim.mjs'
+import { observedRouteHistory, precedingFlatCell } from './v02_route_history.mjs'
 
 export const DESTINATION_WALK_MS = 15000
 const controls = ['forward', 'left', 'right', 'back']
@@ -73,7 +74,7 @@ function frontierScore (p, grant) {
 }
 const arrived = (p, d) => Math.floor(p.y) === d.y && (d.kind === 'item'
   ? Math.hypot(p.x - (d.actual?.x ?? d.x + .5), p.y - (d.actual?.y ?? d.y), p.z - (d.actual?.z ?? d.z + .5)) <= .8
-  : d.actual ? Math.hypot(p.x-d.actual.x,p.y-d.actual.y,p.z-d.actual.z)<=3 : Math.max(Math.abs(Math.floor(p.x) - d.x), Math.abs(Math.floor(p.z) - d.z)) <= (['home','descent'].includes(d.kind) ? 0 : 2))
+  : d.actual ? Math.hypot(p.x-d.actual.x,p.y-d.actual.y,p.z-d.actual.z)<=3 : Math.max(Math.abs(Math.floor(p.x) - d.x), Math.abs(Math.floor(p.z) - d.z)) <= (['home','descent','step'].includes(d.kind) ? 0 : 2))
 const sameWalk = (a, b) => a?.control === b?.control &&
   a?.route_only === b?.route_only &&
   a?.observed?.source === b?.observed?.source && a?.observed?.kind === b?.observed?.kind &&
@@ -270,6 +271,17 @@ export function observedSteps (
   let qualification = null
   const qualify = (seq, reason) => { qualification = Object.freeze({seq, reason}) }
   const visits = []
+  const landHistory=observedRouteHistory({cellwise:true})
+  function observeLand(){
+    const e=bot.entity
+    if(closed||!e||bot.entities?.[e.id]!==e||!bot.world||bot.health<=0||
+        bot.game?.gameMode!=='survival'||bot._client?.state!=='play'||
+        !e.onGround||e.isInWater||e.isInLava||bot.vehicle||bot.isSleeping||
+        !position(e.position)||!columns.has(e.position.floored())){
+      landHistory.clear(bot);return
+    }
+    landHistory.observe(bot,columns,e.position,{start:true})
+  }
 
   function stopDrive (reason, cause = null) {
     if (!drive || drive.reason !== null) return
@@ -301,6 +313,7 @@ export function observedSteps (
   }
 
   function close () {
+    landHistory.clear(bot)
     invalidate()
     closed = true
   }
@@ -314,6 +327,7 @@ export function observedSteps (
         drive?.reason===null) return false
     site=retired=focus=drive=status=previous=null
     visits.length=0
+    landHistory.clear(bot)
     closed=false
     return true
   }
@@ -511,6 +525,15 @@ export function observedSteps (
 
   function plannedLeg (run,map,p,target,rejected=null) {
     const state = run.path, from = p.floored()
+    // A fallback step also stays on exactly the selected adjacent cell.
+    if(run.destination.kind==='step') {
+      const to=from.offset(target.x-from.x,target.y-from.y,target.z-from.z)
+      if(grid(from,to)) return {status:'ARRIVED'}
+      if(!navigationEdge(map,from,to))return {status:map.incomplete()?'UNKNOWN':'BLOCKED',cause:map.incomplete()?'TERRAIN_UNKNOWN':'NO_ROUTE'}
+      const proof=firstEdge(map,p,from,to)
+      if(proof.status!=='CLEAR')return proof
+      return {status:'STEP',leg:makesLeg(from,to,null,p),envelope:proof.envelope}
+    }
     // Deep descent is a *single* exact selected neighbouring edge. Never
     // let the general planner reuse this permission on a different drop.
     if(run.destination.kind==='descent') {
@@ -542,7 +565,7 @@ export function observedSteps (
     const result = planLocal(map,from,target,{
       avoid: state.visits,lookahead:true,
       ...(run.destination.frontier ? {score:q=>frontierScore(q,run.grant)} : {}),
-      ...(['item','home'].includes(run.destination.kind) ? {radius:0} : run.destination.subject ? {radius:1}:{}),
+      ...(['item','home','step'].includes(run.destination.kind) ? {radius:0} : run.destination.subject ? {radius:1}:{}),
       eligible: (a,b) => {
         if (run.destination.frontier &&
             (radial(centered(b),run.grant)>FRONTIER_DISTANCE+.71 ||
@@ -568,6 +591,15 @@ export function observedSteps (
       }
     })
     if (result.status !== 'STEP' && !((run.destination.frontier || run.destination.kind === 'item') && result.status === 'ARRIVED')) {
+      // A previously traveled flat return segment is only a fallback for
+      // the same currently admitted fixed destination, never a new goal.
+      if(!run.destination.frontier&&!run.destination.subject&&result.status!=='ARRIVED'){
+        const to=precedingFlatCell(landHistory.get(bot,columns),p,target)
+        if(to&&!state.visits.has(navigationKey(to))&&!(rejected&&grid(from,rejected.from)&&grid(to,rejected.to))&&navigationEdge(map,from,to)){
+          const proof=prove(from,to)
+          if(proof.status==='CLEAR')return {status:'STEP',leg:makesLeg(from,to,null,p),envelope:proof.envelope,brake:proof.brake===true}
+        }
+      }
       if (result.status==='ARRIVED'||result.status==='UNKNOWN'||unknown) return {status:'UNKNOWN',cause:unknown??'TERRAIN_UNKNOWN'}
       return {status:result.status,cause:result.status==='NO_PROGRESS'?'PLAN_NO_PROGRESS':blocked}
     }
@@ -586,7 +618,7 @@ export function observedSteps (
     if(target.y===Math.floor(p.y)) return 'CLEAR'
     const map=terrain(bot,cell=>columns.has(cell),true)
     const actual=target.actual
-    const radius=actual?(target.kind==='item'?.8:3):(['home','descent','item'].includes(target.kind)?0:2)
+    const radius=actual?(target.kind==='item'?.8:3):(['home','descent','item','step'].includes(target.kind)?0:2)
     const centerX=actual?.x??target.x+.5,centerZ=actual?.z??target.z+.5
     const minX=actual?Math.floor(centerX-radius):target.x-radius
     const maxX=actual?Math.floor(centerX+radius):target.x+radius
@@ -614,6 +646,15 @@ export function observedSteps (
       if(registry!=='CLEAR')return {status:registry,cause:registry==='UNKNOWN'?'ENTITY_UNKNOWN':'ENTITY_OCCUPIED'}
       const from=grant.origin.floored(),to=grant.origin.offset(grant.dx,0,grant.dz).floored()
       return {status:'STEP',leg:{from,to,jump:false},envelope:read.envelope}
+    }
+    // An already observed local waypoint is exactly one safe physical edge;
+    // it is not a disguised long directional target and must not detour.
+    if(destination?.kind==='step') {
+      const from=grant.origin.floored()
+      const to=from.offset(destination.x-from.x,destination.y-from.y,destination.z-from.z)
+      if(!navigationEdge(map,from,to))return {status:map.incomplete()?'UNKNOWN':'BLOCKED',cause:map.incomplete()?'TERRAIN_UNKNOWN':'NO_ROUTE'}
+      const proof=firstEdge(map,grant.origin,from,to)
+      return proof.status==='CLEAR'?{status:'STEP',leg:makesLeg(from,to,null,grant.origin),envelope:proof.envelope}:proof
     }
     const run={grant,destination,path:{previousGoal:null,visits:new Set()}}
     const target=navigationTarget(run)
@@ -1033,12 +1074,13 @@ export function observedSteps (
   if (pulse) {
     bot.once('inject_allowed', () => {
       bot._client.on('start_configuration', close)
-      bot._client.on('position', () => invalidate())
+      bot._client.on('position', () => { landHistory.clear(bot);invalidate() })
       bot._client.on('player_rotation', () => invalidate())
       bot._client.on('entity_velocity', packet => { if (site?.id === packet.entityId) invalidate() })
     })
-    bot.on('forcedMove', () => invalidate())
-    bot.on('death', () => invalidate())
+    bot.on('forcedMove', () => { landHistory.clear(bot);invalidate() })
+    bot.on('death', () => { landHistory.clear(bot);invalidate() })
+    bot.on('respawn', () => landHistory.clear(bot))
     bot.on('game', () => { if (site && (drive?.path ? !scoped(site, { yaw: drive.path.yaw, air: !!drive.path.leg?.takeoff, aquatic:!!drive.path.aquatic }) : !scoped(site))) invalidate() })
     bot.on('entityAttributes', entity => {
       if (site && bot.entity === entity && !ordinarySpeed(bot)) invalidate()
@@ -1062,6 +1104,7 @@ export function observedSteps (
           protectedCells.some(cell => cell.x === p.x && cell.z === p.z)))) invalidate(true)
     })
     bot.on('physicsTick', () => {
+      observeLand()
       if (drive) { advanceDrive(); return }
       if (closed || !site?.move || !pulse.active()) return
       try {
@@ -1209,11 +1252,12 @@ export function observedSteps (
     } catch { return {status:'UNKNOWN',cause:'TERRAIN_UNKNOWN'} }
   }
 
-  function observedApproaches(snapshot, base) {
+  function observedApproaches(snapshot, base, onUncertain=null) {
     const result=new Map()
     for (const [key,row] of observedSubjects(snapshot,base)) {
       const first=subjectFirst(base,row.dest,row.ref)
       if(first.status==='STEP') result.set(key,{...row,dest:Object.freeze({...row.dest,route_key:first.route_key}),first})
+      else if(first.status==='UNKNOWN'||first.status==='NO_PROGRESS')onUncertain?.(true)
       if(result.size>=16) break
     }
     return result
@@ -1332,7 +1376,7 @@ export function observedSteps (
       const dest=grant.walk.destination
       const route=dest&&!dest.subject?fixedFirst(grant,dest,fixedProofs):
         initialRoute(grant,map,dest??{frontier:true,seq:grant.source})
-      if (route.status==='UNKNOWN') uncertain=true
+      if (route.status==='UNKNOWN'||route.status==='NO_PROGRESS') uncertain=true
       if (route.status!=='STEP') continue
       choice={...grant,...route.envelope,firstLeg:route.leg,
         walk:{...grant.walk,route_only:true}}
@@ -1368,7 +1412,7 @@ export function observedSteps (
       let first
       try { first = initialRoute(grant,terrain(bot,p=>columns.has(p),true),dest) }
       catch { onUncertain?.(true); continue }
-      if (first.status === 'UNKNOWN') onUncertain?.(true)
+      if (first.status === 'UNKNOWN'||first.status==='NO_PROGRESS') onUncertain?.(true)
       if (first.status !== 'STEP') continue
       result.set(control,{direction,grant,first})
     }
@@ -1386,11 +1430,16 @@ export function observedSteps (
     const alt=frontierOffers(snapshot,s,null,onUncertain).values().next().value
     if(alt) return {...alt.grant,...alt.first.envelope,
       firstLeg:alt.first.leg,walk:{...alt.grant.walk,route_only:true}}
-    const drop=descentOffers(s,onUncertain).values().next().value
-    if(!drop) return null
+    // A physically qualified independent target must not disappear merely
+    // because its route was not the primary cue or a long frontier.
+    const fixed=fixedOffers(snapshot,s,fixedProofs,onUncertain).values().next().value
+    const selected=fixed??observedApproaches(snapshot,s,onUncertain).values().next().value
+      ??localStepOffers(s,onUncertain,fixedProofs).values().next().value
+    if(!selected)return null
     const direction=directions(s.yaw)[0]
-    return {...s,...direction,...drop.first.envelope,firstLeg:drop.first.leg,
-      walk:{control:direction.control,route_only:true,observed:{source:drop.dest.source,kind:drop.dest.kind},destination:drop.dest},move:null}
+    return {...s,...direction,...selected.first.envelope,firstLeg:selected.first.leg,
+      ...(selected.ref?{approachRef:selected.ref}:{}),local_steps:!s.aquatic,
+      walk:{control:direction.control,route_only:true,observed:{source:selected.dest.source,kind:selected.dest.kind},destination:selected.dest},move:null}
 
   }
 
@@ -1425,7 +1474,26 @@ export function observedSteps (
     return result
   }
 
-  function fixedOffers(snapshot, base, proofs=null) {
+  // One existing fixed-location MOVE per cardinal exit. The destination is a
+  // positively checked standing cell, not a predicted resource or full route.
+  // Each edge owns a fresh bounded map and the same swept-body admission proof.
+  function localStepOffers(base,onUncertain=null,proofs=null) {
+    const out=new Map()
+    if(base.aquatic || !destinations || typeof pulse?.steer!=='function' || typeof bot.look!=='function' || !quiet())return out
+    const from=base.origin.floored()
+    for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      for(const dy of [0,1,-1,-2,-3]) {
+        const to=from.offset(dx,dy,dz)
+        const dest={seq:base.source,x:to.x,y:to.y,z:to.z,source:'nearby',kind:'step'}
+        const first=fixedFirst(base,dest,proofs)
+        if(first.status==='STEP') {out.set(destinationKey(dest),{dest:Object.freeze(dest),first});break}
+        if(first.status==='UNKNOWN'||first.status==='NO_PROGRESS')onUncertain?.(true)
+      }
+    }
+    return out
+  }
+
+  function fixedOffers(snapshot, base, proofs=null, onUncertain=null) {
     const out = new Map()
     if (!destinations || typeof pulse?.steer !== 'function' || typeof bot.look !== 'function' || !quiet()) return out
     const p=base.origin
@@ -1448,10 +1516,11 @@ export function observedSteps (
     }
     const ordered=[...unique.values()].sort((a,b)=>
       Math.hypot(a.x-p.x,a.z-p.z)-Math.hypot(b.x-p.x,b.z-p.z)||a.x-b.x||a.y-b.y||a.z-b.z)
-    const drops=descentOffers(base)
+    const drops=descentOffers(base,onUncertain)
+    const steps=base.local_steps ? localStepOffers(base,onUncertain,proofs) : new Map()
     // The input observations are already bounded (nearby and LOOK).
     // Count a slot only after its own current physical route proof.
-    const ordinaryLimit=7-drops.size
+    const ordinaryLimit=Math.max(0,7-steps.size-drops.size)
     let qualified=0
     for(const dest of ordered) {
       if(dest.kind!=='home'&&qualified>=ordinaryLimit) continue
@@ -1459,9 +1528,12 @@ export function observedSteps (
       if(first.status==='STEP') {
         out.set(destinationKey(dest),{dest:Object.freeze(dest),first})
         if(dest.kind!=='home') qualified++
-      }
+      } else if(first.status==='UNKNOWN'||first.status==='NO_PROGRESS')onUncertain?.(true)
     }
     for(const [key,drop] of drops)out.set(key,drop)
+    // A true observed fixed target retains its identity on same-cell collision.
+    // Keep the wire bound, reserving the existing home slot.
+    for(const [key,step] of steps)if(!out.has(key)&&out.size<8)out.set(key,step)
     return out
   }
 
@@ -1554,9 +1626,10 @@ export function observedSteps (
     if(site) {
       if(site.aquatic)site.origin=s.origin  // current qualified pose, unchanged horizontal authority
       site.approaches=site.aquatic?new Map():observedApproaches(snapshot,s)
-      site.fixed=site.aquatic?new Map():fixedOffers(snapshot,site,fixedProofs)
       site.frontiers=destinations && typeof pulse?.steer==='function' &&
         typeof bot.look==='function' ? frontierOffers(snapshot,site) : undefined
+      if(!site.aquatic && !site.frontiers?.size)site.local_steps=true
+      site.fixed=site.aquatic?new Map():fixedOffers(snapshot,site,fixedProofs)
       qualify(seq,renewed?'REQUALIFIED':'CANDIDATE')
     } else {
       // Positive no-route is narrower than absent footing: do not report
@@ -1729,6 +1802,42 @@ export function observedSteps (
     }
   }
 
+  // Keep only the identity/pose of the direct lane in the exact :before
+  // witness, never the cached clearance or an independently usable grant.
+  // A later native event can withdraw site before the WAL-backed START.
+  function captureDirect (footing) {
+    if (!site || site.move || site.aquatic || site.walk.route_only || !footing || footing.issued ||
+        footing.source_seq !== site.source || footing.dx !== site.dx || footing.dz !== site.dz ||
+        !sameWalk(footing.walk, site.walk)) return null
+    const {source,origin,yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz} = site
+    return Object.freeze({source,origin:origin.offset(0,0,0),yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz})
+  }
+
+  // Reaffirm the original direct intention, at its exact WAL origin, using
+  // an independent current physical proof. No replacement direction, new
+  // destination, old swept map, or speculative movement after displacement.
+  function reaffirmDirect (snapshot, witness, command) {
+    const prior = witness.directBefore, footing = witness.footing
+    if (command.destination !== undefined || !prior || !footing.walk || footing.walk.route_only ||
+        prior.source !== footing.source_seq || prior.dx !== footing.dx || prior.dz !== footing.dz ||
+        command.control !== footing.walk.control) return {reason:'SITE_WITHDRAWN'}
+    const s = stance(snapshot,last)
+    if (!s || s.aquatic || !sameBody(prior,s) || !equal(prior.origin,s.origin) || !quiet())
+      return {reason:'DIRECT_STANCE_CHANGED'}
+    const direction = directions(s.yaw).find(row=>row.control===command.control)
+    if (!direction || direction.dx!==prior.dx || direction.dz!==prior.dz)
+      return {reason:'DIRECT_DIRECTION_CHANGED'}
+    const lane = readLane(s.origin,terrain(bot,p=>columns.has(p),true),direction)
+    if (!lane || !registryClear(bot,{...s,...lane})) return {reason:'DIRECT_CLEARANCE_CHANGED'}
+    // Offer lists and old subject approach authority are not movement
+    // permissions for this direct command. Preserve only the issued primary
+    // projection's identity/metadata for exactly correlated STOP/readback.
+    return {grant:{...s,...lane,source:prior.source,dx:direction.dx,dz:direction.dz,
+      walk:{control:footing.walk.control,observed:footing.walk.observed,
+        ...(footing.walk.destination ? {destination:footing.walk.destination} : {})},
+      move:null}}
+  }
+
   let admissionFailure = null
   function admit (snapshot, witness, command) {
     admissionFailure = null
@@ -1736,12 +1845,21 @@ export function observedSteps (
     try {
       const multi = controls.includes(command.control) && typeof command.destination==='string' &&
         command.destination===frontierKey(command.step_seq,command.control)
-      if (closed || !site || site.move || !witness?.footing || witness.footing.issued ||
-          witness.id !== command.witness || !witness.id.endsWith(':before') ||
-          command.action_id !== witness.id.slice(0, -7) + ':start' ||
-          command.step_seq !== site.source || command.step_seq !== witness.footing.source_seq ||
-          (!multi && command.control !== site.walk.control) || command.pulse_ms !== 200 || command.state !== true ||
-          !Number.isFinite(command.remaining) || Math.abs(command.remaining - 1) > 1e-8) return reject("WITNESS_OR_GRANT")
+      if (closed || drive || retired || site?.move || pulse?.active()) return reject("BODY_OR_OWNER_UNAVAILABLE")
+      if (!witness?.footing || witness.footing.issued || witness.id !== command.witness ||
+          !witness.id.endsWith(':before') || command.action_id !== witness.id.slice(0, -7) + ':start' ||
+          command.step_seq !== witness.footing.source_seq) return reject("WITNESS_MISMATCH")
+      if (command.pulse_ms !== 200 || command.state !== true || !Number.isFinite(command.remaining) ||
+          Math.abs(command.remaining - 1) > 1e-8) return reject("DIRECT_COMMAND_MISMATCH")
+      let reaffirmed = false
+      if (!site) {
+        const result = reaffirmDirect(snapshot,witness,command)
+        if (!result.grant) return reject(result.reason)
+        site = result.grant
+        reaffirmed = true
+      }
+      if (command.step_seq !== site.source) return reject("SITE_SOURCE_CHANGED")
+      if (!multi && command.control !== site.walk.control) return reject("SITE_CONTROL_CHANGED")
       // An explicitly selected independent route is not vetoed by stale
       // geometry or a disappeared subject on the unrelated primary. Actor,
       // origin, quiet stance and the exact prior offered route remain mandatory;
@@ -1752,7 +1870,7 @@ export function observedSteps (
       const independent=multi || fixed!==undefined || selected!=null
       const body = independent ? stance(snapshot,last) : null
       if ((independent ? !body || !sameBody(site,body) || !currentOrigin(site,body.origin) || !quiet()
-        : !checked(snapshot,last,true)) || site.dx !== witness.footing.dx ||
+        : !reaffirmed && !checked(snapshot,last,true)) || site.dx !== witness.footing.dx ||
           site.dz !== witness.footing.dz || !sameWalk(site.walk, witness.footing.walk)) return reject("CURRENT_STANCE_OR_PRIMARY_CHANGED")
       let selectedGrant=site, selectedFirst=null
       let dest = command.destination === frontierKey(site.source)
@@ -1834,19 +1952,31 @@ export function observedSteps (
     }
   }
 
-  // A certified no-effect refusal must not leave the old unissued source
-  // pinned forever. Never retire a different or already-owned physical grant.
+  // A certified no-effect refusal must not leave an unissued projection
+  // pinned forever. Never retire a different or already-owned physical body.
   function retireUnissued(witness,command) {
     const footing=witness?.footing
     if(closed || drive || retired || pulse?.active() || site?.move ||
         !footing || footing.issued!==false || witness.id!==command.witness ||
         command.action_id!==witness.id.slice(0,-7)+':start' ||
-        footing.source_seq!==command.step_seq ||
-        (site && (site.source!==command.step_seq || site.dx!==footing.dx || site.dz!==footing.dz ||
-          !sameWalk(site.walk,footing.walk)))) return false
+        footing.source_seq!==command.step_seq) return false
+    if(site && (site.source!==command.step_seq || site.dx!==footing.dx || site.dz!==footing.dz ||
+          !sameWalk(site.walk,footing.walk))) {
+      // A proven unissued direct START can lose its original offer to a
+      // newer, still unowned projection during the WAL wait. Certify only
+      // the old command's absence, never a different/owned body's release.
+      // Withdraw the transient projection so the host can observe a newly
+      // qualified source after disposing the old speculative reservation.
+      const prior = witness.directBefore
+      if(command.destination!==undefined || !prior || prior.source!==footing.source_seq ||
+          prior.dx!==footing.dx || prior.dz!==footing.dz || !footing.walk || footing.walk.route_only ||
+          command.control!==footing.walk.control || site.source<=prior.source || site.aquatic ||
+          !sameBody(prior,site) || !scoped(site) || !currentOrigin(site,bot.entity.position) ||
+          !quiet()) return false
+    }
     site=null
     return true
   }
 
-  return { project, admit, close, rearm, noteStop, driveStatus, retireUnissued, qualification: () => qualification, admissionFailure: () => admissionFailure, destinationStatus: () => status }
+  return { project, admit, close, rearm, noteStop, driveStatus, retireUnissued, captureDirect, qualification: () => qualification, admissionFailure: () => admissionFailure, destinationStatus: () => status }
 }

@@ -89,18 +89,18 @@ def test_startup_measures_then_reuses_across_individuals_and_recalibrates(tmp_pa
     async def all_cases():
         await case(roots[0], profile)
         await case(roots[1], profile)
-        assert len(backend.probes) == 10
+        assert len(backend.probes) == 13
         await case(roots[1], replace(profile, force=True))
-        assert len(backend.probes) == 20
+        assert len(backend.probes) == 26
         await case(
             roots[1], llama_profile_preparation(tmp_path / "profiles", {**RIG, "gpu": "other"})
         )
-        assert len(backend.probes) == 30
+        assert len(backend.probes) == 39
 
     asyncio.run(all_cases())
     assert measured[0] == measured[1]
     assert measured[0].stable_context_tokens == 74
-    assert [s.kind for s in measured[0].samples] == ["SELECT"] * 3 + ["THINK"] * 4 + ["QUESTION"] * 3
+    assert [s.kind for s in measured[0].samples] == ["SELECT"] * 4 + ["THINK"] * 4 + ["QUESTION"] * 5
     assert all(s.response_ms > 0 for s in measured[0].samples)
     assert "not in calibration" not in str(backend.probes)
     assert len(list((tmp_path / "profiles").glob("*.json"))) == 2
@@ -125,7 +125,7 @@ def test_missing_completion_stops_before_world_and_does_not_publish(tmp_path):
                 lambda _: pytest.fail("READY"),
                 profile_preparation=llama_profile_preparation(tmp_path / "profiles", RIG),
             )
-        assert len(backend.probes) == 4
+        assert len(backend.probes) == 5
         assert not (tmp_path / "profiles").exists()
 
     asyncio.run(case())
@@ -233,7 +233,7 @@ def test_representative_calibration_uses_real_context_and_the_exact_presented_la
     s, t = calibration_inputs()
     assert s == tuple(selects) and t == tuple(thoughts)
     assert (s, t) == calibration_inputs()  # no random reference in a measured prompt
-    assert [json.loads(prompt)["profile"] for prompt, _ in s] == ["DECISION", "PICK", "DECISION"]
+    assert [json.loads(prompt)["profile"] for prompt, _ in s] == ["DECISION", "PICK", "DECISION", "DECISION"]
     assert len(s[0][0]) < len(s[1][0]) < len(s[2][0]) <= 4096
     assert 300 < len(t[0].prompt) < len(t[1].prompt) <= 3072
     assert 2700 <= len(t[2].prompt) < 3000
@@ -266,7 +266,7 @@ def test_representative_calibration_uses_real_context_and_the_exact_presented_la
         assert all(key in json.dumps(body["response_format"]) for key in request.presented_ids)
 
 
-@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6])
+@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13])
 def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revision):
     from hashlib import sha256
 
@@ -278,7 +278,8 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         backend = FakeLlama()
         await backend.connect()
         current = await profile.identify(backend)
-        old_tag = {4: "llama-profile-b-only-v4", 6: "llama-profile-b-only-v6-question-relevance"}.get(
+        old_tag = {4: "llama-profile-b-only-v4", 6: "llama-profile-b-only-v6-question-relevance",
+                   11: "llama-profile-v11-learned-location", 13: "llama-profile-v13-purpose-progress"}.get(
             revision, f"llama-profile-v{revision}"
         )
         old_key = f"{old_tag}:{THINK_DEV_TOKENS}:{RIG['settings_sha256']}"
@@ -291,8 +292,8 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         profile.store.save(old, stale)
         previous_bytes = profile.store.path(old).read_bytes()
         result = await profile.prepare(backend)
-        assert len(backend.probes) == 10 and await profile.prepare(backend) == result
-        assert len(backend.probes) == 10 and result.select_identifiers == ("A", "B", "C")
+        assert len(backend.probes) == 13 and await profile.prepare(backend) == result
+        assert len(backend.probes) == 13 and result.select_identifiers == ("A", "B", "C")
         assert profile.store.load(old) == stale
         assert profile.store.path(old).read_bytes() == previous_bytes
         assert profile.store.path(old) != profile.store.path(current)
@@ -314,7 +315,7 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
             response = super()._http(path, payload)
             if path == "/v1/chat/completions":
                 # Explicit synthetic counters, never estimates based on characters.
-                counts = (180, 360, 690, 240, 450, 1000, 1340, 300, 1200, 2000)
+                counts = (180, 360, 690, 520, 240, 450, 1000, 1340, 300, 1200, 2000, 1000, 1300)
                 response["usage"]["prompt_tokens"] = counts[len(self.probes) - 1]
             return response
 
@@ -328,16 +329,16 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
 
     measured = asyncio.run(case())
     assert measured.stable_context_tokens == 1340 + 14
-    short, complete, longest = measured.samples[4:7]
+    short, complete, longest = measured.samples[5:8]
     targets = BudgetTargets(60, 60, THINK_DEV_TOKENS)
     assert complete.input_tokens + THINK_DEV_TOKENS <= measured.stable_context_tokens
     assert longest.input_tokens + THINK_DEV_TOKENS > measured.stable_context_tokens
     assert targets.resolve(measured).think.max_input_chars == complete.input_chars
-    assert targets.resolve(measured).question.max_input_chars == measured.samples[-2].input_chars
+    assert targets.resolve(measured).question.max_input_chars == measured.samples[9].input_chars
     # Remove the last successful observation. The first long sample's 14
     # generated tokens cannot be promoted into a 256-token reservation.
     reduced = replace(
-        measured, samples=measured.samples[:6] + measured.samples[7:], stable_context_tokens=1000 + 14
+        measured, samples=measured.samples[:7] + measured.samples[8:], stable_context_tokens=1000 + 14
     )
     assert targets.resolve(reduced).think.max_input_chars == short.input_chars
     with pytest.raises(ValueError, match="insufficient observed THINK"):
@@ -362,8 +363,11 @@ def test_question_probes_use_ordinary_bound_refs_and_are_deterministic(monkeypat
     requests = question_calibration_inputs()
     assert tuple(calls) == requests
     assert requests == question_calibration_inputs()
-    assert len(requests) == 3
-    short, medium, large = requests
+    assert len(requests) == 5
+    short, medium, large, will, will_review = requests
+    assert will.will_enabled and not will.will_plan_ids
+    assert not will_review.will_enabled and len(will_review.will_plan_ids) == 2
+    assert will_review.will_complete_ids == (will_review.will_plan_ids[-1],)
     assert len(short.prompt) < len(medium.prompt) < len(large.prompt)
     assert short.missing_target is not None and short.next_goal_refs
     assert medium.action_refs and medium.next_goal_refs and medium.long_goal_options
@@ -396,7 +400,7 @@ def test_incomplete_new_profile_never_reuses_legacy_question_ceiling(tmp_path):
             missing = Measurements(100, ("A",), (Sample("SELECT", 20, 9, 1), Sample("THINK", 12, 8, 1)))
             profile.store.save(current, missing)
             measured = await profile.prepare(backend)
-            assert len(backend.probes) == 10 and measured.question_context_tokens is not None
+            assert len(backend.probes) == 13 and measured.question_context_tokens is not None
             assert profile.store.load(current) == measured
         finally:
             await backend.close()
@@ -422,6 +426,6 @@ def test_question_invalid_explicit_wire_blocks_startup_and_profile_publish(tmp_p
         with pytest.raises(ValueError, match="invalid calibration QUESTION"):
             await start(root, backend, NoWorld(), asyncio.Event(), pytest.fail,
                         profile_preparation=llama_profile_preparation(tmp_path / "profiles", RIG))
-        assert len(backend.probes) == 8
+        assert len(backend.probes) == 9
         assert not (tmp_path / "profiles").exists()
     asyncio.run(case())

@@ -182,3 +182,75 @@ test('frontier cannot borrow earlier source or supply a custom range', () => {
   f.start(row, 'stale', false, `frontier:${row.source_seq - 1}:16`)
   f.start(row, 'altered', false, `frontier:${row.source_seq}:8`)
 })
+
+// Exercise the real observedSteps admission after a Native velocity event,
+// between the accepted read-only :before and START. No mock ACK stands in
+// for physical qualification: the original site was actually withdrawn.
+function interruptedDirect(f, id = 'evade') {
+  const footing = f.project(id + ':before')
+  assert.ok(footing && !footing.issued && !footing.walk.route_only)
+  const witness = {id:id + ':before',footing,directBefore:f.steps.captureDirect(footing)}
+  assert.ok(witness.directBefore)
+  const command = {witness:witness.id,action_id:id + ':start',step_seq:footing.source_seq,
+    pulse_ms:200,state:true,control:footing.walk.control,remaining:1}
+  // Same actor receives a velocity packet. This event invalidates even an
+  // unissued current site; whether a current maneuver is safe is checked next.
+  f.bot._client.emit('entity_velocity',{entityId:f.bot.entity.id})
+  return {footing,witness,command}
+}
+
+test('withdrawn direct site is admitted once only by fresh same-pose physical proof',()=>{
+  const f=fixture(9), {footing,witness,command}=interruptedDirect(f)
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),true)
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+  assert.equal(f.steps.admissionFailure(),'BODY_OR_OWNER_UNAVAILABLE')
+  const issued=f.project('evade:after:0')
+  assert.ok(issued && issued.issued)
+  assert.equal(issued.source_seq,footing.source_seq)
+  assert.deepEqual([issued.dx,issued.dz,issued.walk.control],[footing.dx,footing.dz,footing.walk.control])
+  f.move(footing,.3)
+  f.stop('evade')
+  // Original exact source is retired after linked read and never re-issued.
+  f.project('evade:next',footing.source_seq)
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+})
+
+for (const [name,change,why] of [
+  ['displaced body',(f)=>{f.bot.entity.position=f.bot.entity.position.offset(.05,0,0)},'DIRECT_STANCE_CHANGED'],
+  ['actual residual velocity',(f)=>{f.bot.entity.velocity=f.bot.entity.velocity.offset(.05,0,0)},'DIRECT_STANCE_CHANGED'],
+  ['yaw changed',(f)=>{f.bot.entity.yaw=.25},'DIRECT_STANCE_CHANGED'],
+  ['world changed',(f)=>{f.bot.world={}},'DIRECT_STANCE_CHANGED'],
+  ['body replaced',(f)=>{f.bot.entity={...f.bot.entity};f.bot.entities[1]=f.bot.entity},'DIRECT_STANCE_CHANGED'],
+  ['blocked lane',(f,foot)=>{const p=f.bot.entity.position.offset(foot.dx,0,foot.dz).floored();f.put(p.x,p.y,p.z,'stone')},'DIRECT_CLEARANCE_CHANGED'],
+  ['unknown lane',(f,foot)=>{const p=f.bot.entity.position.offset(foot.dx,0,foot.dz).floored();f.put(p.x,p.y,p.z,'unloaded')},'DIRECT_CLEARANCE_CHANGED'],
+  ['entity now in lane',(f,foot)=>{f.horse.position=f.bot.entity.position.offset(foot.dx,0,foot.dz)},'DIRECT_CLEARANCE_CHANGED'],
+  ['changed control',(_f,_foot,_witness,cmd)=>{cmd.control=cmd.control==='left'?'right':'left'},'SITE_WITHDRAWN'],
+  ['missing before metadata',(_f,_foot,witness)=>{delete witness.directBefore},'SITE_WITHDRAWN'],
+  ['changed source',(_f,_foot,_witness,cmd)=>{cmd.step_seq++},'WITNESS_MISMATCH'],
+  ['new ordinary grant',(f)=>{assert.ok(f.project())},'SITE_SOURCE_CHANGED'],
+]) test('withdrawn direct site rejects '+name,()=>{
+  const f=fixture(9), {footing,witness,command}=interruptedDirect(f)
+  change(f,footing,witness,command)
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+  assert.equal(f.steps.admissionFailure(),why)
+  if(name==='new ordinary grant') {
+    // Exact no-effect proof may withdraw this newer unowned projection;
+    // the next independently checked read must grant a genuinely fresh source.
+    assert.equal(f.steps.retireUnissued(witness,command),true)
+    const current=f.project()
+    assert.ok(current && current.source_seq>footing.source_seq)
+    assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+  }
+
+})
+
+test('old unissued direct refusal cannot discard a newer different-body projection',()=>{
+  const f=fixture(9), {witness,command}=interruptedDirect(f)
+  f.bot.entity={...f.bot.entity}
+  f.bot.entities[1]=f.bot.entity
+  const latest=f.project()
+  assert.ok(latest)
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+  assert.equal(f.steps.retireUnissued(witness,command),false)
+  assert.equal(f.project().source_seq,latest.source_seq)
+})

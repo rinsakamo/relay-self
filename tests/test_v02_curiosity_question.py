@@ -235,15 +235,27 @@ def test_broken_observation_before_generation_never_posts_or_retries(native, pau
             await until(backend.paused.is_set)
             child.kind = None
             await publish(session, child)
-            # A return of the same kind is not a new opportunity after invalidation.
+            # A stale selection must never revive the old binding. If L1
+            # had not yet acknowledged its valid live opening, renewed
+            # evidence can instead offer the new binding.
             child.kind = "pig"
             await publish(session, child)
             backend.release.set()
             await until(lambda: not session.execution.recognition.locked())
             await until(lambda: not session.execution.pending.is_set())
-            assert len(backend.selects) == 1 and not backend.requests
-            assert len(events(session, "RUN_STARTED")) == int(pause == "think-prepare")
-            assert all("question_id" not in run for run in events(session, "RUN_ENDED"))
+            if pause == "decision":
+                await until(lambda: len(events(session, "RUN_ENDED")) == 1)
+                # Only the fresh binding posts or creates a question.
+                assert len(backend.selects) == 2 and len(backend.requests) == 1
+                rows = events(session, "RUN_ENDED")
+                assert rows[0]["reason"] == "QUESTION_REGISTERED"
+                note = session.memory.inspect(rows[0]["question_id"])["payload"]
+                assert note["observation"]["opening_sequence"] > 1
+                assert len(events(session, "RUN_STARTED")) == 1
+            else:
+                assert len(backend.selects) == 1 and not backend.requests
+                assert len(events(session, "RUN_STARTED")) == 1
+                assert all("question_id" not in run for run in events(session, "RUN_ENDED"))
             assert_no_body_operations(child, body)
         finally:
             backend.release.set()
@@ -722,12 +734,14 @@ def test_intrinsic_opening_wakes_once_on_confirmed_danger_clear(tmp_path, scenar
             await show(None, ("pig",) if scenario != "lost" else ())
             assert len(backend.selects) == first
             await show(0)
-            if scenario == "recovery":
+            if scenario in ("recovery", "lost"):
                 await until(lambda: session.execution.defers == 1)
                 assert option_skills(backend.selects[0]) == ["QUESTION"]
             for threat in (0, 0, 1, 0):
                 await show(threat)
-            assert len(backend.selects) == int(scenario != "lost")
+            # Lost while unsafe was never considered. A genuinely new calm
+            # observation may open it exactly once, just like uninterrupted recovery.
+            assert len(backend.selects) == 1
             assert not backend.requests
         finally:
             stop.set()

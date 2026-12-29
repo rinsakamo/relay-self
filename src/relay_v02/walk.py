@@ -221,7 +221,7 @@ class WalkDestination:
         if len(position) != 3 or not all(type(v) is int for v in position):
             return False
         x, y, z = position
-        return y == self.y and max(abs(x - self.x), abs(z - self.z)) <= (0 if self.kind in {"item", "home", "descent"} else 2)
+        return y == self.y and max(abs(x - self.x), abs(z - self.z)) <= (0 if self.kind in {"item", "home", "descent", "step"} else 2)
 
 
 def valid_route_key(value):
@@ -236,6 +236,7 @@ def valid_walk_destination(value, observed_sequence=None):
         and ((value.kind == 'descent' and value.source == 'nearby' and value.subject is None
               and type(value.drop_height) is int and 3 < value.drop_height <= 16)
              or (value.kind != 'descent' and value.drop_height is None))
+        and (value.kind != "step" or value.source == "nearby" and value.subject is None)
         and (value.route_key is None or (value.subject is not None and valid_route_key(value.route_key)))
         and type(value.tracked_identity) is bool and (
             not value.tracked_identity or value.subject is not None
@@ -292,6 +293,8 @@ class WalkView:
             source = "LOOK" if self.destination.source == "look" else "通常知覚"
             if self.destination.kind == "descent":
                 return f"確認できた着地点へ意図的に {self.destination.drop_height} ブロック降下する"
+            if self.destination.kind == "step":
+                return "確認できた隣の足場へ短く移動したい"
             if self.destination.kind == "home":
                 return "以前眠れた場所へ戻りたい"
             if self.destination.subject is not None:
@@ -330,6 +333,20 @@ def valid_frontier_position(position, *, surface=False):
         and type(position[1]) in (int, float) and abs(position[1]) <= 2048
         and (surface is True or float(position[1]).is_integer())
     )
+
+
+def retreat_gain(relative_xz, direction_xz):
+    """Non-inward horizontal motion relative to a currently observed subject.
+
+    A tangent is a valid local alternative: moving along it increases
+    horizontal distance. Geometry is not a safety, route or threat proof.
+    """
+    if direction_xz is None or relative_xz is None:
+        return None
+    x, z = relative_xz
+    dx, dz = direction_xz
+    gain = -x * dx - z * dz
+    return gain if gain >= -1e-8 and dx * dx + dz * dz > 1e-8 else None
 
 
 def frontier_progress(origin, direction, position, *, surface=False):
