@@ -162,8 +162,10 @@ def setup(tmp_path, monkeypatch, mode):
     times = count(1_000_000_000, 220_000_000)
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", times.__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
+    if mode == "lost-stop":
+        monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
+    elif mode == "lost-next":
+        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
     return path, journal, child, world
 
 

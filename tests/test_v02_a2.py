@@ -173,10 +173,19 @@ def test_missing_classification_and_unsupported_skill(root):
 def test_defer_or_two_invalid_select_replies_never_apply_an_action(root, answer):
     defer = answer == "C"
     trace = Trace(answer) if defer else Trace(answer, answer)
-    session, _ = exercise(root, SurvivalWorld(), [], trace)
-    assert len(trace.prompts) == (1 if defer else 2)
+    expected_count = 1 if defer else 2
+    expected_status = "DEFER" if defer else "INVALID_IDENTIFIER"
+
+    async def terminal(session):
+        # Observe the intended decision result before ordinary shutdown. A
+        # fixed 20ms sleep can cancel the second mock request under CPU load.
+        await until(lambda: len(trace.prompts) >= expected_count
+                    and (session.execution.cognition.latest or {}).get("status") == expected_status)
+
+    session, _ = exercise(root, SurvivalWorld(), [], trace, inspect=terminal)
+    assert len(trace.prompts) == expected_count
     assert session.execution.defers == int(defer)
-    assert session.execution.cognition.latest["status"] == ("DEFER" if defer else "INVALID_IDENTIFIER")
+    assert session.execution.cognition.latest["status"] == expected_status
     assert len(restore(root).continuity.history) == 1
 
 

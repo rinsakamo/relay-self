@@ -20,7 +20,7 @@ export function controlsReleased(bot,pulse) {
 }
 
 export function bodyFence(bot,pulse,scope) {
-  let live=null,retired=null,release=null,active=0,aborted=false
+  let live=null,retired=null,deadRead=null,release=null,effectRelease=null,active=0,aborted=false,writeVersion=0
   const queued=new WeakMap()
   const matches=a=>live && a===live.actor && a.entity===bot.entity &&
     a.id===bot.entity?.id && a.uuid===bot.entity?.uuid &&
@@ -32,7 +32,7 @@ export function bodyFence(bot,pulse,scope) {
     admit(actor,returning) {
       if(aborted)return null
       const old=retired
-      retired=release=null
+      retired=deadRead=release=effectRelease=null
       live={actor,scope:scope()}
       return returning && old?.respawned && old.actor.id===actor.id &&
         old.actor.since<old.death_seq && old.death_seq<actor.since &&
@@ -41,31 +41,75 @@ export function bodyFence(bot,pulse,scope) {
     },
     death(actor,death_seq,cleared) {
       const old=live
-      live=release=retired=null
+      // Record the exact published death for queued read-only refusals. This
+      // is not evidence of control/writer release and cannot grant authority.
+      deadRead=null
+      if(old?.actor===actor && old.scope===scope() &&
+          Number.isSafeInteger(death_seq) && death_seq>actor.since) {
+        old.death_seq=death_seq;deadRead=old
+      }
+      live=release=effectRelease=retired=null
       if(old?.actor===actor && Number.isSafeInteger(death_seq) && death_seq>actor.since &&
           active===0 && cleared && controlsReleased(bot,pulse)) retired={actor,death_seq,respawned:false}
     },
     respawn(cleared) {
-      live=release=null
+      live=release=effectRelease=null
       if(retired && active===0 && cleared && controlsReleased(bot,pulse)) retired.respawned=true
       else retired=null
     },
-    invalidate() { live=retired=release=null },
-    clearRelease() { release=null },
-    capture(command) { queued.set(command,live);return command },
-    accepts(command,actor) { return queued.has(command) && queued.get(command)===live && matches(actor) },
+    invalidate() { live=retired=deadRead=release=effectRelease=null },
+    clearRelease() { release=effectRelease=null; writeVersion++ },
+    clearEffectRelease() { effectRelease=null; writeVersion++ },
+    capture(command) {
+      if(command.type==='effect'||command.type==='chat_reply'||typeof command.effect==='string'){
+        effectRelease=null;writeVersion++
+      }
+      // A read decoded while dead is never bound to the upcoming body.
+      // The Host may correlate its rejection only to its existing old read.
+      const unboundDeath=command.type==='observe'&&!live&&deadRead?.scope===scope()?deadRead:null
+      queued.set(command,{live,unboundDeath,writeVersion});return command
+    },
+    accepts(command,actor) { return queued.has(command) && queued.get(command)?.live===live && matches(actor) },
+    retiredObserve(command) {
+      const mark=queued.get(command),old=mark?.live??mark?.unboundDeath
+      if(command.type!=='observe'||typeof command.request_id!=='string'||!old||old===live||
+          !Number.isSafeInteger(old.death_seq)||old.death_seq<=old.actor.since)return null
+      // The old queued body, or the same-scope period after its published
+      // death and before new admission. No read or effect was run.
+      return {request_id:command.request_id,actor:actorKey(old.actor),death_seq:old.death_seq,
+        capture:mark.live?'BOUND_OLD':'DEAD_UNBOUND'}
+    },
     terminal(command,actor) {
-      return active===1 && queued.has(command) && queued.get(command)===live && matches(actor)
+      return active===1 && queued.has(command) && queued.get(command)?.live===live && matches(actor)
     },
     // An old plugin awaiting completion could retain internal write
     // authority. Sever this Native session before admitting another body.
     abortIfUnsafe(cleared,terminate) {
       if(active===0 && cleared)return false
-      if(!aborted){aborted=true;live=retired=release=null;terminate()}
+      if(!aborted){aborted=true;live=retired=deadRead=release=effectRelease=null;terminate()}
       return true
     },
-    begin() { active++;release=null },
+    begin() { active++;release=effectRelease=null },
     end() { active-- },
+    // Only bridge, on the audited provider's actual awaited terminal, may
+    // retain this request-local writer fact. New queued writes, not merely
+    // later dispatched writes, supersede it.
+    rememberEffect(command,actor,check) {
+      const base=command.witness?.endsWith(':before')?command.witness.slice(0,-7):null
+      if(active!==1 || !matches(actor) || !base || typeof check!=='function' ||
+         !terminalAuthorityEffects.has(command.effect) || command.action_id!==base+':'+command.effect ||
+         queued.get(command)?.live!==live || queued.get(command)?.writeVersion!==writeVersion)return false
+      effectRelease={live,id:command.action_id,request:base+':effect_release:'+command.effect,check}
+      return true
+    },
+    effectProof(request,actor) {
+      if(!effectRelease || active!==0 || effectRelease.live!==live || !matches(actor) ||
+         request!==effectRelease.request || !controlsReleased(bot,pulse))return null
+      try {
+        if(effectRelease.check()!==true)return null
+        return {action_id:effectRelease.id,actor:actorKey(actor)}
+      } catch { return null }
+    },
     cleared(command,actor) {
       const id=command.action_id
       if(active===1 && matches(actor) && typeof id==='string' && id.endsWith(':stop') &&

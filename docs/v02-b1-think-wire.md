@@ -18,6 +18,13 @@ tests nor an existing A5 report qualify this build against a live model.
   terminal completion and a separate idle observation are required
   before dispatch ownership releases the slot; after a lost or
   mismatched completion it is not safe to infer idle from transport.
+- A body invalidation or Runtime task failure can cancel the caller's wait,
+  not the request-owned bounded stop proof. Join that single proof before
+  releasing the cognition slot, including on a repeated caller cancellation.
+  A confirmed stop discards the obsolete answer and still propagates the
+  original caller failure; it never converts a failed Runtime into a normal
+  save or admits a new request in the failed session. An absent or negative
+  proof remains STOP_UNKNOWN under the same terminal-plus-idle contract.
 - Tests run both levels through the same Runtime adapter with fixture
   responses, including accepted and rejected updates, invalid optional
   output, truncation, token capacity, and failure to confirm stop.

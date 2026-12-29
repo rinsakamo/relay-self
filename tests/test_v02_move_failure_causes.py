@@ -5,7 +5,7 @@ from itertools import count
 
 import pytest
 
-from adapters.mineflayer import v02_live, v02_move
+from adapters.mineflayer import v02_move
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.python_protocol import (
     MineflayerAdapterProtocolError,
@@ -49,8 +49,6 @@ def test_reason_crosses_real_codec_live_action_and_sqlite(tmp_path, monkeypatch,
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
 
     async def scenario():
         world = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"LOOK", "MOVE"}))
@@ -207,4 +205,77 @@ def test_runtime_no_new_motive_until_real_need_changes(tmp_path, cause, outcome,
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)
+    asyncio.run(scenario())
+
+
+def test_frontier_retry_identity_ignores_unrelated_observation_not_positive_local_change():
+    from relay_v02.area_exploration import FrontierAttempt
+    from relay_v02.decision import Candidate
+
+    scope = ("self", "session", 1, "world", 1)
+    evidence = ((), ((("world", 1, 0, 64, 1), "support"),),
+                ((7, 1, 20, 64, 20, False),), (), ())
+    route = FrontierAttempt(scope, (0,64,0), (0,1000), "forward", evidence, sequence=1)
+    prior = Candidate(Skill("MOVE", "MOVE", "StepOpen", frontier_target(1)), AREA_GOAL, .07, frontier=route)
+
+    def offered(e, heading=route.heading):
+        return replace(prior, skill=replace(prior.skill, target=frontier_target(2)),
+                       frontier=replace(route, evidence=e, sequence=2, heading=heading))
+
+    unrelated = evidence[:2] + (((8,1,20,64,20,False),),) + evidence[3:]
+    assert offered(unrelated).same_retry_target(prior)
+    changed = (evidence[0], ((("world",1,0,64,1), "air"),), *evidence[2:])
+    assert not offered(changed).same_retry_target(prior)
+    assert not offered(evidence, heading=(1000,0)).same_retry_target(prior)
+
+
+def test_stationary_positive_frontier_reopens_once_at_age_band_after_plan_uncertainty(tmp_path):
+    from relay_v02.plugins import FrontierMoveReceipt
+    from test_v02_quality_motive_aggregation import MotiveWorld
+
+    class StillBody(MotiveWorld):
+        observed = 10_000
+
+        def publish(self, **kwargs):
+            seq = super().publish(**kwargs)
+            self.frames.put_nowait(replace(self.frames.get_nowait(), observed_at=self.observed))
+            return seq
+
+        async def operate(self, operation, target, ref):
+            self.operations.append((operation, target))
+            self.walk = None
+            self.source = None
+            seq = self.publish(probe=f"{ref.request_id}:part:0:next")
+            return FrontierMoveReceipt(ref, seq, "DESTINATION_NO_PROGRESS", target,
+                                       self.native_session, outcome="FAILED", segments=1,
+                                       forward=0., horizontal_distance=0., cause="PLAN_NO_PROGRESS")
+
+    async def scenario():
+        root = tmp_path / "self"
+        create(root, "周囲を調べたい。", [], world="minecraft")
+        model, body = Trace(choose="MOVE"), StillBody(hunger=20, stock=4, danger=0)
+        stop, worker, session = await started(root, model, body, explore_regions=True)
+        try:
+            await until(lambda: len(events(session, "RUN_ENDED")) == 1)
+            model.choose = None
+            for _ in range(20):
+                await session.perception.wait_through(body.update())
+            count = len(model.prompts)
+            assert not any(c.frontier for c in session.execution.cognition.context.presentable())
+            body.observed = 70_010
+            await session.perception.wait_through(body.update())
+            await until(lambda: len(model.prompts) > count)
+            assert any(row != "DEFER" and row["skill"]["operation"] == "MOVE"
+                       for row in model.prompts[-1].values())
+            await until(lambda: session.execution.defers >= 1)
+            after = len(model.prompts)
+            for index in range(20):
+                body.observed += 100_000 + index
+                await session.perception.wait_through(body.update())
+            assert len(model.prompts) == after
+            assert len(body.operations) == 1
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
     asyncio.run(scenario())

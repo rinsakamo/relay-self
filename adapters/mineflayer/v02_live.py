@@ -20,6 +20,7 @@ from relay_v02.observations import (
 from relay_v02.perception import DamageEvent, NearbySubject, State
 from relay_v02.persistence import joined_io
 from relay_v02.plugins import (
+    AttackPreflightRefusal,
     ChatReceipt,
     DestinationMoveReceipt,
     FrontierMoveReceipt,
@@ -43,6 +44,7 @@ from relay_v02.walk import (
     frontier_compatible,
     frontier_progress,
     frontier_target,
+    retreat_gain,
     valid_destination_target,
     valid_frontier_target,
 )
@@ -84,6 +86,7 @@ from .v02_move import (
     MoveHold,
     MoveJournal,
     NativeNotApplied,
+    PreflightReadTimeout,
     StaleBeforeDispatch,
     StoppedBeforeDispatch,
     _fenced_io,
@@ -468,16 +471,13 @@ def _retreat_clearance(snapshot, step):
     ):
         return False
     origin = snapshot.position
-    # Body only confirms this direct lane increases distance to an observed
-    # subject. Self decides which subject matters; a distant or unclassified
-    # second subject isn't a reason to suppress a valid physical lane.
-    for entity in rows:
-        x, z = origin.x - entity.position.x, origin.z - entity.position.z
-        along = x * step.dx + z * step.dz
-        lateral = abs(x * step.dz - z * step.dx)
-        if along > lateral / 3 + 1e-8:
-            return True
-    return False
+    # Use the same non-inward geometry as Self for a short direct lane.
+    # This is not selection of an enemy: Self still binds its current danger
+    # subject in the retreat callback. Independent frontiers never borrow
+    # this primary-lane predicate.
+    return any(retreat_gain(
+        (entity.position.x - origin.x, entity.position.z - origin.z), (step.dx, step.dz),
+    ) is not None for entity in rows)
 
 
 def _correlated_terrain_readback(before, after, operation, target):
@@ -592,6 +592,7 @@ class LiveBody(MineflayerObservationBody):
         self._rest_done.set()
         self.channel = self._raw = self._fix = self._probe_fix = None
         self._busy = self._hold = False
+        self._preflight_wait = None
         # A HOLD caused by an owned operation is distinct from transport or
         # persistence faults. Only the former may be retired with exact old
         # body authority evidence; merely seeing a healthy spawn is not proof.
@@ -729,6 +730,9 @@ class LiveBody(MineflayerObservationBody):
         if not isinstance(row, MineflayerObservation) or row.seq != frame.sequence:
             raise MoveHold("observation mismatch")
         self.channel.accept(row)
+        pending = self._preflight_wait
+        if pending is not None and (pending[0] != self.channel.epoch or row.seq > pending[1]):
+            self._preflight_wait = None
         terrain_readback = None
         owner = self._terrain_owner
         if (owner is not None and self._busy and not self._hold and frame.body_change is None
@@ -1022,7 +1026,12 @@ class LiveBody(MineflayerObservationBody):
             # the model's smaller one-step alias window is a separate concern.
             terrain_choices=diverse_shelter_choices(terrain_choices, MAX_TERRAIN_CHOICES),
             shelter_geometry=shelter, shelter_review=shelter_review,
-            terrain_dig_refs=tuple(ref for ref, _, _ in terrain_digs),
+            # A normally visible block can serve both ordinary work and terrain
+            # editing. Only extra side-wall survey facts require the local
+            # construction/obstruction purpose, not a material-name filter.
+            terrain_dig_refs=tuple(ref for ref, loc, kind in terrain_digs
+                if not any(block.key[:3] == loc and block.block == kind
+                           for block in row.snapshot.observed_objects.blocks)),
             terrain_readback=terrain_readback,
             tracked_arrival=observed_arrival, frontier_arrival=frontier_observation,
             gather_offers=tuple(offers), gather_proofs=gather_observed_targets(row),
@@ -1120,6 +1129,7 @@ class LiveBody(MineflayerObservationBody):
             and operation in self.operations
             and not self._busy
             and not self._hold
+            and self._preflight_wait is None
             and self.channel is not None
             and self.channel.live
             and self.channel.actor is not None
@@ -1142,7 +1152,42 @@ class LiveBody(MineflayerObservationBody):
             return Receipt(ref, None, "STALE_TARGET")
         return await self.operate("MOVE", target, ref, inspection_current=still_current, retreat=True)
 
-    async def operate(self, operation, target, ref, *, inspection_current=None, retreat=False):
+    async def operate_counterattack(self, target, ref, still_current):
+        """One ordinary ATTACK whose Self-owned reflex intent remains current."""
+        if not callable(still_current):
+            return Receipt(ref, None, "STALE_TARGET")
+        return await self.operate("ATTACK", target, ref, counter_current=still_current)
+
+    def _unissued_refusal(self, operation, target, ref):
+        # A current, positively read attack set can prove loss of the exact
+        # offered incarnation, not death or a physical effect. Project it
+        # through the ordinary observation reader before the Self rebinds.
+        row = self.channel.latest
+        if (operation == "ATTACK" and self.channel.live and not self._hold
+                and row is not None and row.session_id == self.channel.session
+                and row.snapshot.actor is not None and row.snapshot.actor == self.channel.actor
+                and row.snapshot.hand_ready and row.snapshot.nearby_ready
+                and not any(target == f"{entity}:{since}"
+                            for entity, (_, _, since) in self.channel.attack_mobs.items())):
+            return AttackPreflightRefusal(ref, None, "STALE_TARGET", target,
+                                          self.channel.session, row.seq)
+        return Receipt(ref, None, "STALE_TARGET")
+
+    async def operate(self, operation, target, ref, *, inspection_current=None, retreat=False,
+                      counter_current=None):
+        if counter_current is not None and (operation != "ATTACK" or not callable(counter_current)):
+            return Receipt(ref, None, "STALE_TARGET")
+
+        def counter_valid():
+            if counter_current is None or counter_current():
+                return True
+            trace.emit("world.counterattack_denial", ref=ref, reason="COUNTER_INTENT_CHANGED",
+                       seq=getattr(self.channel.latest, "seq", None))
+            return False
+
+        def valid(row):
+            return self._eligible(operation, target, row) and counter_valid()
+
         if (
             not self._connected
             or (ref.self_id, ref.session_id) != self._identity
@@ -1153,6 +1198,12 @@ class LiveBody(MineflayerObservationBody):
             return Receipt(ref, None, "UNSUPPORTED")
         if self._hold:
             return Receipt(ref, None, "HOLD")
+        if self._preflight_wait is not None:
+            return Receipt(ref, None, "BUSY")
+        # A stale reflex does not wait out pacing or interrupt ongoing rest.
+        # Ordinary ATTACK has no additional Self-owned admission predicate.
+        if not counter_valid():
+            return Receipt(ref, None, "STALE_TARGET")
         previous = self._attack_repeat
         if (
             operation == "ATTACK" and previous is not None
@@ -1175,25 +1226,28 @@ class LiveBody(MineflayerObservationBody):
         if operation != "REST" and not self._rest_done.is_set():
             if operation == "LOOK":
                 return Receipt(ref, None, "BUSY")  # A weak gaze does not wake REST.
-            if not self._eligible(operation, target, self.channel.latest):
+            if not valid(self.channel.latest):
                 if operation == "MOVE":
                     self._trace_move_denial(ref, target, self.channel.latest, "REST_INTERRUPT_ELIGIBILITY")
-                return Receipt(ref, None, "STALE_TARGET")
+                return self._unissued_refusal(operation, target, ref)
             epoch = self.channel.epoch
             self._interrupt.set()
             await self._rest_done.wait()
             if self._hold or not self.channel.live or self.channel.epoch != epoch:
                 return Receipt(ref, None, "HOLD")
-        if self._busy:
+        if self._busy or self._preflight_wait is not None:
             return Receipt(ref, None, "BUSY")
-        if not self._eligible(operation, target, self.channel.latest):
+        if not valid(self.channel.latest):
             if operation == "MOVE":
                 self._trace_move_denial(ref, target, self.channel.latest, "ELIGIBILITY")
-            return Receipt(ref, None, "STALE_TARGET")
+            return self._unissued_refusal(operation, target, ref)
         self._busy = True
         self._terrain_owner = ((ref.request_id, operation, target, self.channel.epoch)
                                if operation in {"DIG", "PLACE"} else None)
         self._terrain_before = None
+        preflight_channel = self.channel
+        preflight_epoch = preflight_channel.epoch
+        preflight_seq = preflight_channel.latest.seq
         scope = ((ref, self.channel.session, self.channel.actor)
                  if self.channel.actor is not None and operation not in ("REST", "ACQUIRE") else None)
         try:
@@ -1209,7 +1263,8 @@ class LiveBody(MineflayerObservationBody):
                                    reason="INSPECTION_OR_RETREAT_MISMATCH",
                                    seq=getattr(self.channel.latest, "seq", None))
                         raise StaleTarget
-                    return await self._move_to(place, ref, inspection_current=inspection_current if risk_retreat else None)
+                    return await self._move_to(place, ref, inspection_current=inspection_current if risk_retreat else None,
+                                               retreat=risk_retreat)
                 if self.supports_frontier_move and valid_frontier_target(target):
                     if (inspection_current is not None) != retreat:
                         raise StaleTarget
@@ -1219,7 +1274,7 @@ class LiveBody(MineflayerObservationBody):
                     # Self alone qualifies the selected independent direction
                     # relative to its subject; never borrow primary-lane geometry.
                     if retreat:
-                        return await self._move_to(route, ref, inspection_current=inspection_current)
+                        return await self._move_to(route, ref, inspection_current=inspection_current, retreat=True)
                     return await self._move_to(route, ref)
                 return await self._move(target, ref, self._fix, inspection_current, retreat=retreat)
             if operation == "ACQUIRE":
@@ -1240,7 +1295,7 @@ class LiveBody(MineflayerObservationBody):
                 ref,
                 operation,
                 target,
-                lambda row: self._eligible(operation, target, row),
+                valid,
                 stopping=self._stopping_effects,
             )
             if operation == "ATTACK" and isinstance(result, ObservedReceipt) and (
@@ -1250,6 +1305,42 @@ class LiveBody(MineflayerObservationBody):
                     self.channel.epoch, target, asyncio.get_running_loop().time() + _ATTACK_REPEAT_SECONDS,
                 )
             return result
+        except PreflightReadTimeout as error:
+            # No physical callback or reservation was reached. We still need
+            # the same live correlated reader and a ready durable ledger; this
+            # must never hide an independently latched transport/writer fault.
+            latest = preflight_channel.latest
+            if latest is not None and (error.key in preflight_channel._late_probes
+                                       or preflight_channel._unaccepted is not None):
+                # In-flight timeout: require a frame accepted after this
+                # refusal, unless it arrives while the ledger is read back.
+                preflight_seq = max(preflight_seq, latest.seq)
+            try:
+                ready = await joined_io(self.journal.ready)
+            except (OSError, sqlite3.Error, MoveHold):
+                ready = False
+            channel = self.channel
+            if (ready is not True or self._hold or scope is None or channel is not preflight_channel
+                    or not channel.live
+                    or channel.epoch != preflight_epoch
+                    or (channel.session, channel.actor) != scope[1:]
+                    or self._identity != (ref.self_id, ref.session_id)
+                    or channel._waiting is not None or channel._late_effect is not None
+                    or channel.latest is None or channel.latest.session_id != channel.session
+                    or channel.latest.snapshot.actor != channel.actor):
+                self._hold_owned(scope)
+                dispatch_phase(ref, operation, "HOLD", reason="PRE_START_OWNER_UNCONFIRMED")
+                return Receipt(ref, None, "HOLD")
+            if channel.latest.seq <= preflight_seq:
+                # A normal accepted same-body observation (or the exact late
+                # readback) reopens admission; the next issue obtains its own
+                # fresh before-probe. Never release by time alone.
+                self._preflight_wait = preflight_epoch, preflight_seq
+            dispatch_phase(ref, operation, error.stage, reason=str(error),
+                           pending_read=error.key in channel._late_probes)
+            # BUSY is an unissued result, not a stale target/route. The normal
+            # availability-edge watcher can reopen selection on fresh evidence.
+            return Receipt(ref, None, "BUSY")
         except StoppedBeforeDispatch:
             trace.emit("world.effect_not_dispatched", ref=ref, operation=operation,
                        target=target, reason="STOPPING_BEFORE_START")
@@ -1259,7 +1350,7 @@ class LiveBody(MineflayerObservationBody):
             dispatch_phase(ref, operation, getattr(error, "stage", "NOT_DISPATCHED"), reason=str(error)[:200])
             if operation == "MOVE" and isinstance(error, NativeNotApplied) and error.route_reason is not None:
                 return MoveRouteRefusal(ref, None, error.route_reason, route_key=error.route_key)
-            return Receipt(ref, None, "STALE_TARGET")
+            return self._unissued_refusal(operation, target, ref)
         except CancelledBeforeDispatch:
             self._retire_unissued_move(operation)
             dispatch_phase(ref, operation, "NOT_DISPATCHED", reason="CANCELLED")
@@ -1469,7 +1560,7 @@ class LiveBody(MineflayerObservationBody):
             self._resting = False
             self._rest_done.set()
 
-    async def _move_to(self, destination, ref, *, inspection_current=None):
+    async def _move_to(self, destination, ref, *, inspection_current=None, retreat=False):
         if destination is None or self._fix is None:
             trace.emit("world.move_denial", ref=ref, phase="DESTINATION_BINDING",
                        reason="DESTINATION_OR_GRANT_UNAVAILABLE",
@@ -1483,7 +1574,7 @@ class LiveBody(MineflayerObservationBody):
         arrival = next_walk = None
         try:
             proof, status, cause = await self._move(
-                self._fix.destination, part, self._fix, inspection_current, destination=destination,
+                self._fix.destination, part, self._fix, inspection_current, destination=destination, retreat=retreat,
             )
             last = proof.after[-1]
             if proof.released_without_pose:
@@ -1647,19 +1738,23 @@ class LiveBody(MineflayerObservationBody):
                 raise StaleBeforeDispatch("route changed after reservation")
             # Check after the read-only probe and again at the actual START boundary.
             # The intent may have changed while the owner awaited durable reservation.
-            explicit_descent = (isinstance(destination, WalkDestination)
-                                and destination.kind == "descent" and destination.drop_height is not None
-                                and current_place == destination)
-            if retreat and not explicit_descent and (row.snapshot.footing is None or not _retreat_clearance(
+            # The primary-lane geometry is only meaningful for a short
+            # direct step. A destination already has its own exact current
+            # physical direction checked above; Self checks its danger intent
+            # with that same direction (including independent frontiers).
+            reason = None
+            if retreat and destination is None and (row.snapshot.footing is None or not _retreat_clearance(
                 row.snapshot, row.snapshot.footing,
             )):
+                reason = "RETREAT_DIRECTION_UNCONFIRMED"
+            elif inspection_current is not None and not inspection_current():
+                reason = "RETREAT_INTENT_CHANGED" if retreat else "INSPECTION_CHANGED"
+            if reason is not None:
+                trace.emit("world.move_denial", ref=ref, phase="BEFORE_PROBE" if before is None else "BEFORE_START",
+                           reason=reason, seq=row.seq)
                 if before is None:
                     raise StaleTarget
-                raise StaleBeforeDispatch("retreat changed after reservation")
-            if inspection_current is not None and not inspection_current():
-                if before is None:
-                    raise StaleTarget
-                raise StaleBeforeDispatch("inspection changed after reservation")
+                raise StaleBeforeDispatch(reason)
             if before is None:
                 before = fix
                 if frontier:

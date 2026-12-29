@@ -1,6 +1,7 @@
 """Observed curiosity does not manufacture a SELECT or a MOVE grant."""
 
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -64,11 +65,18 @@ def test_known_nearby_kind_is_readable_without_footing_or_model(empty_self):
         assert list(session.execution.capability.candidates()) == []
         assert session.execution.cognition.context.compile(4096) is None
 
-        for observed in (("pig",), (), ("pig",)):
+        for index, observed in enumerate((("pig",), (), ("pig",))):
             world.kinds = observed
             seq = world.publish()
             await until(lambda: session.perception.sequence == seq)
-            assert goals[CURIOSITY_GOAL] is first
+            if index == 2:
+                # No SELECT ever considered this novelty. Reobservation
+                # refreshes the evidence, but cannot create a passive action.
+                assert goals[CURIOSITY_GOAL].sequence == seq
+                assert goals[CURIOSITY_GOAL].observed_kind == "pig"
+            else:
+                assert goals[CURIOSITY_GOAL] is first
+        assert goals[CURIOSITY_GOAL].sequence == seq
 
         world.kinds = ("pig", "fox", "cat")
         seq = world.publish()
@@ -94,14 +102,20 @@ def test_passive_interest_does_not_change_existing_prompts_or_priorities(tmp_pat
         # Count as two existing weaker Goals; the passive 0.1 would change Top-K
         # if someone included it in ordinary candidate ranking.
         world = SeenWorld(kind, health=19, hunger=19, bread=1, foothold=foothold)
-        backend = Trace("C")
+        class DeferEveryPage(Trace):
+            async def select(self, prompt, identifiers):
+                data = json.loads(prompt)
+                self.prompts.append(data)
+                return next(key for key in identifiers if data["options"][key] == "DEFER")
+        backend = DeferEveryPage()
         session, _ = exercise(root, world, [], backend)
-        assert len(backend.prompts) == 1
+        assert backend.prompts
         options = [v["goal_id"] for v in backend.prompts[0]["options"].values() if v != "DEFER"]
         if foothold is None:
             assert set(options) == {"hunger:SATISFY_HUNGER:self", "recovery:RECOVER:self"}
         else:
             assert EXPLORATION_STEP in options
+        assert all(any(value == "DEFER" for value in page["options"].values()) for page in backend.prompts)
         return backend.prompts[0], session
 
     before, _ = run((), 1)

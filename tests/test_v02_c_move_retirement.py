@@ -72,8 +72,8 @@ def test_post_move_retirement(tmp_path, monkeypatch, delta, follow):
             return child
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-        monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
+        if follow == "timeout":  # Deliberately drop the read-only next response.
+            monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
         backend = WalkOnce()
         # Exercise the original short-pulse profile. Ordinary regional
         # exploration now requests a separately tested frontier MOVE.

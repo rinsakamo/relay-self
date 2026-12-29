@@ -9,6 +9,7 @@ from relay_v02.storage import create
 from test_v02_a2 import until
 from test_v02_b1_stop import started
 from test_v02_c_walk_runtime import Trace
+from test_v02_choice_restoration import ordinary_context_fit
 from test_v02_subject_route_efficiency import Subjects
 from test_v02_subjective_danger import RiskBody
 
@@ -66,7 +67,7 @@ def test_unknown_closing_changes_l1_once_without_new_candidate_or_fake_threat(tm
         try:
             await until(lambda: session.execution.defers >= 1)
             cap = session.execution.capability
-            initial = {(c.skill.skill_id, c.goal_id) for c in session.execution.cognition.context.presentable()}
+            initial = {(c.skill.skill_id, c.goal_id) for c in ordinary_context_fit(session.execution.cognition.context)}
             assert initial
             assert cap.exploration.danger_status is None
             await let_runtime_settle(session, body)
@@ -80,7 +81,7 @@ def test_unknown_closing_changes_l1_once_without_new_candidate_or_fake_threat(tm
             assert cap.exploration.appraisal.view()
             assert "subject_appraisal" in json.dumps(model.full_prompts[-1], ensure_ascii=False)
             assert THREAT_GOAL not in cap.goals
-            current = {(c.skill.skill_id, c.goal_id) for c in session.execution.cognition.context.presentable()}
+            current = {(c.skill.skill_id, c.goal_id) for c in ordinary_context_fit(session.execution.cognition.context)}
             assert current == initial
             # A further observed second of stillness may retire motion evidence once.
             count = len(model.full_prompts)
@@ -176,7 +177,7 @@ def test_fast_food_target_keeps_current_physical_candidate_and_no_forced_action(
             # make a physically possible, non-dangerous food candidate illegal.
             assert cap.exploration.danger_status == 0
             assert any(c.skill.target == "subject:7:1" for c in cap.candidates(goal_limit=None))
-            assert any(c.skill.target == "subject:7:1" for c in ctx.presentable())
+            assert any(c.skill.target == "subject:7:1" for c in ordinary_context_fit(ctx))
             assert "subject_appraisal" in json.dumps(model.full_prompts[-1], ensure_ascii=False)
             assert not body.operations
             print("APPRAISAL_RUNTIME_FOOD", json.dumps(model.full_prompts, ensure_ascii=False))
@@ -213,7 +214,7 @@ def test_subject_appraisal_does_not_relax_real_authority_hold(tmp_path):
                 await let_runtime_settle(session, body)
             assert len(body.operations) == 1
             assert not any(c.skill.operation == "MOVE"
-                           for c in session.execution.cognition.context.presentable())
+                           for c in ordinary_context_fit(session.execution.cognition.context))
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)
@@ -270,7 +271,7 @@ def test_confirmed_same_subject_route_failure_learns_difficulty_without_permanen
             body.route_revision[7] = 2
             await let_runtime_settle(session, body)
             assert any(c.skill.target == "subject:7:1" for c in
-                       session.execution.cognition.context.presentable())
+                       ordinary_context_fit(session.execution.cognition.context))
             newer = cap.exploration.appraisal.view("subject:7:1")
             assert newer and newer[0]["difficulty"] == "UNKNOWN"
             assert any(any(row["difficulty"] == "APPROACH_FAILED" for row in prompt.get("subject_appraisal", ()))
@@ -318,6 +319,7 @@ def test_l2_question_sees_current_subject_assessment_without_extra_world_operati
 def test_actual_arrival_appraisal_becomes_bounded_historical_memory(tmp_path):
     import sqlite3
 
+    from relay_v02.equipment import EquipmentView
     from relay_v02.memory import attributed_scope
     from relay_v02.observations import ObservedBlock, ObservedObjects
     from test_v02_b1_stop import events
@@ -341,6 +343,7 @@ def test_actual_arrival_appraisal_becomes_bounded_historical_memory(tmp_path):
             rows = (NearbySubject(7, 1, "pig", (0., 0., float(self.subject_z - self.cell)), False),) if self.target_ref else ()
             walk = replace(f.walk, destination=None, approaches=(replace(f.walk.destination, tracked_identity=True, route_key="a"*64),)) if f.walk else None
             self.frames.put_nowait(replace(f, walk=walk, nearby_subjects=rows, nearby_subjects_complete=True,
+                percepts=f.percepts + (State("BodyInWater",0),State("BodySubmerged",0)), equipment=EquipmentView((0,)*40),
                 nearby_subjects_range=16, subject_origin=(0., 64., float(self.cell)),
                 subject_scope=("minecraft:overworld", 1), observed_at=1000 * seq,
                 observed_objects=ObservedObjects("minecraft:overworld", 1,
@@ -362,6 +365,9 @@ def test_actual_arrival_appraisal_becomes_bounded_historical_memory(tmp_path):
             assert all("_subject_appraisal_context" not in row and "_subject_appraisal_before" not in row
                        for kind in ("RUN_STARTED", "RUN_ENDED") for row in events(session, kind))
             assert move["subject_appraisal"]["kind"] == "pig"
+            assert move.get("subject_judgement"), move
+            judgement = move["subject_judgement"]
+            await until(lambda: cap.memory.subject_judgement(scope, "7:1", "pig", judgement["condition"], "a"*64, judgement["observed_at"]) != ("UNKNOWN", 0))
             assert move["subject_appraisal"]["distance_estimate"] == 8.0
             assert body.cell == 7  # Actual departure/arrival fixture; before distance is still the earlier observation.
             await until(lambda: any(r.view().get("subject_appraisal") for r in cap.memory.retrieve(scope,"view")))

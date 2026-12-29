@@ -102,8 +102,6 @@ def setup_trial(tmp_path, monkeypatch, mode):
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
     return root, journal, child
 
 

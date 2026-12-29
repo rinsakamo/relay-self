@@ -97,3 +97,63 @@ test('uncertain old async body writer closes Native once and cannot rearm a new 
  assert.ok(!f.fence.accepts(f.fence.capture({type:'effect'}),f.actor()))
  assert.equal(f.fence.proof('walk:after:0',f.actor()),null)
 })
+
+test('fresh terminal effect proof is exact, inactive and not available after later queued writes',()=>{
+ const f=fixture(),a=f.actor(),c={type:'effect',effect:'place_oak_plank',witness:'run:before',action_id:'run:place_oak_plank'}
+ f.fence.capture(c);f.fence.begin()
+ assert.equal(f.fence.rememberEffect(c,a,()=>true),true)
+ assert.equal(f.fence.effectProof('run:effect_release:place_oak_plank',a),null)
+ f.fence.end()
+ assert.ok(f.fence.effectProof('run:effect_release:place_oak_plank',a))
+ assert.equal(f.fence.effectProof('run:effect_release:dig_block',a),null)
+ f.fence.capture({type:'observe'})
+ assert.ok(f.fence.effectProof('run:effect_release:place_oak_plank',a))
+ f.fence.capture({type:'effect',effect:'dig_block'})
+ assert.equal(f.fence.effectProof('run:effect_release:place_oak_plank',a),null)
+ f.fence.begin()
+ assert.equal(f.fence.rememberEffect(c,a,()=>true),false)
+ f.fence.end()
+})
+test('terminal effect proof is lost on explicit fence invalidation and body retire',()=>{
+ for(const event of ['clearRelease','death','invalidate']){
+  const f=fixture(),a=f.actor(),c={type:'effect',effect:'place_oak_plank',witness:'run:before',action_id:'run:place_oak_plank'}
+  f.fence.capture(c);f.fence.begin();f.fence.rememberEffect(c,a,()=>true);f.fence.end()
+  assert.ok(f.fence.effectProof('run:effect_release:place_oak_plank',a))
+  if(event==='death')f.fence.death(a,2,true);else f.fence[event]()
+  assert.equal(f.fence.effectProof('run:effect_release:place_oak_plank',a),null)
+ }
+})
+
+test('retired observe wire proof is tied to a queued exact dead body, not STOP or writer release',async()=>{
+ const {parseCommand,admitProbeRequestId,makeEnvelope}=await import('./protocol.mjs')
+ const f=fixture(),seen=new Set(),rows=[]
+ let resume
+ const blocked=new Promise(r=>{resume=r})
+ const wire=queueBridgeCommands(line=>f.fence.capture(parseCommand(JSON.parse(line))),async command=>{
+  if(command.request_id==='block'){await blocked;return}
+  if(f.fence.accepts(command,f.actor())){rows.push('CURRENT');return}
+  const first=command.type==='observe'&&command.request_id!==undefined&&admitProbeRequestId(seen,command.request_id)
+  const proof=first?f.fence.retiredObserve(command):null
+  rows.push(makeEnvelope('native',rows.length+4,proof?'retired_observe':'command_error',proof??{message:'retired_body_command'}))
+ },()=>true,assert.fail,assert.fail)
+ wire('{"type":"observe","request_id":"block"}');await Promise.resolve()
+ wire('{"type":"observe","request_id":"old:before"}')
+ wire('{"type":"observe","request_id":"old:before"}')
+ const old=f.actor();f.bot.health=0;f.fence.death(old,2,true)
+ wire('{"type":"observe","request_id":"unbound"}')
+ f.fence.respawn(true);f.bot.health=20;assert.ok(f.rejoin(3))
+ wire('{"type":"observe","request_id":"fresh"}')
+ resume();await new Promise(r=>setImmediate(r))
+ assert.deepEqual(rows[0],{type:'retired_observe',session_id:'native',seq:4,request_id:'old:before',actor:{entity_id:1,spawn_seq:1},death_seq:2,capture:'BOUND_OLD'})
+ assert.equal(rows[1].type,'command_error'); assert.deepEqual(rows[2],{type:'retired_observe',session_id:'native',seq:6,request_id:'unbound',actor:{entity_id:1,spawn_seq:1},death_seq:2,capture:'DEAD_UNBOUND'});assert.equal(rows[3],'CURRENT')
+ assert.equal(f.fence.proof('old:after:0',f.actor()),null)
+})
+
+test('scope-only replacement, foreign death and old writes never certify a read-only refusal',()=>{
+ for(const mode of ['scope-only','wrong-death','write','chat']){
+  const f=fixture(),old=f.actor(),command=f.fence.capture({type:mode==='write'?'effect':mode==='chat'?'chat_reply':'observe',request_id:'old'})
+  if(mode!=='scope-only')f.fence.death(mode==='wrong-death'?{}:old,2,true)
+  f.rejoin(3)
+  assert.equal(f.fence.retiredObserve(command),null)
+ }
+})

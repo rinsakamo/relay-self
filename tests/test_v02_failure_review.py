@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from relay_v02.failure_review import FailureReview, Strategy
+from relay_v02.failure_review import EffectContext, FailureReview, ObservedEffect, Strategy
 
 STRATEGY = Strategy("self", "session", 1, ("world", 2), "exploration:MOVE:self", "MOVE", ("forward",))
 
@@ -113,3 +113,61 @@ def test_no_goal_progress_review_is_not_created_from_uncertain_or_failed_termina
     book = FailureReview()
     assert book.complete(route, 2, "unverified", True, outcome, reason, search_stalled=True) is None
     assert not book.search_exhausted(route)
+
+
+_CONTEXT = EffectContext((4, 1, 1), ("hand",), (((5, 1, 1), "stone"),))
+
+def _effect(index, *, when=None, context=_CONTEXT, scope=STRATEGY.scope):
+    place = index % 2 == 1
+    return ObservedEffect(scope, (1, 1, 1), "PLACE" if place else "DIG",
+        "place" if place else "dig", "air" if place else "block", "block" if place else "air",
+        2 * index, 2 * index + 1, index * 1000 if when is None else when, context)
+
+def _complete_effect(book, index, **kwargs):
+    effect = _effect(index, **kwargs)
+    return book.complete_effect(effect, effect.operation, (effect.operation, "purpose"))
+
+def _weight(book, *, when=3100, context=_CONTEXT, scope=STRATEGY.scope, motive=("DIG", "purpose")):
+    return book.reversal_weight(scope, (1, 1, 1), "block", "air", motive, context, when)
+
+def test_inverse_effect_once_is_not_loop_and_review_is_not_prohibition():
+    book = FailureReview()
+    assert _complete_effect(book, 1) is None
+    assert _complete_effect(book, 2) is None
+    assert not book.pending_effects()
+    evidence = _complete_effect(book, 3)
+    assert evidence.view()["repeated_effect_reversal"]["observed_reversal_count_at_formation"] == 2
+    assert book.matches(evidence, 1000, STRATEGY.scope, observed_at=3100)
+    assert _weight(book) > .9
+    assert book.consume(evidence) and not book.consume(evidence)
+    assert _weight(book) > .9
+    assert not book.pending_effects()
+    assert _complete_effect(book, 4) is None
+    assert _complete_effect(book, 5) is None
+    assert _weight(book, when=5100) > 2
+    assert _weight(book, when=65000) > 1
+    assert not book.pending_effects()
+    assert _weight(book, when=500000) == 0
+
+def test_effect_reversal_separates_scope_purpose_context_and_independent_use():
+    book = FailureReview()
+    for i in range(1, 4):
+        _complete_effect(book, i)
+    assert _weight(book, motive=("DIG", "new plan")) == 0
+    changed = replace(_CONTEXT, neighbors=(((5, 1, 1), "air"),))
+    assert not _weight(book, context=changed)
+    assert not _weight(book, scope=("self", "other", 1, ("world", 2)))
+    book.effect_progress(STRATEGY.scope, "OTHER", (10, 1, 1))
+    assert _weight(book) > .9
+    book.effect_progress(STRATEGY.scope, "OTHER", _CONTEXT.position)
+    assert not _weight(book)
+    assert not book.pending_effects()
+
+def test_effect_reversal_old_precursors_do_not_create_new_confidence():
+    book = FailureReview()
+    _complete_effect(book, 1)
+    _complete_effect(book, 2, when=70000)
+    assert _complete_effect(book, 3, when=71000) is None
+    assert _complete_effect(book, 4, when=72000) is not None
+    book.clear()
+    assert not book.pending_effects()

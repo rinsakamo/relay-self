@@ -13,7 +13,7 @@ import { equipmentEffects, nativeEquipment } from './v02_equipment.mjs'
 import { checkedPlayerWindow } from './v02_player_window.mjs'
 import { adjacentOnce } from './v02_route.mjs'
 import { DESTINATION_WALK_MS, observedSteps } from './v02_walk.mjs'
-import { SWIM_EFFECT, swimWire, swimEscape } from './v02_swim.mjs'
+import { SWIM_EFFECT, swimWire, swimEscape, clearSwimHistory } from './v02_swim.mjs'
 import { loadedLifeColumns, observeBed } from './v02_bed.mjs'
 import { environmentObserver } from './v02_environment.mjs'
 import { LOOK_EFFECT, nativeLook } from './v02_look.mjs'
@@ -121,6 +121,8 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
     if (spawned && pulseReady && kind==='probe') {
       const released=fence.proof(requestId,actor)
       if(released)snapshot.control_release=released
+      const effectReleased=fence.effectProof(requestId,actor)
+      if(effectReleased)snapshot.effect_release=effectReleased
     }
     if (spawned && pulseReady && kind==='spawn' && retiredBody) snapshot.retired_body=retiredBody
     let sight
@@ -144,6 +146,7 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
     if (atHome && lifeReady && homeProbe) homeProbe.confirmVisited(snapshot)
     const access = homeProbe && lifeReady ? homeProbe.read(snapshot) : null
     if (step) {
+      if(!spawned||!pulseReady)clearSwimHistory(bot)
       // Presence advertises the observed-steps aquatic extension only.
       snapshot.water_state = spawned && pulseReady
         ? swimWire(bot,columns) ?? {submerged:null,in_water:null,grounded:null,escape:null,escape_status:"UNKNOWN"}
@@ -177,6 +180,8 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
     if (kind === 'probe' && !watchingDrive) {
       witness = requestId === undefined ? null : captureProbeWitness(bot, requestId, snapshot, currentMobs, actor)
       if ((step || corridor) && witness) witness.footing = snapshot.footing
+      if (step && witness && requestId?.endsWith(':before'))
+        witness.directBefore = step.captureDirect(witness.footing)
       if(step&&witness) witness.waterState=snapshot.water_state
       if(menu&&witness)witness.menu=snapshot.menu
       if (creation && witness) witness.creation = snapshot.creation
@@ -492,10 +497,13 @@ bot.on('move', () => {
 })
 
 bot.on('forcedMove', () => {
+  clearSwimHistory(bot)
+  fence.clearEffectRelease()
   if (spawned) emitObservation('forcedMove')
 })
 
 bot.on('death', () => {
+  clearSwimHistory(bot)
   currentDamageSubjects = new Map()
   release?.invalidate()
   menu?.invalidate()
@@ -514,6 +522,7 @@ bot.on('death', () => {
 })
 
 bot.on('respawn', () => {
+  clearSwimHistory(bot)
   currentDamageSubjects = new Map()
   release?.invalidate()
   menu?.invalidate()
@@ -533,6 +542,7 @@ bot.on('respawn', () => {
 
 bot.on('error', (error) => {
   nativeErrorVersion++
+  fence.clearEffectRelease()
   emitAdapterError(error)
 })
 
@@ -588,33 +598,65 @@ async function handleEffect (command) {
         client.socket?.destroyed===false
     } catch { return false }
   }
-  const samePreparedBody = () => spawned && pulseReady && !closing && !ended && !parentGone && !bodyAborted &&
-    !movePulse.active() && !sleep?.blocksEffects() && witness?.id===command.witness &&
-    witness?.actor===actor && sameEntity(actor,bot.entity) && bot.entities?.[actor.id]===bot.entity &&
+  const sameEffectBody = () => spawned && pulseReady && !closing && !ended && !parentGone && !bodyAborted &&
+    !movePulse.active() && !sleep?.blocksEffects() && sameEntity(actor,bot.entity) && bot.entities?.[actor.id]===bot.entity &&
     bot.health>0 && bot.world && typeof columns.level()==='string' &&
     Number.isSafeInteger(columns.epoch()) && typeof command.witness==='string'
+  const samePreparedBody=()=>sameEffectBody() && witness?.id===command.witness && witness?.actor===actor
   // This is a distinct, command-local terminal authority fact. It is
   // never proof of success or no effect: equipment, inventory or a block
   // may already have changed. Only explicitly audited providers can mark
   // writerEnded, after all awaited sends and their own cleanup.
-  const authorityReleased=()=>{ try { return Boolean(terminalAuthorityEffects.has(command.effect) && dispatched && writerEnded && prepared &&
+  const terminalBinding=()=>{ try { return Boolean(terminalAuthorityEffects.has(command.effect) && dispatched && writerEnded && prepared &&
     prepared.witness===witness && samePreparedBody() &&
     prepared.world===bot.world && prepared.level===columns.level() && prepared.epoch===columns.epoch() &&
-    nativeErrorVersion===prepared.errorVersion && prepared.transport && transportCurrent() &&
+    nativeErrorVersion===prepared.errorVersion && prepared.transport &&
     bot._client===prepared.client && bot._client.serializer===prepared.serializer &&
     bot._client.socket===prepared.socket &&
     command.witness?.endsWith(':before') && command.action_id===command.witness.slice(0,-7)+':'+command.effect &&
-    fence.terminal(command,actor) && controlsReleased(bot,movePulse) &&
+    fence.terminal(command,actor))
+    } catch { return false }
+  }
+  const releaseReadback=()=>{ try { return Boolean(prepared && sameEffectBody() &&
+    prepared.world===bot.world && prepared.level===columns.level() && prepared.epoch===columns.epoch() &&
+    nativeErrorVersion===prepared.errorVersion && prepared.transport && transportCurrent() &&
+    bot._client===prepared.client && bot._client.serializer===prepared.serializer &&
+    bot._client.socket===prepared.socket && controlsReleased(bot,movePulse) &&
     bot.targetDigBlock===null && bot.usingHeldItem===false &&
     bot.currentWindow==null && bot.inventory?.selectedItem===null)
     } catch { return false }
   }
-  const applied=()=>emitEffectResult(command,'applied',null,undefined,authorityReleased())
+  const authorityReleased=()=>terminalBinding()&&releaseReadback()
+  const retainTerminal=()=>{
+    const bound=terminalBinding()
+    if(bound)fence.rememberEffect(command,actor,releaseReadback)
+    if(terminalAuthorityEffects.has(command.effect) && dispatched && !authorityReleased()){
+      let reason='TERMINAL_BINDING_MISMATCH'
+      if(!writerEnded)reason='WRITER_END_UNCONFIRMED'
+      else if(bound){
+        try {
+          if(!transportCurrent())reason='TRANSPORT_UNCONFIRMED'
+          else if(!controlsReleased(bot,movePulse))reason='CONTROLS_ACTIVE'
+          else if(bot.targetDigBlock!==null)reason='DIG_STATE_UNCONFIRMED'
+          else if(bot.usingHeldItem!==false)reason='HELD_ITEM_STATE_UNCONFIRMED'
+          else if(bot.currentWindow!=null)reason='WINDOW_ACTIVE'
+          else if(bot.inventory?.selectedItem!==null)reason='CURSOR_UNCONFIRMED'
+          else reason='CURRENT_BODY_UNCONFIRMED'
+        } catch {reason='CURRENT_STATE_UNREADABLE'}
+      }
+      process.stderr.write('EFFECT_AUTHORITY_UNCONFIRMED '+command.effect+' '+reason+'\n')
+    }
+  }
+  const applied=()=>{
+    retainTerminal()
+    emitEffectResult(command,'applied',null,undefined,authorityReleased())
+  }
   const reject = error => {
     let proven = !dispatched && prepared && prepared.witness===witness && samePreparedBody() &&
       prepared.world===bot.world && prepared.level===columns.level() && prepared.epoch===columns.epoch()
     if (proven && command.effect==='set_control' && command.state===true && (step || corridor))
       proven = (step ?? corridor).retireUnissued(witness,command)
+    if(!proven)retainTerminal()
     emitEffectResult(command,'rejected',error,proven?'NOT_APPLIED':undefined,!proven && authorityReleased())
   }
 
@@ -919,8 +961,11 @@ async function handleCommand (command) {
       seenActionIds.add(command.action_id)
       emitEffectResult(command,'rejected','retired_body_command')
     } else {
-      if(command.type==='observe' && command.request_id!==undefined)
-        admitProbeRequestId(seenProbeRequestIds,command.request_id)
+      if(command.type==='observe' && command.request_id!==undefined) {
+        const first=admitProbeRequestId(seenProbeRequestIds,command.request_id)
+        const old=first?fence.retiredObserve(command):null
+        if(old){emit('retired_observe',old);return}
+      }
       emit('command_error',{message:'retired_body_command'})
     }
     return

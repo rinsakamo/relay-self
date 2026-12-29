@@ -66,7 +66,7 @@ def test_body_release_is_covered_by_current_compile_or_one_next_choice(tmp_path,
             count = 3 if after_compile else 2
             await until(lambda: len(backend.prompts) == count)
             await unchanged(session, body)
-            expected = [["DIG"], ["REST"], ["REST", "DIG"]] if after_compile else [["DIG"], ["REST", "DIG"]]
+            expected = [["DIG"], ["REST"], ["DIG"]] if after_compile else [["DIG"], ["REST", "DIG"]]
             assert choices(backend) == expected
             assert len(body.writes) == 1  # never replay the original DIG
         finally:

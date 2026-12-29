@@ -11,6 +11,7 @@ from relay_v02.walk import ApproachSubject, WalkDestination, WalkView
 from test_v02_a2 import until
 from test_v02_b1_stop import started
 from test_v02_c_walk_runtime import Trace
+from test_v02_choice_restoration import ordinary_context_fit
 from test_v02_hunt_automatic import HuntWorld
 
 
@@ -53,26 +54,26 @@ def test_recognized_subjects_without_route_leave_ordinary_exploration_alive(tmp_
             cap, ctx = session.execution.capability, session.execution.cognition.context
             assert "salmon" in session.perception.body_frame.observed_entity_kinds
             assert not any(c.approach for c in cap.candidates(goal_limit=None))
-            assert any(c.frontier for c in ctx.presentable())
+            assert any(c.frontier for c in ordinary_context_fit(ctx))
             for n in range(20):
                 world.target_offset = n
                 await session.perception.wait_through(world.publish())
-            assert not any(c.approach for c in ctx.presentable())
-            assert any(c.frontier for c in ctx.presentable())
+            assert not any(c.approach for c in ordinary_context_fit(ctx))
+            assert any(c.frontier for c in ordinary_context_fit(ctx))
             count = len(model.prompts)
             # Only an independently admitted route restores the candidate.
             world.qualified = (7,)
             world.target_offset = 0
             await session.perception.wait_through(world.publish())
             await until(lambda: len(model.prompts) > count)
-            assert any(c.skill.target == "subject:7:1" for c in ctx.presentable())
+            assert any(c.skill.target == "subject:7:1" for c in ordinary_context_fit(ctx))
             assert any(row != "DEFER" and row["skill"]["target"] == "subject:7:1"
                        for row in model.prompts[-1].values())
             assert not world.operations  # model deferred; no invented controls
             before = len(model.prompts)
             world.qualified = ()
             await session.perception.wait_through(world.publish())
-            assert not any(c.approach for c in ctx.presentable())
+            assert not any(c.approach for c in ordinary_context_fit(ctx))
             world.qualified = (7,)
             await session.perception.wait_through(world.publish())
             await until(lambda: len(model.prompts) > before)
@@ -120,7 +121,7 @@ def test_unconfirmed_writer_hold_is_not_retired_as_definite_route_refusal(tmp_pa
                 world.qualified = tuple(range(7, 20))
                 await session.perception.wait_through(world.publish())
             assert len(world.operations) == 1
-            assert not any(c.skill.operation == "MOVE" for c in session.execution.cognition.context.presentable())
+            assert not any(c.skill.operation == "MOVE" for c in ordinary_context_fit(session.execution.cognition.context))
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)
@@ -167,9 +168,9 @@ def test_definite_first_route_refusal_stays_closed_for_13_subjects_until_new_pro
             for n in range(100):
                 world.target_offset = n % 8
                 await session.perception.wait_through(world.publish())
-                assert not any(c.approach for c in ctx.presentable())
+                assert not any(c.approach for c in ordinary_context_fit(ctx))
             assert len(world.operations) == 13
-            assert any(c.frontier for c in ctx.presentable())
+            assert any(c.frontier for c in ordinary_context_fit(ctx))
 
             # A different Body-attested first edge revives precisely the
             # subject with new proof, not all targets and not a permanent ban.
@@ -180,12 +181,12 @@ def test_definite_first_route_refusal_stays_closed_for_13_subjects_until_new_pro
             assert len(world.operations) == 14
             for _ in range(16):
                 await session.perception.wait_through(world.publish())
-            assert not any(c.approach for c in ctx.presentable())
+            assert not any(c.approach for c in ordinary_context_fit(ctx))
             assert len(world.operations) == 14
             # Returning to an earlier refused basis is not new evidence.
             world.route_revision[7] = 0
             await session.perception.wait_through(world.publish())
-            assert not any(c.approach for c in ctx.presentable())
+            assert not any(c.approach for c in ordinary_context_fit(ctx))
             assert len(world.operations) == 14
         finally:
             stop.set()
@@ -229,7 +230,7 @@ def test_same_route_subject_reacquires_only_after_complete_observed_absence(tmp_
                 world.qualified=(7,)
                 world.sample="present"
                 await session.perception.wait_through(world.publish())
-                assert not any(c.approach for c in ctx.presentable())
+                assert not any(c.approach for c in ordinary_context_fit(ctx))
             assert len(world.operations)==1
             world.qualified=()
             world.sample="absent"
@@ -245,4 +246,68 @@ def test_same_route_subject_reacquires_only_after_complete_observed_absence(tmp_
         finally:
             stop.set()
             await asyncio.wait_for(worker,3)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason,can_fade", [("ROUTE_UNCONFIRMED", True), ("ROUTE_UNKNOWN", True),
+                                             ("SUBJECT_OBSERVATION_MISSING", False), ("ROUTE_BLOCKED", False)])
+def test_current_positive_subject_route_may_reopen_once_after_uncertain_refusal(tmp_path, reason, can_fade):
+    from relay_v02.plugins import MoveRouteRefusal
+    from test_v02_b1_stop import events
+
+    class Refused(Subjects):
+        observed = 10_000
+
+        def publish(self, **kwargs):
+            seq = super().publish(**kwargs)
+            frame = self.frames.get_nowait()
+            self.frames.put_nowait(replace(frame, observed_at=self.observed))
+            return seq
+
+        async def operate(self, operation, target, ref):
+            self.operations.append((operation, target))
+            return MoveRouteRefusal(ref, None, reason,
+                                    route_key=self.route_key(int(target.split(":")[1])))
+
+    async def scenario():
+        root = tmp_path / "self"
+        create(root, "食料を探して周囲を探索する。", [], world="minecraft")
+        world, model = Refused(), SelectSubject()
+        stop, worker, session = await started(root, model, world, explore_regions=True)
+        ctx = session.execution.cognition.context
+        try:
+            await until(lambda: session.execution.defers >= 1)
+            world.qualified = (7,)
+            await session.perception.wait_through(world.publish())
+            await until(lambda: len(events(session, "RUN_ENDED")) == 2)
+            assert len(world.operations) == 1
+            assert not any(c.approach for c in ordinary_context_fit(ctx))
+            for n in range(20):
+                world.observed = 10_001 + n
+                await session.perception.wait_through(world.publish())
+            assert len(world.operations) == 1
+            world.observed = 70_100
+            await session.perception.wait_through(world.publish())
+            if can_fade:
+                await until(lambda: len(events(session, "RUN_ENDED")) >= 4)
+                assert len(world.operations) == 2
+            else:
+                await asyncio.sleep(.05)
+                assert len(world.operations) == 1
+            # Independent repeat has reinforced; static new frames do not
+            # immediately reopen either an uncertain or physical refusal.
+            for _ in range(15):
+                await session.perception.wait_through(world.publish())
+                assert not any(c.approach for c in ordinary_context_fit(ctx))
+            expected = 2 if can_fade else 1
+            assert len(world.operations) == expected
+            world.qualified = ()
+            world.observed = 500_000
+            await session.perception.wait_through(world.publish())
+            assert len(world.operations) == expected
+            assert not any(c.approach for c in ordinary_context_fit(ctx))
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
     asyncio.run(scenario())

@@ -3,14 +3,16 @@ import asyncio
 import sqlite3
 from dataclasses import replace
 
+import pytest
+
 from relay_v02.decision import THREAT_GOAL, Capability, Schema
 from relay_v02.memory import memory
 from relay_v02.perception import DamageEvent, Frame, NearbySubject, Perception, State
-from relay_v02.plugins import Receipt
+from relay_v02.plugins import FrontierMoveReceipt, Receipt
 from relay_v02.storage import create
 from relay_v02.walk import FrontierDirection, WalkView
 from test_v02_a2 import until
-from test_v02_b1_stop import started
+from test_v02_b1_stop import events, started
 from test_v02_c_walk_runtime import Flat, Trace
 
 
@@ -161,17 +163,21 @@ def test_far_known_danger_and_hunger_compete_as_ordinary_l1_options(tmp_path):
     asyncio.run(scenario())
 
 
-def test_retreat_intention_rebinds_only_same_current_danger_world_after_selected_direction_lost(tmp_path):
+def test_retreat_intention_rebinds_same_world_direction_and_current_danger(tmp_path):
     from relay_v02.observations import ObservedBlock, ObservedObjects
 
     class ScopedRisk(RiskBody):
         world = "minecraft:overworld"
         extra = ()
+        objects_visible = True
         def publish(self, **kwargs):
             seq = super().publish(**kwargs)
             f = self.frames.get_nowait()
+            x, z = self.walk.origin_xz if self.walk is not None else (0.,0.)
             self.frames.put_nowait(replace(f, nearby_subjects=(self.skeleton,*self.extra),
-                observed_objects=ObservedObjects(self.world, 1, (ObservedBlock(1,64,2,"chest"),), ())))
+                subject_scope=(self.world,1), subject_origin=(x,64.,z),
+                observed_objects=ObservedObjects(self.world, 1, (ObservedBlock(1,64,2,"chest"),), ())
+                if self.objects_visible else None))
             return seq
         async def operate_retreat(self, target, ref, still_current):
             # A Body-owned :before probe may withhold menu grants without
@@ -182,10 +188,12 @@ def test_retreat_intention_rebinds_only_same_current_danger_world_after_selected
             await self.session.perception.wait_through(sequence)
             assert not self.session.execution.capability.retreat_candidate()
             assert still_current()
-            # While the same private probe is pending, an actual nearer
-            # opponent invalidates the selected danger, irrespective of the
-            # absent menu. A distant additional enemy need not invalidate it.
-            self.extra = (NearbySubject(19,self.sequence+1,"zombie",(0.,0.,-2.),True),)
+            # An additional nearer danger is not a replacement for the
+            # original, and does not veto a lane that moves away from both.
+            self.extra = (NearbySubject(19,self.sequence+1,"zombie",(2.,0.,0.),True),)
+            await self.session.perception.wait_through(self.publish())
+            assert still_current()
+            self.extra = (NearbySubject(19,self.sequence+1,"zombie",(-2.,0.,0.),True),)
             await self.session.perception.wait_through(self.publish())
             assert not still_current()
             self.extra = ()
@@ -220,19 +228,46 @@ def test_retreat_intention_rebinds_only_same_current_danger_world_after_selected
             cap = session.execution.capability
             original = next(cap.retreat_candidates())
             assert original.retreat_scope is not None and original.skill.target.endswith(":left:16")
-            # The exact previous left grant is now unavailable. A current
-            # tangential forward grant still improves distance from the same threat.
+            await session.perception.wait_through(body.offer(None))
+            assert session.execution.current_move(original) is None
+            assert THREAT_GOAL in cap.goals and cap.goals[THREAT_GOAL].strength > 0
+            # A physically available orthogonal escape must return to L1,
+            # not silently replace L1's selected world direction.
             walk = WalkView("forward", origin_xz=(0.,0.), direction_xz=(0.,-1.),
                             frontiers=(FrontierDirection("forward",(0.,-1.)),), frontiers_checked=True)
             await session.perception.wait_through(body.offer(walk))
+            assert session.execution.current_move(original) is None
+            # A fresh token, with changed pose/yaw and another local control,
+            # still belongs to the selected world-direction sector.
+            from math import sqrt
+            walk = WalkView("forward", origin_xz=(1.,0.), direction_xz=(-sqrt(.75),-.5),
+                            frontiers=(FrontierDirection("forward",(-sqrt(.75),-.5)),), frontiers_checked=True)
+            await session.perception.wait_through(body.offer(walk))
             rebound = session.execution.current_move(original)
             assert rebound is not None and rebound.skill.target.endswith(":forward:16")
+            assert rebound.skill.target != original.skill.target
+            assert rebound.retreat_heading == original.retreat_heading
+            assert rebound.retreat_vector == walk.direction_xz
+            # The second dispatch recheck is anchored to the original
+            # direction; consecutive 30-degree rotations cannot drift 60.
+            rotated = WalkView("forward", origin_xz=(1.,0.), direction_xz=(-.5,-sqrt(.75)),
+                         frontiers=(FrontierDirection("forward",(-.5,-sqrt(.75))),), frontiers_checked=True)
+            await session.perception.wait_through(body.offer(rotated))
+            assert session.execution.current_move(rebound) is None
+            await session.perception.wait_through(body.offer(walk))
+            body.objects_visible = False
+            await session.perception.wait_through(body.publish())
+            assert cap.motive_scope() is None
+            assert session.execution.current_move(original).retreat_scope == original.retreat_scope
             body.extra = (NearbySubject(18,1,"zombie",(0.,0.,-15.),True),)
             await session.perception.wait_through(body.publish())
             assert session.execution.current_move(original) is not None  # far enemy is not global veto
-            body.extra = (NearbySubject(18,1,"zombie",(0.,0.,-2.),True),)
+            body.extra = (NearbySubject(18,1,"zombie",(2.,0.,0.),True),)
             await session.perception.wait_through(body.publish())
-            assert session.execution.current_move(original) is None  # new nearest danger needs selection
+            assert session.execution.current_move(original).retreat_scope == original.retreat_scope
+            body.extra = (NearbySubject(18,1,"zombie",(-2.,0.,0.),True),)
+            await session.perception.wait_through(body.publish())
+            assert session.execution.current_move(original) is None  # new nearest danger crosses the route
             body.extra = ()
             await session.perception.wait_through(body.publish())
             model.resume.set()
@@ -262,6 +297,130 @@ def test_retreat_intention_rebinds_only_same_current_danger_world_after_selected
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("change", ["orthogonal", "grant_missing", "true_hold"])
+def test_selected_retreat_waits_for_normal_reconsideration_when_no_same_safe_grant(tmp_path, change):
+    async def quiet(session, body):
+        for _ in range(16):
+            await session.perception.wait_through(body.publish())
+        await asyncio.sleep(0)
+
+    class Delayed(Trace):
+        def __init__(self):
+            super().__init__(choose="MOVE")
+            self.request = asyncio.Event()
+            self.resume = asyncio.Event()
+
+        async def select(self, prompt, identifiers):
+            selected = await super().select(prompt, identifiers)
+            if len(self.prompts) == 1:
+                self.request.set()
+                await self.resume.wait()
+                return selected
+            return identifiers[-1]
+
+    async def scenario():
+        root = tmp_path / "self"
+        create(root, "危険から離れたい。", [])
+        body, model = RiskBody(), Delayed()
+        body.physical_authority_held = False
+        stop, task, session = await started(root, model, body, explore_regions=False)
+        try:
+            await model.request.wait()
+            original = next(session.execution.capability.retreat_candidates())
+            assert original.retreat_heading == (-1000, 0)
+            sideways = WalkView("forward", origin_xz=(0.,0.), direction_xz=(0.,-1.),
+                                frontiers=(FrontierDirection("forward",(0.,-1.)),), frontiers_checked=True)
+            if change == "orthogonal":
+                await session.perception.wait_through(body.offer(sideways))
+            elif change == "grant_missing":
+                await session.perception.wait_through(body.offer(None))
+            else:
+                body.physical_authority_held = True
+                await session.perception.wait_through(body.publish())
+            model.resume.set()
+            await quiet(session, body)
+            assert not body.operations
+            if change != "orthogonal":
+                await quiet(session, body)
+                assert len(model.prompts) == 1
+                body.physical_authority_held = False
+                await session.perception.wait_through(body.offer(sideways))
+            await until(lambda: len(model.prompts) >= 2 and session.execution.defers >= 1)
+            assert any(isinstance(row, dict) and row["skill"]["target"].endswith(":forward:16")
+                       for row in model.prompts[-1].values())
+            assert not body.operations  # replacement was presented, not executed autonomously
+            count = len(model.prompts)
+            await quiet(session, body)
+            assert len(model.prompts) == count
+        finally:
+            model.resume.set()
+            stop.set()
+            await asyncio.wait_for(task,3)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["same_token", "different_subject", "renewed_token"])
+def test_provisional_retreat_anchor_requires_same_observed_id_and_exact_grant(tmp_path, change):
+    class Delayed(Trace):
+        def __init__(self):
+            super().__init__(choose="MOVE")
+            self.request = asyncio.Event()
+            self.resume = asyncio.Event()
+
+        async def select(self, prompt, identifiers):
+            selected = await super().select(prompt, identifiers)
+            if len(self.prompts) == 1:
+                self.request.set()
+                await self.resume.wait()
+                return selected
+            return identifiers[-1]
+
+    async def scenario():
+        root = tmp_path / "self"
+        create(root, "観測した危険から離れたい。", [])
+        body, model = RiskBody(), Delayed()
+        body.skeleton = NearbySubject(17,None,"skeleton",(12.,0.,0.),True)
+        stop, task, session = await started(root, model, body, explore_regions=False)
+        try:
+            await model.request.wait()
+            cap = session.execution.capability
+            selected = next(cap.retreat_candidates())
+            assert selected.retreat_scope[1] == (17,None,"skeleton")
+            if change == "different_subject":
+                body.skeleton = NearbySubject(99,None,"skeleton",(12.,0.,0.),True)
+                await session.perception.wait_through(body.publish())
+                replacement = next(cap.retreat_candidates())
+                assert replacement.skill.target == selected.skill.target
+                assert replacement.retreat_scope[1] == (99,None,"skeleton")
+                assert not cap.retreat_still_current(selected)
+                assert session.execution.current_move(selected) is None
+            elif change == "renewed_token":
+                await session.perception.wait_through(body.offer(body.walk))
+                assert next(cap.retreat_candidates()).skill.target != selected.skill.target
+                assert session.execution.current_move(selected) is None
+            else:
+                await session.perception.wait_through(body.publish())
+                assert cap.retreat_still_current(selected)
+                assert session.execution.current_move(selected) is not None
+            model.resume.set()
+            if change == "same_token":
+                await until(lambda: bool(body.operations))
+                assert body.operations == [("MOVE",selected.skill.target)]
+                assert body.checked
+            elif change == "different_subject":
+                await until(lambda: len(model.prompts) >= 2 and session.execution.defers >= 1)
+                assert not body.operations
+            else:
+                for _ in range(16):
+                    await session.perception.wait_through(body.publish())
+                assert not body.operations
+        finally:
+            model.resume.set()
+            stop.set()
+            await asyncio.wait_for(task,3)
+    asyncio.run(scenario())
+
+
 def test_general_defense_intersects_danger_incarnation_and_live_attack_offers(tmp_path):
     root = tmp_path / "self"
     ident = create(root, "危険を避けたい。", [])
@@ -280,3 +439,64 @@ def test_general_defense_intersects_danger_incarnation_and_live_attack_offers(tm
         assert cap.defensive_attacks() == ()
         assert p.receive(replace(frame(p, 3, "pig", 2, hint=False), attack_offers=(("pig","7:1"),)))
         assert cap.defensive_attacks() == ()
+
+
+@pytest.mark.parametrize("birth", [1, None])
+def test_retreat_arrival_records_observed_distance_not_safety(tmp_path, birth):
+    from relay_v02.observations import ObservedBlock, ObservedObjects
+
+    class PursuedRetreat(RiskBody):
+        x, health = 0, 20
+        arrival = None
+
+        def publish(self, **kwargs):
+            seq = super().publish(**kwargs)
+            f = self.frames.get_nowait()
+            states = tuple(row for row in f.percepts if row.type != "BodyHealth")
+            self.frames.put_nowait(replace(f, percepts=states + (
+                State("BodyHealth", self.health), State("PositionX", self.x),
+                State("PositionY", 64), State("PositionZ", 0)),
+                observed_objects=ObservedObjects("minecraft:overworld", 1,
+                    (ObservedBlock(1,64,2,"chest"),), ()),
+                frontier_arrival=self.arrival))
+            return seq
+
+        async def operate_retreat(self, target, ref, still_current):
+            assert still_current()
+            self.operations.append(("MOVE", target))
+            self.x = -16
+            self.health = 14
+            # The same enemy pursued us; a successful 16-block movement
+            # did not escape it. No additional action is assumed.
+            self.skeleton = replace(self.skeleton, relative_position=(2.,0.,0.))
+            self.walk = self.source = None
+            self.arrival = target, (-16.,64.,0.)
+            seq = self.publish(probe=f"{ref.request_id}:part:0:next")
+            return FrontierMoveReceipt(ref, seq, "DESTINATION_ARRIVED", target,
+                self.native_session, outcome="SUCCESS", segments=1, forward=16.,
+                horizontal_distance=16.)
+
+    async def scenario():
+        root = tmp_path / "self"
+        create(root, "安全に離れたい。", [])
+        body, model = PursuedRetreat(), Trace(choose="MOVE")
+        body.skeleton = replace(body.skeleton, born_seq=birth)
+        stop, task, session = await started(root, model, body, explore_regions=False)
+        try:
+            await until(lambda: bool(events(session, "RUN_ENDED")))
+            ended, = events(session, "RUN_ENDED")
+            assert (ended["outcome"], ended["reason"]) == ("SUCCESS", "DESTINATION_ARRIVED")
+            if birth is None:
+                assert "retreat_observation" not in ended
+            else:
+                evidence = ended["retreat_observation"]
+                assert evidence["before"]["distance"] == 12.
+                assert evidence["after"]["distance"] == 2.
+                assert (evidence["before"]["health"], evidence["after"]["health"]) == (20, 14)
+            assert session.execution.capability.threat_active()
+            assert THREAT_GOAL in session.execution.capability.goals
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 3)
+
+    asyncio.run(scenario())

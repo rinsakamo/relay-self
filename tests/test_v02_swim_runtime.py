@@ -60,7 +60,10 @@ class WaterChild(ScriptedChild):
         if self.water_mode=="no-effect":
             self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","rejected","stale","NOT_APPLIED"))
             return
-        if self.water_mode=="released":
+        if self.water_mode in ("released", "segment"):
+            if self.water_mode == "segment":
+                # Native bounded progress, not independently witnessed air.
+                self.escape_y += 2
             self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","rejected","blocked",authority_released=True))
             return
         if self.water_mode=="shore":
@@ -68,7 +71,7 @@ class WaterChild(ScriptedChild):
             self.escape_z=1
         else:
             self.water.update(submerged=False,escape=None)
-            self.escape_y=65.5
+            self.escape_y+=1.5
         if "escape_status" in self.water:
             self.water["escape_status"] = "INAPPLICABLE"
         self.inbox.put_nowait(MineflayerEffectResult("native",self.seq,key,"swim_escape","applied",None,
@@ -105,6 +108,10 @@ def test_water_escape_observed_actor_and_wal(tmp_path,monkeypatch,mode):
                 assert ended[0]["reason"]=="HOLD" and not journal.ready()
             elif mode=="released":
                 assert ended[0]["reason"]=="EFFECT_AUTHORITY_RELEASED" and journal.ready()
+                for _ in range(20):
+                    child.emit("move")
+                    await session.perception.wait_through(child.seq)
+                assert len(child.sent) == 1  # Released writer alone is not a new grant.
             else:
                 assert ended[0]["reason"]!="OBSERVED_BREATHABLE_ESCAPE" and journal.ready()
         finally:
@@ -215,3 +222,46 @@ def test_water_reflex_actor_scope_and_availability():
     assert len(offered) == 2
     reflex.observe_water(p.body_frame)
     assert len(offered) == 3
+
+
+def test_submerged_segment_retires_without_breathing_success_then_new_pose_can_surface(tmp_path, monkeypatch):
+    async def case():
+        root = tmp_path / "self"
+        journal = EffectJournal.create(root / "world.sqlite3", create(root, "安全に呼吸する。", []))
+        child = WaterChild(journal, "segment")
+
+        async def launch(*args, **kwargs):
+            return child
+
+        monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+        body = LiveBody(SETTINGS, journal=journal, operations=frozenset({"MOVE"}))
+        stop, worker, session = await started(root, MockBackend(), body)
+
+        def ends():
+            return [row for row in events(session, "RUN_ENDED")
+                    if row.get("goal_id") == "reflex:breathing"]
+
+        try:
+            await until(lambda: len(ends()) == 1)
+            assert ends()[0]["outcome"] != "SUCCESS"
+            assert ends()[0]["reason"] == "EFFECT_AUTHORITY_RELEASED" and journal.ready()
+            assert session.perception.get("BodySubmerged").state.value == 1
+            assert child.escape_y == 66
+            # A new native body observation at the changed pose can authorize
+            # the next request; what the first partial writer did is retired.
+            child.water_mode = "surface"
+            child.emit("move")
+            await session.perception.wait_through(child.seq)
+            await until(lambda: len(ends()) == 2)
+            assert len(child.sent) == 2 and journal.ready()
+            assert ends()[1]["reason"] == "OBSERVED_BREATHABLE_ESCAPE"
+            assert session.perception.get("BodySubmerged").state.value == 0
+            for _ in range(10):
+                child.emit("move")
+                await session.perception.wait_through(child.seq)
+            assert len(ends()) == 2 and len(child.sent) == 2
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
+    asyncio.run(case())

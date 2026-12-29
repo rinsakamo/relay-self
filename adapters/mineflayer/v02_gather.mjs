@@ -1,4 +1,4 @@
-import { terrainDig, terrainWall } from './v02_terrain_wall.mjs'
+import { terrainWall } from './v02_terrain_wall.mjs'
 // Single observation/effect owner in the existing bridge. Vanilla collects at
 // collision; the only outgoing gameplay operation is one bounded observed-cell dig.
 const sameCell = (a, b) => a && b && a.x === b.x && a.y === b.y && a.z === b.z
@@ -163,7 +163,7 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
           witness?.id !== mark.id || witness?.stage !== 'ready' || mark.dig || active || moving ||
           !inventory.handKnown() || bot.targetDigBlock) throw new Error('dig_unavailable')
       const at = bot.entity.position.scaled(0).offset(...command.cell)
-      const wall = mark.adjacentWalls.find(b => sameCell(b, at) && terrainDig.has(b.block))
+      const wall = mark.adjacentWalls.find(b => sameCell(b, at))
       const observed = wall ?? mark.blocks.find(b => sameCell(b, at))
       if (!observed || !safeDigCell(bot, columns, at, !!wall)) throw new Error('dig_visibility_lost')
       const material = observed?.block

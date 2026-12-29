@@ -20,7 +20,7 @@ def test_same_incarnations_move_without_reopening_deferred_select(tmp_path, regi
         execution = s.execution
         try:
             await until(lambda: execution.defers == 1)
-            old = next(c for c in execution.cognition.context.presentable()
+            old = next(c for c in execution.cognition.context._last_choices
                        if c.skill.target == "subject:7:1")
             for n in range(1, 11):
                 world.move = n
@@ -36,7 +36,7 @@ def test_same_incarnations_move_without_reopening_deferred_select(tmp_path, regi
             await until(lambda: execution.defers == 2)
             assert len(model.prompts) == 2
             assert any(c.skill.target == f"subject:8:{world.pig_birth}"
-                       for c in execution.cognition.context.presentable())
+                       for c in execution.cognition.context._last_choices)
             # Losing an optional lower-ranked route alone cannot force a new
             # choice. Restoration, when it fits, is a positive opportunity.
             world.food = False

@@ -6,6 +6,15 @@ not innate species capacities, physical eligibility, or a policy to act.
 from dataclasses import dataclass
 from math import dist
 
+from .experience_confidence import (
+    OBSERVED_HALF_LIFE_MS,
+    combat_band,
+    combat_weight,
+    complete_condition,
+    condition_key,
+    decayed_weight,
+)
+from .observations import LIMITS
 from .survival import meter_pressure
 
 
@@ -43,11 +52,18 @@ class _Subject:
     harm: bool = False
     harm_amount: int | None = None
     harm_condition: tuple | None = None
+    harm_at: int | None = None
     difficulty: str = "UNKNOWN"
-    attempts: int = 0
+    attempts: float = 0
+    attempt_at: int | None = None
     condition: tuple | None = None
     present: bool = True
     route: str | None = None
+    judgement_condition: str | None = None
+    historical_difficulty: tuple[str, int] = ("UNKNOWN", 0)
+    combat_samples: tuple = ()
+    combat: tuple[str, int] = ("UNKNOWN", 0)
+    combat_basis: str | None = None
 
 
 class SubjectAppraisal:
@@ -61,9 +77,15 @@ class SubjectAppraisal:
     # This only takes effect on a real received frame, never schedules a wake.
     _REOBSERVE_MS = 1000
 
-    def __init__(self, danger_known):
+    def __init__(self, danger_known, judgement=None):
         self._danger_known = danger_known
+        self._judgement = judgement
+        self._combat_history = self._combat_sink = None
         self.reset()
+
+    def configure_combat(self, history=None, sink=None):
+        """Runtime's bounded Memory query and accepted independent harm sink."""
+        self._combat_history, self._combat_sink = history, sink
 
     def reset(self):
         self._subjects = {}
@@ -73,10 +95,13 @@ class SubjectAppraisal:
         self._condition = None
         self._health = None
         self._pending_damage = None
+        self._damage_revision = 0
+        self._sample_sequence = None
         self._signature = None
         self._danger_status = None
         self._danger_subjects = ()
         self._pressure = None
+        self._observed_clock = None
         self.revision = getattr(self, "revision", 0) + 1
 
     def _condition_for(self, frame, facts):
@@ -114,7 +139,7 @@ class SubjectAppraisal:
 
     def _state_signature(self):
         return tuple((ref, s.present, s.known, s.harm, s.motion, s.closing,
-                      s.difficulty, s.harm_amount, s.harm_condition, s.condition, s.anchor)
+                      s.difficulty, s.historical_difficulty, s.harm_amount, s.harm_condition, s.condition, s.anchor, s.combat, s.combat_basis)
                      for ref, s in sorted(self._subjects.items()))
 
     def observe(self, frame, facts):
@@ -132,13 +157,15 @@ class SubjectAppraisal:
             return AppraisalUpdate(None, (), None, True, False, False)
 
         if frame.damage is not None:
+            self._damage_revision += 1
             source = frame.damage.observed_source
             subject = self._subjects.get(source) if source is not None else None
             # Multiple unresolved damage events could contribute to one HP
             # readback. Preserve each observed source's harm evidence, but
             # never attribute the combined amount to the most recent source.
-            before = self._health if self._pending_damage is None and source is not None else None
-            self._pending_damage = (source, before, frame.sequence, self._condition)
+            prior_kind = subject.row.kind if subject is not None and subject.present else None
+            before = self._health if self._pending_damage is None and prior_kind is not None else None
+            self._pending_damage = (source, before, frame.sequence, self._condition, prior_kind)
             if subject is not None:
                 subject.harm = True
             self._danger_status = 1
@@ -168,6 +195,11 @@ class SubjectAppraisal:
                                    self._pressure, False, False, False)
 
         condition = self._condition_for(frame, facts)
+        judgement_condition = condition_key(frame, facts)
+        self._sample_sequence = frame.sequence
+        advancing_clock = self._observed_clock is None or frame.observed_at >= self._observed_clock
+        if advancing_clock:
+            self._observed_clock = frame.observed_at
         health = facts.get("BodyHealth")
         origin = getattr(frame, "subject_origin", None)
         known = {}
@@ -191,8 +223,11 @@ class SubjectAppraisal:
                 s.motion = s.closing = "UNKNOWN"
                 s.movement_origin = s.movement_target = None
                 if s.condition != condition:
-                    s.difficulty, s.attempts = "UNKNOWN", 0
-                    s.harm_amount, s.harm_condition = None, None
+                    s.difficulty, s.attempts, s.attempt_at = "UNKNOWN", 0, None
+                    s.harm_amount, s.harm_condition, s.harm_at = None, None, None
+                    s.combat_samples = ()
+                    s.combat = ("UNKNOWN", 0)
+                    s.combat_basis = None
                 s.condition = condition
             else:
                 delta = row.distance - s.anchor
@@ -209,12 +244,21 @@ class SubjectAppraisal:
                           d.target == "subject:" + ref and d.route_key is not None), None)
             if route is not None:
                 if s.route is not None and route != s.route:
-                    s.difficulty, s.attempts = "UNKNOWN", 0
+                    s.difficulty, s.attempts, s.attempt_at = "UNKNOWN", 0, None
                 s.route = route
+            if advancing_clock and s.attempt_at is not None:
+                s.difficulty = self._difficulty(self._local_weight(s))
+            # Only a positively reobserved relevant condition can use past
+            # difficulty. No current grant, danger or classification follows.
+            s.judgement_condition = judgement_condition
+            s.historical_difficulty = ("UNKNOWN", 0)
+            if self._judgement is not None and advancing_clock and judgement_condition is not None and self._scope is not None:
+                s.historical_difficulty = self._judgement(ref, row.kind, judgement_condition,
+                                                          route, frame.observed_at)
             self._movement(s, row, origin, frame)
             if self._pending_damage is not None:
-                source, before, seq, old_condition = self._pending_damage
-                if source == ref:
+                source, before, seq, old_condition, prior_kind = self._pending_damage
+                if source == ref and (prior_kind is None or prior_kind == row.kind):
                     s.harm = True
                     # Admit net HP loss only on an immediately successive
                     # observation in the same known body condition.
@@ -222,6 +266,23 @@ class SubjectAppraisal:
                             and before is not None and health is not None and before > health):
                         s.harm_amount = before - health
                         s.harm_condition = condition
+                        s.harm_at = frame.observed_at
+                        if advancing_clock and self._scope is not None:
+                            self._note_combat(s, frame.sequence, frame.observed_at, -1)
+                            if (self._combat_sink is not None and judgement_condition is not None
+                                    and complete_condition(judgement_condition)):
+                                self._combat_sink(frame, dict(
+                                    operation="COMBAT", subject=ref, kind=row.kind,
+                                    condition=judgement_condition, observed_at=frame.observed_at,
+                                    observed_sequence=frame.sequence, issued_sequence=seq,
+                                    before_hp=before, after_hp=health,
+                                    basis="OBSERVED_SOURCE_HP_LOSS"))
+            if advancing_clock:
+                if s.harm_at is not None and combat_weight(-1, frame.observed_at - s.harm_at) < .15:
+                    # Do not present stale exact damage as recent observed loss.
+                    # Observed source identity still informs danger recognition.
+                    s.harm_amount, s.harm_condition, s.harm_at = None, None, None
+                self._refresh_combat(s, frame.observed_at)
             current[ref] = s
 
         # Occlusion is not a safe classification. Remember bounded previously
@@ -275,6 +336,154 @@ class SubjectAppraisal:
             return None
         return self._session, self._scope, self._body_token, ref, (s.row.kind, s.condition), s.route
 
+    def judgement_context(self, target):
+        s = self._subjects.get(_target_ref(target))
+        if s is None or not s.present or s.judgement_condition is None:
+            return None
+        return s.judgement_condition
+
+    @staticmethod
+    def _health_band(health):
+        if health is None:
+            return "UNKNOWN"
+        maximum = LIMITS["BodyHealth"]
+        return "CRITICAL" if health <= maximum / 5 else "LOW" if health <= maximum / 2 else "HIGH"
+
+    def combat_signature(self, target):
+        """Only coarse changes; not a physical authority or an action policy."""
+        s = self._subjects.get(_target_ref(target))
+        if s is None or not s.present:
+            return None
+        return (*s.combat, self._health_band(self._health), s.motion)
+
+    def reflex_counter_ready(self, target):
+        """Corroborated local favorable exchange; not a claim of superior power.
+
+        Historical/weak single-hit experience can inform L1, but cannot by
+        itself make an immediate hit. This predicate is epistemic only:
+        Reflex independently binds the actual damage source, and Body checks
+        current range/health/control before dispatch.
+        """
+        s = self._subjects.get(_target_ref(target))
+        if (s is None or not s.present or self.combat_context(target) is None
+                or self._observed_clock is None or self._health_band(self._health) != "HIGH"
+                or s.combat[0] != "FAVORABLE" or s.combat[1] == 0
+                or s.harm_amount is not None):
+            return False
+        # Reuse the same evidence weight/freshness threshold as the reported
+        # appraisal. Two distinct correlated local samples are corroboration,
+        # not grounds to raise the existing weak favorable confidence cap.
+        recent = tuple(sign for _, at, sign in s.combat_samples
+                       if combat_weight(sign, self._observed_clock - at) >= .15)
+        return recent.count(1) >= 2 and -1 not in recent
+
+    @staticmethod
+    def combat_deteriorated(previous, current):
+        if previous is None or current is None:
+            return False
+        prior, prior_confidence, before_health, _ = previous
+        now, confidence, health, _ = current
+        health_order = {"HIGH": 2, "LOW": 1, "CRITICAL": 0}
+        # Displacement alone while voluntarily stationary is not proof
+        # of changed comparative capacity; keep it as L1 context only.
+        return ((now == "UNFAVORABLE" and confidence > 0 and prior != now)
+                or (now == prior == "UNFAVORABLE" and confidence >= prior_confidence + 2)
+                or (now == "UNFAVORABLE" and confidence > 0 and health in health_order
+                    and before_health in health_order and health_order[health] < health_order[before_health]))
+
+    def combat_context(self, target):
+        s = self._subjects.get(_target_ref(target))
+        if (s is None or not s.present or self._scope is None or self._health is None
+                or s.judgement_condition is None or not complete_condition(s.judgement_condition)):
+            return None
+        return (self._session, self._scope, self._body_token, subject_ref(s.row), s.row.kind,
+                s.judgement_condition, self._health, self._damage_revision, self._sample_sequence)
+
+    @staticmethod
+    def _note_combat(s, seq, at, sign):
+        if s.combat_samples and seq <= s.combat_samples[-1][0]:
+            return False
+        s.combat_samples = (*s.combat_samples[-31:], (seq, at, sign))
+        return True
+
+    def _refresh_combat(self, s, at):
+        positive = sum(combat_weight(sign, at - then) for _, then, sign in s.combat_samples if sign > 0)
+        negative = sum(combat_weight(sign, at - then) for _, then, sign in s.combat_samples if sign < 0)
+        local_weight = positive + negative
+        historical_weight = 0.
+        if (self._combat_history is not None and self._scope is not None and (s.harm or s.known is True)
+                and s.judgement_condition is not None and complete_condition(s.judgement_condition)):
+            # Once a locally observed sample is durable, never count it twice.
+            since = s.combat_samples[0][1] if s.combat_samples else None
+            old_pos, old_neg = self._combat_history(subject_ref(s.row), s.row.kind,
+                                                     s.judgement_condition, at, since)
+            positive += old_pos
+            negative += old_neg
+            historical_weight = old_pos + old_neg
+        s.combat = combat_band(positive, negative)
+        # Keep the epistemic origin visible. A positive classification of
+        # danger today plus historical comparative evidence is not a current exchange.
+        s.combat_basis = None if not s.combat[1] else (
+            "MIXED_CURRENT_PAST_EXCHANGE_NOT_MAX_POWER" if local_weight > 0 and historical_weight > 0 else
+            "PAST_COMPARABLE_EXCHANGE_CURRENT_UNVERIFIED" if historical_weight > 0 else
+            "OBSERVED_EXCHANGE_NOT_MAX_POWER")
+
+    def note_combat_hit(self, target, *, context, before_frame, settled, issued_sequence, observed_sequence):
+        """A correlated hit without own observed loss is weak exchange evidence.
+
+        The Action proof remains with Execution. Here both accepted frame
+        endpoints and the absence of any intervening damage must agree.
+        A passive target, missing equipment, missing target, or changed body
+        cannot turn a successful hit receipt into relative-power knowledge.
+        """
+        if context is None or before_frame is None or settled is None:
+            return None
+        current = self.combat_context(target)
+        s = self._subjects.get(_target_ref(target))
+        if (current is None or current[:-1] != context[:-1] or s is None or not (s.harm or s.known is True)
+                or settled.sequence != observed_sequence or self._sample_sequence < observed_sequence
+                or not (context[-1] <= issued_sequence <= before_frame.sequence < settled.sequence)
+                or before_frame.observed_at > settled.observed_at):
+            return None
+        for frame in (before_frame, settled):
+            facts = {r.type: r.value for r in frame.percepts if r.subject == "self"}
+            if ((frame.self_id, frame.session_id) != context[0] or frame.subject_scope != context[1]
+                    or frame.body_change is not None or facts.get("BodyHealth") != context[6]
+                    or condition_key(frame, facts) != context[5]
+                    or not any(subject_ref(row) == context[3] and row.kind == context[4]
+                               for row in frame.nearby_subjects or ())):
+                return None
+        if (s.combat_samples and issued_sequence < s.combat_samples[-1][0]
+                or not self._note_combat(s, observed_sequence, settled.observed_at, 1)):
+            return None
+        old = (s.combat, s.combat_basis)
+        self._refresh_combat(s, self._observed_clock)
+        if old != (s.combat, s.combat_basis):
+            if self._signature is not None:
+                self._signature = (self._state_signature(), *self._signature[1:])
+            self.revision += 1
+        return dict(operation="COMBAT", subject=context[3], kind=context[4],
+                    condition=context[5], observed_at=settled.observed_at,
+                    observed_sequence=observed_sequence, issued_sequence=issued_sequence,
+                    before_hp=context[6], after_hp=context[6], basis="OBSERVED_HIT_NO_NET_LOSS")
+
+    def preference(self, target):
+        s = self._subjects.get(_target_ref(target))
+        if s is None or not s.present:
+            return 1.0
+        direction, band = s.historical_difficulty
+        return 1.0 + (.02 * band if direction == "EASIER" else -.02 * band if direction == "HARDER" else 0.0)
+
+    def _local_weight(self, subject):
+        if subject.attempt_at is None or self._observed_clock is None:
+            return subject.attempts
+        return decayed_weight(subject.attempts, self._observed_clock - subject.attempt_at,
+                              half_life_ms=OBSERVED_HALF_LIFE_MS)
+
+    @staticmethod
+    def _difficulty(weight):
+        return "APPROACH_DIFFICULT" if weight >= 1.5 else "APPROACH_FAILED" if weight >= .5 else "UNKNOWN"
+
     def note_attempt(self, target, reason, outcome=None, *, context=None):
         """Only positive current individual scope; refusal is route evidence,
         never a claim that the target is faster or capture is impossible."""
@@ -286,13 +495,14 @@ class SubjectAppraisal:
         if outcome == "SUCCESS":
             if subject.attempts == 0:
                 return False
-            subject.attempts = 0
+            subject.attempts, subject.attempt_at = 0, None
             subject.difficulty = "UNKNOWN"
         elif (reason in {"ROUTE_UNCONFIRMED", "ROUTE_UNKNOWN", "ROUTE_BLOCKED",
                           "NO_ROUTE", "NO_PROGRESS", "BLOCKED", "DESTINATION_BLOCKED",
                           "NO_OBSERVED_PROGRESS", "DESTINATION_NO_PROGRESS"} and outcome != "UNKNOWN"):
-            subject.attempts = min(2, subject.attempts + 1)
-            new = "APPROACH_DIFFICULT" if subject.attempts >= 2 else "APPROACH_FAILED"
+            subject.attempts = min(2, self._local_weight(subject) + 1)
+            subject.attempt_at = self._observed_clock
+            new = self._difficulty(subject.attempts)
             if new == subject.difficulty:
                 return False
             subject.difficulty = new
@@ -322,12 +532,19 @@ class SubjectAppraisal:
                        danger=("OBSERVED_HARM" if s.harm else "KNOWN_DANGER" if s.known is True else
                                "NO_DANGER_INDICATION" if s.known is False else "UNKNOWN"),
                        difficulty=s.difficulty)
+            direction, confidence = s.historical_difficulty
+            if confidence:
+                row["past_approach"] = {"direction": direction, "confidence": confidence,
+                                        "basis": "PAST_CONDITIONS_CURRENT_UNVERIFIED"}
             if s.harm_amount is not None and s.harm_condition == self._condition:
                 row["observed_net_hp_loss"] = s.harm_amount
             if s.harm or s.known is True:
                 # Harm to the Self is contextual risk, not comparable combat
                 # output or proof of the other's maximum strength.
                 row["power"] = "UNKNOWN"
+                row["combat"], row["combat_confidence"] = s.combat
+                if s.combat[1]:
+                    row["combat_basis"] = s.combat_basis
                 if self._health is not None:
                     row["current_hp"] = self._health
             if s.condition is not None and s.condition[0] is not None:

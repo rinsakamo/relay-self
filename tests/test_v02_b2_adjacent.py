@@ -157,7 +157,6 @@ def script(monkeypatch, child):
     times = count(1_000_000_000, 220_000_000)
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", times.__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.25)
 
 
 @pytest.mark.parametrize(
@@ -181,6 +180,8 @@ def test_one_normal_step_never_fabricates_shelter_or_reuses_a_grant(
         LiveBody(CONFIGURED, journal=journal, operations=frozenset({"MOVE"}), route=lambda _: None)
     child = StepChild(journal, test)
     script(monkeypatch, child)
+    if test == "stop":
+        monkeypatch.setattr(v02_move, "_RPC_S", 0.25)
 
     class Decide(Recording):
         async def select(self, prompt, labels):

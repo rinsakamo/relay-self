@@ -90,3 +90,77 @@ def test_missing_boundary_cannot_register_counter(tmp_path, monkeypatch):
         )
     assert child.process_returncode == 0 and not child.probes
     assert not child.sent and not records(body.journal)
+
+
+@pytest.mark.parametrize("edge", ["current", "before_probe", "reserved", "target_replaced", "busy", "hold"])
+def test_normal_counterattack_adapter_checks_live_self_intent_and_exact_wal(tmp_path, monkeypatch, edge):
+    """The ordinary Body ATTACK keeps its sole mutation and evidence contract."""
+    from adapters.mineflayer import v02_effects
+
+    root = tmp_path / "self"
+    body, child = setup(root, monkeypatch, "hit", ["ATTACK"])
+
+    async def run():
+        stop, worker, session = await started(root, Choices(), body)
+        seen = []
+        intent_current = True
+        original = v02_effects.joined_io
+
+        async def after_reserve(fn, *args, **kwargs):
+            nonlocal intent_current
+            result = await original(fn, *args, **kwargs)
+            if fn == body.journal.prepare_effect:
+                if edge == "reserved":
+                    intent_current = False
+                elif edge == "target_replaced":
+                    child.emit("entity_renewed")
+                    await session.perception.wait_through(child.seq)
+            return result
+
+        monkeypatch.setattr(v02_effects, "joined_io", after_reserve)
+
+        def guard():
+            # The ordinary observation reader has published the same body
+            # which Native admitted. The Self evaluates its own intent.
+            row = body.channel.latest
+            seen.append((row.seq, session.perception.body_sequence,
+                         bool(records(body.journal))))
+            return intent_current and not (
+                edge == "before_probe" and row.kind == "probe"
+                and row.request_id.endswith(":before")
+            )
+
+        try:
+            await session.perception.wait_through(child.seq)
+            assert body.channel.attack_mobs[7][2] == 1
+            if edge == "busy":
+                body._busy = True
+            elif edge == "hold":
+                body._hold = True
+            receipt = await body.operate_counterattack("7:1", session.execution._ref(), guard)
+            assert all(native == perceived for native, perceived, _ in seen)
+            if edge == "current":
+                assert receipt.reason == "OBSERVED_HIT"
+                assert child.sent == ["attack"]
+                assert any(reserved for _, _, reserved in seen)
+                assert [row[:3] for row in records(body.journal)] == [("ATTACK", "7:1", "OBSERVED")]
+            else:
+                assert receipt.reason == {"busy": "BUSY", "hold": "HOLD"}.get(edge, "STALE_TARGET")
+                assert child.sent == [] and not records(body.journal)
+                if edge == "reserved":
+                    assert any(reserved for _, _, reserved in seen)
+                if edge == "before_probe":
+                    assert child.probes and not any(reserved for _, _, reserved in seen)
+            assert body.journal.ready()
+            assert len(child.readers) == 1
+        finally:
+            # Only the fixture's deliberately imposed admission states are
+            # released here. The real Body never clears these automatically.
+            if edge == "busy":
+                body._busy = False
+            elif edge == "hold":
+                body._hold = False
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
+    asyncio.run(run())

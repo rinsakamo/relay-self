@@ -17,6 +17,7 @@ from relay_v02.storage import create, restore
 from test_v02_a2 import until
 from test_v02_b4_chat import events
 from test_v02_c2_question import QuestionBackend
+from test_v02_choice_restoration import ignoring_defer_for_qualification
 from test_v02_exploration_observation import SeenWorld
 from test_v02_flower_change_question import AIR, FLOWER, snapshot_cells
 
@@ -238,7 +239,8 @@ def test_tight_select_drops_deep_variant_before_ordinary_lower_score_skill(tmp_p
         try:
             await until(lambda: backend.selects and not session.execution.pending.is_set())
             context = session.execution.cognition.context
-            wide, _, _ = context.compile(4096)
+            with ignoring_defer_for_qualification(context):
+                wide, _, _ = context.compile(4096)
             baseline = json.loads(wide)
             assert question_levels(baseline["options"]) == [("low", 1), ("high", 3)]
             ordinary = {key: value for key, value in baseline["options"].items()
@@ -248,7 +250,8 @@ def test_tight_select_drops_deep_variant_before_ordinary_lower_score_skill(tmp_p
             ]
             baseline["options"] = dict(ordinary, C="DEFER")
             tight = len(json.dumps(baseline, ensure_ascii=False, separators=(",", ":")))
-            projected, bound, _ = context.compile(tight)
+            with ignoring_defer_for_qualification(context):
+                projected, bound, _ = context.compile(tight)
             assert json.loads(projected)["options"] == baseline["options"]
             assert list(bound) == list(baseline["options"]) and bound["C"] is None
             assert [candidate.skill.skill_id for candidate in bound.values() if candidate] == [
@@ -257,7 +260,8 @@ def test_tight_select_drops_deep_variant_before_ordinary_lower_score_skill(tmp_p
             baseline["options"]["B"].pop("question_depth")
             baseline["options"]["B"].pop("max_hypotheses")
             reduced = len(json.dumps(baseline, ensure_ascii=False, separators=(",", ":")))
-            tighter, bound, _ = context.compile(reduced)
+            with ignoring_defer_for_qualification(context):
+                tighter, bound, _ = context.compile(reduced)
             assert json.loads(tighter)["options"] == baseline["options"]
             assert bound["B"].question_depth is QuestionDepth.LOW
             assert backend.requests == []

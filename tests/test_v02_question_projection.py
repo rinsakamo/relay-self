@@ -104,7 +104,8 @@ def test_known_exact_test_can_yield_to_equally_pertinent_new_uncertainty(tmp_pat
     cap.action_probes = lambda: probes
     cap.memory.known_action_probes = lambda _: frozenset(probes[:2])
     source = compile_review(cap, ctx)
-    assert tuple(p for _,p in source.action_refs) == (probes[2],)
+    assert tuple(p for _,p in source.action_refs) == (probes[2], *probes[:2])
+    assert json.loads(source.prompt)["purpose_progress"]["remeasure_tests"] == ["act:2", "act:3"]
     cap.memory.known_action_probes = lambda _: frozenset(probes)
     source = compile_review(cap, ctx)
     assert source.action_refs  # history does not forbid a real recheck

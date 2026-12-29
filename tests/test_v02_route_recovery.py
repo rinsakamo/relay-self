@@ -96,7 +96,7 @@ def test_walk_qualification_roundtrip_and_bad_values():
 def test_idle_observed_route_question_to_correlated_dig_and_new_obstruction(tmp_path, monkeypatch):
     from itertools import count
 
-    from adapters.mineflayer import v02_live, v02_move
+    from adapters.mineflayer import v02_move
     from adapters.mineflayer.v02_gather import GatherObservation
     from relay_v02.observations import ObservedBlock, ObservedObjects
     from test_v02_b2_live_effects import records
@@ -147,8 +147,6 @@ def test_idle_observed_route_question_to_correlated_dig_and_new_obstruction(tmp_
 
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-        monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
         body = LiveBody(child.started.config, journal=journal, operations=frozenset({"MOVE", "LOOK", "DIG"}))
         backend = Backend("native")
         stop, worker, session = await started(root, backend, body)

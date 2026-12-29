@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from math import ceil, cos, floor, hypot, isfinite, sin, sqrt
 from time import monotonic
 
+from .experience_confidence import OBSERVED_HALF_LIFE_MS, decayed_weight
 from .look import valid_look_view
 from .recent import remember_recent
 from .walk import FRONTIER_DISTANCE, frontier_views, valid_walk_view
@@ -15,6 +16,7 @@ _NORMAL = 16
 _LOOK = 40
 _CAP = 8192
 _COS_30 = sqrt(3) / 2
+_FADING_SEARCH_REASONS = frozenset(("PLAN_NO_PROGRESS", "TERRAIN_UNKNOWN", "ENTITY_UNKNOWN", "TIME_LIMIT", "DISTANCE_LIMIT"))
 
 
 def _cells(x, z, size, outer, vector=None):
@@ -79,6 +81,7 @@ class FrontierAttempt:
     evidence: tuple
     sequence: int | None = field(default=None, compare=False)
     search_evidence: tuple | None = field(default=None, compare=False)
+    local_destination: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -125,7 +128,7 @@ def _search_evidence(frame):
     return features, cells, tuple(sorted(set(frame.observed_entity_kinds))), blocks
 
 
-def _local_evidence(frame, cell, heading, control, scope):
+def _local_evidence(frame, cell, heading, control, scope, *, span=FRONTIER_DISTANCE):
     # The stopped cell and attempted world heading define a conservative
     # local corridor, not a claim about the Native edge that failed.
     # Include adjacent alternatives as well as observed cells along the
@@ -142,7 +145,7 @@ def _local_evidence(frame, cell, heading, control, scope):
             return False  # Idle NO_LANE has no witnessed attempted direction.
         along = dx * hx + dz * hz
         lateral = abs(dx * hz - dz * hx)
-        return 0 <= along <= FRONTIER_DISTANCE and lateral <= 1
+        return 0 <= along <= span and lateral <= 1
 
     cells = tuple(sorted((row.key, row.kind) for row in frame.environment_cells
                          if row.key[:2] == scope and relevant(row.x, row.z)))
@@ -228,6 +231,7 @@ class AreaExploration:
         self._move_cache = {}
         self._frontier_pose = None
         self._frontier_cache = {}
+        self._boundary_cache = {}
         self._visited = {}
         self._blocked = {}
         self._uncertain = {}
@@ -249,6 +253,7 @@ class AreaExploration:
         if name == "_normal" and changed:
             self._coverage_revision += 1
             self._frontier_cache.clear()
+            self._boundary_cache.clear()
 
     def observe(self, frame, body_epoch, *, track_location=False):
         identity = (frame.self_id, frame.session_id, body_epoch)
@@ -326,7 +331,7 @@ class AreaExploration:
             if local_readback_changed(old.evidence, readback):
                 self._obstructions.pop(old)
                 self._reviewed_obstructions.pop(old, None)
-        for key, (departure, landing, _) in tuple(self._stopped_searches.items()):
+        for key, (departure, landing, _, _) in tuple(self._stopped_searches.items()):
             if (local_readback_changed(departure.evidence, readback)
                     or local_readback_changed(landing.evidence, readback)):
                 self._stopped_searches.pop(key)
@@ -384,9 +389,50 @@ class AreaExploration:
         return self._frontier_cache[key]
 
     def has_unexamined_area(self):
-        pose = self._frontier_pose
-        return pose is not None and any(self._unknown(pose, heading)
-            for heading in ((1000, 0), (-1000, 0), (0, 1000), (0, -1000)))
+        # Finite retained local footprints cannot establish that everything
+        # beyond them is observed. This is an exploration interest, not a
+        # positive observation of an unknown destination or a walk grant.
+        # A temporarily missing sample is not proof of complete coverage.
+        # Exact current frame/pose are still required for any physical move.
+        return (self._scope is not None and self._frontier_pose is not None
+                and not self._full)
+
+    def boundary_distance(self, attempt):
+        """First prospective footprint outside retained coverage along a heading.
+
+        Nominal distances are multiples of the existing single-MOVE horizon;
+        they describe an observation proxy, never a route or World boundary.
+        An earlier actual stop can still prevent the next physical MOVE.
+        """
+        if (self._full or self._frame is None or self._scope is None
+                or attempt.scope != self._scope or attempt.cell != self._frontier_pose):
+            return None
+        cell, heading = attempt.cell, attempt.heading
+        dx, dz = (v / 1000 for v in heading)
+        # The Body supplies a unit vector, then quantizes each component to
+        # thousandths. Reject non-directional or invalid input rather than
+        # claiming a distant frontier.
+        if abs(hypot(dx, dz) - 1) > .001:
+            return None
+        key = cell, heading
+        if key not in self._boundary_cache:
+            if len(self._boundary_cache) >= 32:
+                self._boundary_cache.clear()
+            if self._unknown(cell, heading):
+                self._boundary_cache[key] = FRONTIER_DISTANCE
+            else:
+                x, _, z = cell
+                # Each nominal step has a distinct center tile (at least one
+                # component advances >2 blocks). That tile is in the footprint,
+                # so at most len(retained cells)+1 tests can all be needed.
+                for step in range(2, len(self._normal) + 2):
+                    distance = step * FRONTIER_DISTANCE
+                    px, pz = x + .5 + dx * distance, z + .5 + dz * distance
+                    if ((floor(px / 2), floor(pz / 2)) not in self._normal or
+                            _cells(px, pz, 2, _NORMAL) - self._normal.keys()):
+                        self._boundary_cache[key] = distance
+                        break
+        return self._boundary_cache.get(key)
 
     def move_attempts(self, frame):
         if self._scope is None or self._frame is not frame or self._move is None:
@@ -414,6 +460,26 @@ class AreaExploration:
                 attempts.append(attempt)
         return tuple(attempts)
 
+    def local_step_attempt(self, frame, place):
+        """A separate current exact adjacent grant, never a failed long frontier."""
+        if self._scope is None or self._frame is not frame or place.kind != "step":
+            return None
+        cell = _observed_position(frame)
+        if cell is None or abs(place.x-cell[0])+abs(place.z-cell[2]) != 1 or not -3 <= place.y-cell[1] <= 1:
+            return None
+        heading = ((place.x-cell[0])*1000, (place.z-cell[2])*1000)
+        # World-aligned local evidence; no inferred pose or distant route.
+        evidence = _local_evidence(frame, cell, heading, "forward", self._scope[3:], span=1)
+        attempt = FrontierAttempt(self._scope, cell, heading, "forward", evidence,
+                                  frame.sequence, local_destination=place.cell)
+        return None if self._stopped(attempt) else attempt
+
+    @staticmethod
+    def _evidence_for(frame, attempt, cell=None):
+        return _local_evidence(frame, cell if cell is not None else attempt.cell, attempt.heading,
+                               attempt.control, attempt.scope[3:],
+                               span=1 if attempt.local_destination is not None else FRONTIER_DISTANCE)
+
     def _stopped(self, attempt):
         key = self._route(attempt)
         for history in (self._blocked, self._uncertain):
@@ -436,14 +502,21 @@ class AreaExploration:
         prior = self._stopped_searches.get(key)
         if prior is None:
             return False
-        departure, landing, former = prior
+        departure, landing, former, weight = prior
         if (basis is not None and former is not None and basis != former
                 or local_material_changed(departure.evidence, attempt.evidence, landing.reason)
                 or local_material_changed(landing.evidence,
-                    _local_evidence(frame, landing.cell, landing.heading, landing.attempt.control,
-                                    landing.scope[3:]), landing.reason)):
+                    self._evidence_for(frame, landing.attempt, landing.cell), landing.reason)):
             self._stopped_searches.pop(key, None)
             return False
+        # Aging is a subjective search judgement only. It neither invents a
+        # walk grant nor revives a proven failed physical segment.
+        if (not landing.blocked and landing.reason in _FADING_SEARCH_REASONS
+                and self._frame is frame and attempt.scope == self._scope
+                and attempt.sequence == frame.sequence and frame.sequence > landing.sequence
+                and self._move is not None and frame.observed_at >= landing.observed_at):
+            return decayed_weight(weight, frame.observed_at - landing.observed_at,
+                                  half_life_ms=OBSERVED_HALF_LIFE_MS) > .5
         return True
 
     def move_attempt(self, frame):
@@ -460,7 +533,8 @@ class AreaExploration:
 
     @staticmethod
     def _route(attempt):
-        return attempt.scope, attempt.cell, attempt.heading
+        return (attempt.scope, attempt.cell, attempt.heading) if attempt.local_destination is None else (
+            attempt.scope, attempt.cell, attempt.heading, attempt.local_destination)
 
     def visited(self, attempt):
         return self._route(attempt) in self._visited
@@ -486,10 +560,9 @@ class AreaExploration:
         for key, record in self._obstructions.items():
             if key.scope != self._scope or key.cell != cell:
                 continue
-            direction = key.heading, key.control
+            direction = key.heading, key.control, key.local_destination is not None
             if direction not in evidence:
-                evidence[direction] = _local_evidence(
-                    frame, cell, key.heading, key.control, self._scope[3:])
+                evidence[direction] = self._evidence_for(frame, key, cell)
             if not local_material_changed(key.evidence, evidence[direction], record.reason):
                 records.append(record)
         return tuple(records)
@@ -511,6 +584,15 @@ class AreaExploration:
             return
         if not blocked and not uncertain:
             self._remember_attempt(self._visited, self._route(attempt))
+            if attempt.local_destination is not None and frame is not None and _observed_position(frame) == attempt.local_destination:
+                # The reverse direction is familiar too, but remains an
+                # available backtrack if it is independently qualified.
+                reverse = FrontierAttempt(attempt.scope, attempt.local_destination,
+                    tuple(-v for v in attempt.heading), attempt.control, attempt.evidence,
+                    local_destination=attempt.cell)
+                self._remember_attempt(self._visited, self._route(reverse))
+            for goal_id in goal_ids:
+                self._stopped_searches.pop((self._route(attempt), goal_id), None)
             return
         history = self._blocked if blocked else self._uncertain
         landing = None
@@ -524,8 +606,8 @@ class AreaExploration:
                 if cell is not None:
                     landing = FrontierAttempt(
                         attempt.scope, cell, attempt.heading, attempt.control,
-                        _local_evidence(frame, cell, attempt.heading, attempt.control,
-                                        attempt.scope[3:]), frame.sequence)
+                        self._evidence_for(frame, attempt, cell), frame.sequence,
+                        local_destination=attempt.local_destination)
         # A witnessed displacement is not an impossible departure. A
         # confirmed physical barrier suppresses only the stopped segment;
         # a settled uncertain stop suppresses its actual tried purposes.
@@ -546,11 +628,26 @@ class AreaExploration:
                 # Same-cell failures use the terminal evidence rather than
                 # pre-action evidence, which might have changed in-flight.
                 departure = landing if self._route(attempt) == self._route(landing) else attempt
-                remember_recent(self._stopped_searches, (self._route(departure), goal_id),
-                                (departure, record, bases.get(goal_id)), _CAP)
+                self._remember_search_stop(departure, record, goal_id, bases.get(goal_id))
                 if scoped and departure is not landing:
-                    remember_recent(self._stopped_searches, (self._route(landing), goal_id),
-                                    (landing, record, bases.get(goal_id)), _CAP)
+                    self._remember_search_stop(landing, record, goal_id, bases.get(goal_id))
+
+    def _remember_search_stop(self, departure, record, goal_id, basis):
+        key = self._route(departure), goal_id
+        weight = 1.
+        prior = self._stopped_searches.get(key)
+        if prior is not None:
+            old_departure, old, former, old_weight = prior
+            if record.sequence <= old.sequence or record.observed_at < old.observed_at:
+                return
+            if (not record.blocked and not old.blocked and record.reason == old.reason
+                    and record.reason in _FADING_SEARCH_REASONS and basis == former
+                    and self._route(record.attempt) == self._route(old.attempt)
+                    and not local_material_changed(old_departure.evidence, departure.evidence, record.reason)
+                    and not local_material_changed(old.evidence, record.evidence, record.reason)):
+                weight = min(8., 1. + decayed_weight(old_weight,
+                    record.observed_at - old.observed_at, half_life_ms=OBSERVED_HALF_LIFE_MS))
+        remember_recent(self._stopped_searches, key, (departure, record, basis, weight), _CAP)
 
 
 def validate_idle_seconds(seconds):

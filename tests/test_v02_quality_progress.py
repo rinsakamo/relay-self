@@ -7,6 +7,7 @@ from relay_v02.storage import create
 from relay_v02.walk import WalkView
 from test_v02_a2 import until
 from test_v02_b1_stop import events, started
+from test_v02_choice_restoration import ordinary_context_fit
 from test_v02_frontier_revisit_purpose import ReviewTrace, RevisitWorld
 
 
@@ -39,7 +40,7 @@ def test_distinct_successful_routes_can_review_same_shortage(tmp_path):
             model.choose = None
             await session.perception.wait_through(body.update())
             await until(lambda: session.execution.defers > 0)
-            candidates = session.execution.cognition.context.presentable()
+            candidates = ordinary_context_fit(session.execution.cognition.context)
             assert any(c.goal_id == REVIEW_MOVE_GOAL for c in candidates)
             for _ in range(6):
                 await session.perception.wait_through(body.update())

@@ -10,6 +10,7 @@ import pytest
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.python_protocol import (
     MineflayerAdapterProtocolError,
+    MineflayerEffectRelease,
     MineflayerEffectResult,
     MineflayerObservation,
     parse_mineflayer_line,
@@ -98,3 +99,84 @@ def test_actual_runtime_place_release_is_not_outcome(tmp_path, monkeypatch, resu
             await asyncio.wait_for(worker, 3)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode,accepted", [
+    ("rejection",True), ("timeout",True), ("applied",True),
+    ("missing",False),
+])
+def test_actual_runtime_independent_release_after_uncertain_place(tmp_path, monkeypatch, mode, accepted):
+    async def scenario():
+        root = tmp_path / "self"
+        journal = EffectJournal.create(root / "world.sqlite3", create(root, "test", []))
+
+        class Child(CreateChild):
+            async def send_creation(self, key, *, witness, effect_name):
+                if effect_name != "place_oak_plank":
+                    return await super().send_creation(key, witness=witness, effect_name=effect_name)
+                self.sent.append(effect_name)
+                self.site = None
+                if mode == "timeout":
+                    raise TimeoutError("uncertain send")
+                self.seq += 1
+                result = "applied" if mode == "applied" else "rejected"
+                self.inbox.put_nowait(MineflayerEffectResult(
+                    "native", self.seq, key, effect_name, result,
+                    "still air" if result == "rejected" else None,
+                ))
+
+            async def receive(self):
+                msg = await super().receive()
+                if (isinstance(msg,MineflayerObservation) and msg.request_id
+                        and msg.request_id.endswith(":effect_release:place_oak_plank")):
+                    if mode == "missing":
+                        return msg
+                    key = msg.request_id.replace(":effect_release:", ":")
+                    actor = msg.snapshot.actor
+                    return replace(msg,snapshot=replace(msg.snapshot,
+                        effect_release=MineflayerEffectRelease(key,actor)))
+                return msg
+
+        child = Child(journal)
+        async def launch(*args, **kwargs):
+            return child
+        monkeypatch.setattr(MineflayerProcessSession,"launch",launch)
+        body = LiveBody(child.started.config,journal=journal,operations=frozenset({"CRAFT","PLACE"}))
+        stop,worker,session = await started(root,MockBackend(),body)
+        try:
+            await until(lambda:len(events(session,"RUN_ENDED"))>=2)
+            end=events(session,"RUN_ENDED")[-1]
+            assert end["reason"] == ("EFFECT_AUTHORITY_RELEASED" if accepted else "HOLD")
+            assert end["outcome"] == "UNKNOWN"
+            assert child.sent == ["craft_oak_planks","place_oak_plank"]
+            assert journal.ready() is accepted and body._hold is not accepted
+            assert body.confirmed_available("CRAFT", *body._identity) is accepted
+            with sqlite3.connect(journal.path) as db:
+                if accepted:
+                    row=db.execute("SELECT outcome,reason,proof_json FROM retired_operations").fetchone()
+                    assert row[:2]==("UNKNOWN","EFFECT_AUTHORITY_RELEASED")
+                    assert json.loads(row[2])["effect_release"]["action_id"].endswith(":place_oak_plank")
+                else:
+                    assert db.execute("SELECT COUNT(*) FROM effects WHERE state='PREPARED_UNRESOLVED'").fetchone()==(1,)
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker,3)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change,snapshot_change", [
+    ({"request_id":"different:effect_release:place_oak_plank"},{}),
+    ({"kind":"move"},{}),
+    ({},{"actor":{"entity_id":11,"spawn_seq":2}}),
+    ({},{"effect_release":{"action_id":"run:place_oak_plank","actor":{"entity_id":10,"spawn_seq":2},"extra":True}}),
+    ({},{"effect_release":{"action_id":"run:clear_controls","actor":{"entity_id":10,"spawn_seq":2}}}),
+])
+def test_fresh_release_wire_requires_linked_same_actor_probe(change,snapshot_change):
+    from test_v02_destination_move_wire import parse, wire
+    row=wire(key="run:effect_release:place_oak_plank")
+    row["snapshot"]["effect_release"]={"action_id":"run:place_oak_plank","actor":row["snapshot"]["actor"]}
+    assert parse(row).snapshot.effect_release.action_id=="run:place_oak_plank"
+    row.update(change)
+    row["snapshot"].update(snapshot_change)
+    with pytest.raises(MineflayerAdapterProtocolError):
+        parse(row)

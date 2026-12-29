@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from .experience_confidence import OBSERVED_HALF_LIFE_MS, decayed_weight
+
 _FAILURES = frozenset((
     "DESTINATION_BLOCKED", "DESTINATION_NO_PROGRESS", "NO_OBSERVED_PROGRESS",
 ))
@@ -66,16 +68,88 @@ class _Failure:
 
 
 @dataclass(frozen=True)
+class EffectContext:
+    # Positive local observations only. A missing sample is not a changed
+    # material fact. In particular, exclude the edited cell itself.
+    position: tuple[int, int, int] | None
+    equipment: tuple | None
+    neighbors: tuple[tuple[tuple[int, int, int], str], ...] = ()
+
+    def agrees(self, other):
+        return ((self.position is None or other.position is None or self.position == other.position)
+                and (self.equipment is None or other.equipment is None or self.equipment == other.equipment)
+                and all(dict(other.neighbors).get(cell, kind) == kind for cell, kind in self.neighbors))
+
+
+@dataclass(frozen=True)
+class ObservedEffect:
+    """One independently corroborated transition at an exact, scoped location."""
+    scope: tuple[str, str, int, tuple[str, int]]
+    cell: tuple[int, int, int]
+    operation: str
+    target: str
+    before: str
+    after: str
+    before_sequence: int
+    after_sequence: int
+    observed_at: int
+    context: EffectContext
+
+    def inverse(self, other):
+        return ((self.scope, self.cell, self.before, self.after) ==
+                (other.scope, other.cell, other.after, other.before)
+                and self.context.agrees(other.context))
+
+
+@dataclass(frozen=True)
+class EffectPractice:
+    effect: ObservedEffect
+    goal_id: str
+    motive: tuple
+
+    def repeats(self, other):
+        return (self.motive == other.motive
+                and (self.effect.before, self.effect.after) == (other.effect.before, other.effect.after)
+                and self.effect.context.agrees(other.effect.context))
+
+
+@dataclass
+class _EffectTrack:
+    last: EffectPractice
+    previous: EffectPractice | None = None
+    evidence: 'FailureEvidence | None' = None
+    weight: float = 0.
+    reviewed: bool = False
+
+    def confidence(self, observed_at):
+        if type(observed_at) is not int or observed_at < self.last.effect.observed_at:
+            return 0.
+        return decayed_weight(self.weight, observed_at - self.last.effect.observed_at,
+                              half_life_ms=OBSERVED_HALF_LIFE_MS)
+
+
+@dataclass(frozen=True)
 class FailureEvidence:
     strategy: Strategy
     first: _Failure
     second: _Failure
+    reversal: tuple[EffectPractice, EffectPractice] | None = None
 
     @property
     def search_stalled(self):
         return self.strategy.recipe[0] == "purpose" or self.first.reason == self.second.reason == SEARCH_NO_PROGRESS
 
     def view(self):
+        if self.reversal is not None:
+            first, second = self.reversal
+            return {"repeated_effect_reversal": {
+                "cell": list(second.effect.cell),
+                "observed_reversal_count_at_formation": 2,
+                "effects": [{"operation": p.effect.operation, "goal_id": p.goal_id,
+                             "before": p.effect.before, "after": p.effect.after,
+                             "sequence": p.effect.after_sequence} for p in (first, second)],
+                "assessment": "SUCCESSFUL_INVERSE_EFFECTS_NO_PERSISTENT_CELL_CHANGE",
+            }}
         if self.strategy.recipe[0] == "purpose":
             return {
                 "skill": self.strategy.skill,
@@ -113,6 +187,8 @@ class FailureReview:
         self._runs: dict[str, None] = {}
         self._purpose_runs: dict[tuple[str, Strategy], None] = {}
         self._tracks: dict[Strategy, _Track] = {}
+        self._effects: dict[tuple, _EffectTrack] = {}
+        self._effect_sequence = -1
 
     def complete(self, strategy, sequence, run_id, proof, outcome, reason, *, search_stalled=False):
         if (
@@ -216,7 +292,105 @@ class FailureReview:
         track.first = None
         return track.evidence
 
-    def matches(self, evidence, sequence, scope):
+    def complete_effect(self, effect, goal_id, motive):
+        """Observe a state cycle, not a failed Skill or a future prohibition.
+
+        Two successive inverse transitions (three independent writes) are
+        necessary. Opposite motives may alternate; the repeated *direction's*
+        motive and current contextual evidence must still agree.
+        """
+        if (type(effect) is not ObservedEffect or type(effect.context) is not EffectContext
+                or not _text(goal_id) or type(motive) is not tuple
+                or not 0 <= effect.before_sequence < effect.after_sequence < 2**53
+                or not effect.after_sequence > self._effect_sequence
+                or effect.before == effect.after or not _text(effect.before) or not _text(effect.after)
+                or type(effect.observed_at) is not int
+                or self._scope is not None and effect.scope != self._scope):
+            return None
+        self._scope = effect.scope
+        self._effect_sequence = effect.after_sequence
+        key = (effect.scope, effect.cell)
+        practice = EffectPractice(effect, goal_id, motive)
+        track = self._effects.pop(key, None)
+        if len(self._effects) >= _MAX_STRATEGIES:
+            self._effects.pop(next(iter(self._effects)))
+        if (track is None or not effect.inverse(track.last.effect)
+                or effect.observed_at < track.last.effect.observed_at
+                or (track.evidence is None and decayed_weight(1., effect.observed_at - track.last.effect.observed_at,
+                                  half_life_ms=OBSERVED_HALF_LIFE_MS) <= .5)
+                or (track.evidence is not None and track.confidence(effect.observed_at) <= .5)):
+            self._effects[key] = _EffectTrack(practice)
+            return None
+        if track.previous is None:
+            self._effects[key] = _EffectTrack(practice, track.last)
+            return None
+        if not practice.repeats(track.previous):
+            # A genuinely different direction-specific motive/context breaks
+            # the old cycle. The latest two effects are still observations.
+            self._effects[key] = _EffectTrack(practice, track.last)
+            return None
+        recent = track.confidence(effect.observed_at)
+        if track.evidence is None or recent <= .5:
+            strategy = Strategy(*effect.scope, goal_id, effect.operation,
+                                ("effect", *effect.cell, effect.before, effect.after))
+            evidence = FailureEvidence(strategy,
+                _Failure(track.last.effect.after_sequence, "OBSERVED_STATE_REVERSAL", outcome="SUCCESS"),
+                _Failure(effect.after_sequence, "OBSERVED_STATE_REVERSAL", outcome="SUCCESS"),
+                reversal=(track.last, practice))
+            self._effects[key] = _EffectTrack(practice, track.last, evidence, 1.)
+            return evidence
+        # Further independent repetitions reinforce the same evidence, not a
+        # new question or a renewed physical binding.
+        self._effects[key] = _EffectTrack(practice, track.last, track.evidence,
+                                           min(8., recent + 1.), track.reviewed)
+        return None
+
+    def reversal_cells(self, scope, target):
+        """Previously measured ref-to-cell matches, never current authority."""
+        return tuple(cell for (s, cell), track in self._effects.items() if s == scope and
+                     track.evidence is not None and any(p is not None and p.effect.target == target
+                     for p in (track.last, track.previous)))
+
+    def reversal_weight(self, scope, cell, before, after, motive, context, observed_at):
+        track = self._effects.get((scope, cell))
+        if track is None or track.evidence is None:
+            return 0.
+        # The current candidate must actually be able to undo the last effect,
+        # under the same purpose as the prior execution of this direction.
+        former, last = track.previous, track.last
+        if (former is None or (last.effect.after, last.effect.before) != (before, after)
+                or (former.effect.before, former.effect.after) != (before, after)
+                or former.motive != motive or not former.effect.context.agrees(context)
+                or not last.effect.context.agrees(context)):
+            return 0.
+        weight = track.confidence(observed_at)
+        return weight if weight > .5 else 0.
+
+    def pending_effects(self):
+        return tuple(track.evidence for track in self._effects.values()
+                     if track.evidence is not None and not track.reviewed)
+
+    def effect_progress(self, scope, goal_id, position):
+        """Independent achieved other purposes can justify reuse/removal.
+
+        Not called on LOOK, UNKNOWN or merely proposed execution. A genuine
+        successful other purpose at the edited site interrupts a suspected
+        purposeless cycle; an unrelated distant success does not.
+        """
+        for key, track in tuple(self._effects.items()):
+            if (key[0] == scope and position is not None
+                    and track.last.effect.context.position == position and goal_id not in {p.goal_id for p in
+                    (track.last, track.previous) if p is not None}):
+                del self._effects[key]
+
+    def matches(self, evidence, sequence, scope, *, observed_at=None):
+        if type(evidence) is FailureEvidence and evidence.reversal is not None:
+            track = self._effects.get((scope, evidence.reversal[-1].effect.cell))
+            return (scope == evidence.strategy.scope and type(sequence) is int
+                    and sequence >= evidence.second.sequence and track is not None
+                    and track.evidence == evidence and not track.reviewed
+                    and track.confidence(observed_at) > .5)
+
         if (
             type(evidence) is not FailureEvidence or type(sequence) is not int
             or scope != self._scope or scope != evidence.strategy.scope
@@ -246,6 +420,12 @@ class FailureReview:
     def consume(self, evidence):
         if type(evidence) is not FailureEvidence:
             return False
+        if evidence.reversal is not None:
+            track = self._effects.get((evidence.strategy.scope, evidence.reversal[-1].effect.cell))
+            if track is None or track.evidence != evidence or track.reviewed:
+                return False
+            track.reviewed = True
+            return True
         track = self._tracks.get(evidence.strategy)
         if track is None or track.evidence != evidence:
             return False

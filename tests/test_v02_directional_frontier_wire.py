@@ -5,7 +5,7 @@ from itertools import count
 
 import pytest
 
-from adapters.mineflayer import v02_live, v02_move
+from adapters.mineflayer import v02_move
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.python_protocol import (
     OBSERVED_STEPS,
@@ -45,7 +45,7 @@ class SideChild(RoutedFrontierChild):
         assert (request,state) == (prefix,"PREPARED_UNRESOLVED")
         assert json.loads(stored)["footing"] == self.site
         assert fields == dict(control="left", state=True, pulse_ms=200, witness=self.probes[-1],
-                              step_seq=2, remaining=pytest.approx(1), destination=self.target)
+                              step_seq=self.site["source_seq"], remaining=pytest.approx(1), destination=self.target)
         self.source = self.site["source_seq"]
         self.site = None
         self.pulses.append(prefix)
@@ -73,8 +73,6 @@ def test_side_route_uses_selected_control_and_observed_heading(tmp_path, monkeyp
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
 
     async def scenario():
         body = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"LOOK","MOVE"}))
@@ -137,18 +135,20 @@ def test_independent_retreat_checks_self_intent_before_start_without_primary_vet
     journal=EffectJournal.create(root/"world.sqlite3",create(root,"Retreat.",[]))
     child=SideChild(journal)
     receive=child.receive
+    traced=[]
+    monkeypatch.setattr(v02_move.trace,"emit",lambda event, **detail: traced.append((event,detail)))
 
     async def live_hazard():
         item=await receive()
         if not isinstance(item,MineflayerObservation):
             return item
         snap=item.snapshot
-        # The actual threat is left behind in -X. Only the independent left
-        # grant (positive +X) moves away; primary forward (+Z) does not.
+        # The actual threat is behind left (-X) and inward of the primary
+        # lane (+Z). Only the independent left (+X) grant moves away.
         if snap.position.x > 2:
             return item
-        hazard=MineflayerEntityFact(99,"skeleton","hostile",2,
-             replace(snap.position,x=snap.position.x-2),born_seq=1)
+        hazard=MineflayerEntityFact(99,"skeleton","hostile",5**.5,
+             replace(snap.position,x=snap.position.x-2,z=snap.position.z+1),born_seq=1)
         return replace(item,snapshot=replace(
             snap,nearby_entities=(hazard,),
             nearby_entities_coverage=replace(snap.nearby_entities_coverage,candidate_count=1),
@@ -159,8 +159,6 @@ def test_independent_retreat_checks_self_intent_before_start_without_primary_vet
         return child
     monkeypatch.setattr(MineflayerProcessSession,"launch",launch)
     monkeypatch.setattr(v02_move,"monotonic_ns",count(1_000_000_000,220_000_000).__next__)
-    monkeypatch.setattr(v02_move,"_RPC_S",0.15)
-    monkeypatch.setattr(v02_live,"_NEXT_PROBE_SECONDS",0.15)
 
     async def scenario():
         body=LiveBody(CONFIG_WITH_LOOK,journal=journal,operations=frozenset({"LOOK","MOVE"}))
@@ -178,10 +176,62 @@ def test_independent_retreat_checks_self_intent_before_start_without_primary_vet
             if stale_after_preflight:
                 assert result.reason=="STALE_TARGET"
                 assert child.sent==[] and rows(journal.path)==[] and journal.ready()
+                assert any(event=="world.move_denial" and d["phase"]=="BEFORE_START"
+                           and d["reason"]=="RETREAT_INTENT_CHANGED" for event,d in traced)
             else:
                 assert result.reason=="DESTINATION_ARRIVED"
                 assert child.sent==["start","stop"] and journal.ready()
         finally:
             stop.set()
             await asyncio.wait_for(worker,3)
+    asyncio.run(scenario())
+
+
+def test_retreat_rejects_old_grant_then_admits_only_new_directional_witness(tmp_path, monkeypatch):
+    """A renewed positive route cannot silently spend the old signed grant."""
+    root = tmp_path / "self"
+    journal = EffectJournal.create(root / "world.sqlite3", create(root, "Retreat.", []))
+
+    class RenewedSideChild(SideChild):
+        renewed = False
+
+        async def send_observe(self, key, *, settled_step=None, destination=None):
+            if not self.renewed and key.endswith(":before"):
+                self.renewed = True
+                source = self.seq + 1
+                self.site = self.offer(source)
+                self.target = f"frontier:{source}:left:16"
+            await super().send_observe(key, settled_step=settled_step, destination=destination)
+
+    child = RenewedSideChild(journal)
+
+    async def launch(*args, **kwargs):
+        return child
+
+    monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+    monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
+
+    async def scenario():
+        body = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"LOOK", "MOVE"}))
+        stop, worker, session = await started(root, WaitBackend(), body)
+        try:
+            # The supplied Self callback stays current; Body must nonetheless
+            # reject old authority even though the fresh direction agrees.
+            original = child.target
+            rejected = await body.operate_retreat(original, session.execution._ref(), lambda: True)
+            assert rejected.reason == "STALE_TARGET"
+            assert child.target != original and child.sent == [] and rows(journal.path) == [] and journal.ready()
+            assert not body.physical_authority_held
+            # A subsequent real read exposes the new positive source to Self.
+            child.emit("move")
+            await session.perception.wait_through(child.seq)
+            assert session.perception.body_frame.walk.frontiers == (FrontierDirection("left", (1, 0)),)
+            assert (await body.operate_retreat(original, session.execution._ref(), lambda: True)).reason == "STALE_TARGET"
+            admitted = await body.operate_retreat(child.target, session.execution._ref(), lambda: True)
+            assert admitted.reason == "DESTINATION_ARRIVED"
+            assert child.sent == ["start", "stop"] and len(rows(journal.path)) == 1 and journal.ready()
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
     asyncio.run(scenario())

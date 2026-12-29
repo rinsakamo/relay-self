@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -27,6 +28,13 @@ from .classification_profiles import (
 )
 from .creation import corroborates_creation, placement_product
 from .dream_experience import DreamExperience, dream_projection
+from .experience_confidence import (
+    combat_weight,
+    complete_condition,
+    confidence_band,
+    evidence_totals,
+    observed_result,
+)
 from .failure_review import PURPOSE_PROGRESS_STAGES
 from .home_knowledge import HistoricalBed, witnessed_bed_cell
 from .long_goal import LongGoalProposal
@@ -47,6 +55,10 @@ _EXPERIENCE_TOPICS = {
     "SLEEP": "shelter", "TABLE_CRAFT": "material", "DEPOSIT": "material", "WITHDRAW": "material",
     "USE": "material", "UNUSE": "material", "EQUIP": "material", "UNEQUIP": "material",
 }
+def experience_topic(operation):
+    return _EXPERIENCE_TOPICS.get(operation)
+
+
 _SUCCESS_REASONS = {
     "MOVE": {"OBSERVED_ARRIVAL", "OBSERVED_PROGRESS", "DESTINATION_ARRIVED"},
     "LOOK": {"OBSERVED_FOCUS"},
@@ -163,6 +175,24 @@ _KNOWN_WHERE = (
 )
 _KNOWN_QUERY = (f"SELECT 1 FROM records WHERE {_KNOWN_WHERE} AND "
                 + " AND ".join(f"({key}) IS ?" for key in _KNOWN_KEYS) + " LIMIT 1")
+
+
+# A historical analogy compares a bounded, typed observed outcome against a
+# currently qualified probe. It deliberately excludes the old coordinate and
+# execution target from the match, and preserves scope, operation, material,
+# and (for movement) exact route basis and direction. No access by free text.
+_ANALOGY_KEYS = (*_KNOWN_KEYS[:5], *_KNOWN_KEYS[7:])
+_ANALOGY_WHERE = (
+    f"{_KNOWN_WHERE} AND json_extract(payload,'$.evidence.predicate')='ACTION_OBSERVED_OUTCOME'"
+)
+_ANALOGY_QUERY = (f"SELECT id,payload FROM records WHERE {_ANALOGY_WHERE} AND "
+                  + " AND ".join(f"({key}) IS ?" for key in _ANALOGY_KEYS)
+                  + " ORDER BY json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC LIMIT 8")
+
+
+def _analogy_query_values(probe):
+    exact = _probe_query_values(probe)
+    return (*exact[:5], *exact[7:])
 
 
 def _stored_action_prediction(observation):
@@ -430,6 +460,7 @@ class Memory:
         self._dream_session = None
         self._dream_generation = None
         self._lock = Lock()
+        self._judgement_cache = OrderedDict()
         self.queue = asyncio.Queue(maxsize=64)
         self.dropped = 0
         self._accepted = self._written = 0
@@ -454,25 +485,44 @@ class Memory:
         finally:
             self._scope = previous
 
+    def _enqueue(self, event, scope):
+        try:
+            self.queue.put_nowait((event, scope))
+        except asyncio.QueueFull:
+            self.dropped += 1
+            trace.emit("memory.enqueue", event_id=event["event_id"], accepted=False)
+        else:
+            self._accepted += 1
+            trace.emit("memory.enqueue", event_id=event["event_id"], accepted=True)
+
     def accept(self, event):
         if event["event_type"] in ("RUN_ENDED", "BODY_DIED", "BODY_RESTORED"):
-            try:
-                self.queue.put_nowait((event, self._scope))
-            except asyncio.QueueFull:
-                self.dropped += 1
-                trace.emit("memory.enqueue", event_id=event["event_id"], accepted=False)
-            else:
-                self._accepted += 1
-                trace.emit("memory.enqueue", event_id=event["event_id"], accepted=True)
+            self._enqueue(event, self._scope)
+
+    def accept_combat_observation(self, scope, row):
+        """Accepted, source-correlated Perception evidence on the ordinary bounded writer."""
+        if not self._owned_scope(scope):
+            return
+        sequence = row.get("observed_sequence")
+        if type(sequence) is not int or sequence < 1:
+            return
+        # Sequence is immutable within this session; no timer or free-form label
+        # can generate a second independent experience from the same sample.
+        event = dict(session_id=scope.session_id, event_id=f"combat:{sequence}",
+                     event_type="COMBAT_OBSERVED", source="SubjectAppraisal", accepted_at=now(),
+                     payload=dict(target=row["subject"], combat_judgement={**row, "scope": scope.key}))
+        self._enqueue(event, scope)
 
     def _store(self, event, scope=None):
         key = event["session_id"] + ":" + event["event_id"]
         projection = _index_values(event, scope) if self._owned_scope(scope) else None
         with self._lock:
             inserted = self._db.execute(
-                """INSERT INTO records VALUES (?, 'EXPERIENCE', ?, 'Continuity', ?)
+                """INSERT INTO records VALUES (?, 'EXPERIENCE', ?, ?, ?)
                    ON CONFLICT(id) DO NOTHING""",
-                (key, event["payload"]["target"], json.dumps(event, ensure_ascii=False)),
+                (key, event["payload"]["target"],
+                 "SubjectAppraisal" if event.get("event_type") == "COMBAT_OBSERVED" else "Continuity",
+                 json.dumps(event, ensure_ascii=False)),
             )
             if projection is not None and inserted.rowcount == 1:
                 self._db.execute(
@@ -480,8 +530,182 @@ class Memory:
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (key, *projection, event["session_id"], event["event_id"]),
                 )
+            if inserted.rowcount == 1 and self._owned_scope(scope):
+                self._index_subject_judgement(key, event, scope)
+                self._index_combat_judgement(key, event, scope)
         trace.emit("memory.write", kind="EXPERIENCE", event_id=event["event_id"],
                    record_id=key, session_id=event["session_id"])
+
+    def _index_subject_judgement(self, key, event, scope):
+        # This projection is derived only from the exact recorded observed
+        # terminal; raw events remain unchanged. Duplicate receipt/run
+        # identity cannot strengthen a judgement twice.
+        detail = event["payload"]
+        row = detail.get("subject_judgement")
+        if not isinstance(row, dict) or event.get("event_type") != "RUN_ENDED" or event.get("source") != "Execution":
+            return
+        target = detail.get("bound_target", detail.get("target"))
+        ref = subject_target(target) if isinstance(target, str) else None
+        evidence = detail.get("native_evidence")
+        sign = observed_result(detail.get("operation"), detail.get("outcome"), detail.get("reason"))
+        route = row.get("route")
+        condition = row.get("condition")
+        issued, after = row.get("issued_sequence"), row.get("observed_sequence")
+        if (sign is None or ref is None or row.get("operation") != detail.get("operation")
+                or row.get("scope") != scope.key or row.get("subject") != target.removeprefix("subject:")
+                or event.get("session_id") != scope.session_id
+                or not observed_entity_kind(row.get("kind"))
+                or type(condition) is not str or not condition or len(condition) > 1024
+                or route is not None and (type(route) is not str or not route or len(route) > 256)
+                or type(row.get("observed_at")) is not int or row["observed_at"] < 0
+                or not all(type(v) is int for v in (issued, after, detail.get("before_sequence"), detail.get("after_sequence")))
+                or not detail["before_sequence"] <= issued < after <= detail["after_sequence"]
+                or not isinstance(evidence, dict) or evidence.get("after") != after
+                or evidence.get("pose_confirmed") is False
+                or evidence.get("move_stop_reason") == "PLAN_NO_PROGRESS"
+                or not isinstance(detail.get("request_id"), str) or not detail["request_id"]):
+            return
+        # The condition projection has only measured water, equipment and
+        # ambient feature labels. Reject malformed fabricated keys on readback.
+        try:
+            parsed = json.loads(condition)
+            water, submerged, armor = parsed
+            if (any(v is not None and (type(v) is not int or v not in (0, 1)) for v in (water, submerged))
+                    or armor is not None and (type(armor) is not list or len(armor) not in (1, 4)
+                                              or any(v is not None and (type(v) is not str or not v) for v in armor))
+                    or water is None and submerged is None and armor is None
+                    or json.dumps(parsed, separators=(",", ":")) != condition):
+                return
+        except (ValueError, TypeError):
+            return
+        inserted = self._db.execute(
+            "INSERT OR IGNORE INTO subject_judgement_index "
+            "(id,scope,level,operation,subject_ref,kind,condition,route,at,sign,request_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (key, scope.key, scope.level, row["operation"], row["subject"], row["kind"],
+             condition, route, row["observed_at"], sign, detail["request_id"]),
+        )
+        if inserted.rowcount:
+            # Evidence changes invalidate bounded read caches, never trigger
+            # a model or timer from Memory.
+            self._judgement_cache.clear()
+
+    def _index_combat_judgement(self, key, event, scope):
+        """A narrow typed projection of an accepted, independently witnessed exchange."""
+        detail = event["payload"]
+        row = detail.get("combat_judgement")
+        if not isinstance(row, dict):
+            return
+        target = detail.get("bound_target", detail.get("target"))
+        subject = row.get("subject")
+        condition = row.get("condition")
+        issued, after = row.get("issued_sequence"), row.get("observed_sequence")
+        hp_before, hp_after = row.get("before_hp"), row.get("after_hp")
+        if (not isinstance(target, str) or subject_target("subject:" + target.removeprefix("subject:")) is None
+                or row.get("scope") != scope.key or event.get("session_id") != scope.session_id
+                or row.get("operation") != "COMBAT" or subject != target.removeprefix("subject:")
+                or not observed_entity_kind(row.get("kind")) or type(condition) is not str
+                or len(condition) > 1024 or type(row.get("observed_at")) is not int
+                or row["observed_at"] < 0 or not all(type(v) is int for v in (issued, after, hp_before, hp_after))
+                or not (0 < issued < after and 0 <= hp_after <= hp_before <= LIMITS["BodyHealth"])):
+            return
+        try:
+            water, submerged, armor = parsed = json.loads(condition)
+            if (not complete_condition(condition) or any(type(v) is not int or v not in (0, 1)
+                    for v in (water, submerged)) or type(armor) is not list or
+                    any(type(v) is not str or not v for v in armor)
+                    or json.dumps(parsed, separators=(",", ":")) != condition):
+                return
+        except (ValueError, TypeError):
+            return
+        if (event.get("event_type"), event.get("source"), row.get("basis")) == (
+                "COMBAT_OBSERVED", "SubjectAppraisal", "OBSERVED_SOURCE_HP_LOSS"):
+            if after != issued + 1 or hp_before <= hp_after:
+                return
+            sign = -1
+        elif (event.get("event_type"), event.get("source"), row.get("basis")) == (
+                "RUN_ENDED", "Execution", "OBSERVED_HIT_NO_NET_LOSS"):
+            evidence = detail.get("native_evidence")
+            if ((detail.get("operation"), detail.get("outcome"), detail.get("reason"))
+                    != ("ATTACK", "SUCCESS", "OBSERVED_HIT") or hp_before != hp_after or hp_after <= 0
+                    or not isinstance(evidence, dict) or evidence.get("after") != after
+                    or not all(type(v) is int for v in (detail.get("before_sequence"), detail.get("after_sequence")))
+                    or not detail["before_sequence"] <= issued < after <= detail["after_sequence"]):
+                return
+            sign = 1
+        else:
+            return
+        inserted = self._db.execute(
+            "INSERT OR IGNORE INTO subject_judgement_index "
+            "(id,scope,level,operation,subject_ref,kind,condition,route,at,sign,request_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (key, scope.key, scope.level, "COMBAT", subject, row["kind"], condition,
+             None, row["observed_at"], sign, f"combat:{after}"))
+        if inserted.rowcount:
+            self._judgement_cache.clear()
+
+    def combat_judgement(self, scope, subject, kind, condition, observed_at, exclude_since=None):
+        """Comparable combat experience only, no historical/current target authority."""
+        if not self._owned_scope(scope):
+            return 0., 0.
+        rows = self._subject_judgement_rows(scope, subject, kind, condition, observed_at, "COMBAT")
+        positive = negative = 0.
+        for old_scope, old_subject, _, at, sign in rows:
+            if (type(at) is not int or at > observed_at or sign not in (-1, 1)
+                    or exclude_since is not None and old_scope == scope.key and old_subject == subject
+                    and at >= exclude_since):
+                continue
+            # Conditional generalization is weak, especially across sessions:
+            # the same dimension label is not authenticated World continuity.
+            quality = 1. if old_scope == scope.key and old_subject == subject else .35 if old_scope == scope.key else .2
+            amount = combat_weight(sign, observed_at - at, quality)
+            if sign > 0:
+                positive += amount
+            else:
+                negative += amount
+        return positive, negative
+
+    def _subject_judgement_rows(self, scope, subject, kind, condition, observed_at, operation):
+        if (not self._owned_scope(scope) or type(subject) is not str or not subject
+                or not observed_entity_kind(kind) or type(condition) is not str or not condition
+                or type(observed_at) is not int or observed_at < 0):
+            return ()
+        try:
+            complete_condition(condition)
+        except (TypeError, ValueError):
+            return ()
+        key = (scope.level, operation, kind, condition, scope.key, subject)
+        with self._lock:
+            rows = self._judgement_cache.get(key)
+            if rows is None:
+                # Two key seeks avoid a common species crowding a concrete
+                # individual out of the bounded evidence window.
+                general = self._db.execute(
+                    "SELECT id,scope,subject_ref,route,at,sign FROM subject_judgement_index "
+                    "WHERE level=? AND operation=? AND kind=? AND condition=? ORDER BY at DESC,id DESC LIMIT 32",
+                    key[:4],
+                ).fetchall()
+                individual = self._db.execute(
+                    "SELECT id,scope,subject_ref,route,at,sign FROM subject_judgement_index "
+                    "WHERE scope=? AND subject_ref=? AND operation=? AND kind=? AND condition=? "
+                    "ORDER BY at DESC,id DESC LIMIT 32",
+                    (scope.key, subject, operation, kind, condition),
+                ).fetchall()
+                rows = tuple(tuple(row[1:]) for row in {r[0]:r for r in (*general, *individual)}.values())
+                self._judgement_cache[key] = rows
+                if len(self._judgement_cache) > 64:
+                    self._judgement_cache.popitem(last=False)
+            else:
+                self._judgement_cache.move_to_end(key)
+        return rows
+
+    def subject_judgement(self, scope, subject, kind, condition, route, observed_at, operation="MOVE"):
+        rows = self._subject_judgement_rows(scope, subject, kind, condition, observed_at, operation)
+        if not rows:
+            return "UNKNOWN", 0
+        return confidence_band(*evidence_totals(rows, scope=scope.key, subject=subject,
+                                                route=route, observed_at=observed_at,
+                                                complete=complete_condition(condition)))
 
     def _owned_scope(self, scope):
         return isinstance(scope, ExperienceScope) and scope.self_id == self._self_id
@@ -654,7 +878,43 @@ class Memory:
             measured = self._dream_measurement_for_link(projection, detail, scope, link)
             if measured != projection:
                 return measured
-        return projection
+        # No past prediction is required for an ordinary independently
+        # observed terminal to be useful evidence. Do not manufacture one.
+        observation = detail.get("ordinary_observed_outcome")
+        native = detail.get("native_evidence")
+        if not isinstance(observation, dict) or not isinstance(native, dict):
+            return projection
+        try:
+            actual = observation["observed_outcome"]
+            # Reuse the strict persisted-probe decoder, not its prediction.
+            probe = action_prediction_from_record(dict(hypothesis_index=0, expected_delta=0,
+                probe=observation["probe"])).probe
+            issued, observed = observation["issued_sequence"], observation["observed_sequence"]
+        except (TypeError, KeyError, ValueError):
+            return projection
+        if (probe.predicate != "ACTION_OBSERVED_OUTCOME" or probe.operation != projection.operation
+                or probe.scope != (scope.self_id, scope.session_id, scope.body_epoch,
+                                  (scope.level, scope.native_epoch))
+                or probe.target != detail.get("bound_target", detail.get("target"))
+                or actual != projection.outcome or actual not in {"SUCCESS", "FAILED"}
+                or type(issued) is not int or type(observed) is not int or not 0 <= issued < observed
+                or type(detail.get("before_sequence")) is not int or detail["before_sequence"] > issued
+                or type(detail.get("after_sequence")) is not int or detail["after_sequence"] < observed
+                or native.get("after") != observed
+                or detail.get("reason") not in (
+                    {"DIG": {"OBSERVED_BLOCK_REMOVAL"}, "PLACE": {"OBSERVED_PLACEMENT"},
+                     "MOVE": {"DESTINATION_ARRIVED"}}[probe.operation]
+                    if actual == "SUCCESS" else
+                    {"DESTINATION_BLOCKED", "DESTINATION_NO_PROGRESS"} if probe.operation == "MOVE" else set()
+                )
+                or probe.operation != "MOVE" and not (
+                    type(native.get("before")) is int and type(native.get("ack")) is int
+                    and issued <= native["before"] < native["ack"] < observed)):
+            return projection
+        return replace(projection, facts=projection.facts + (("local_action_observation", dict(
+            cell=probe.cell, subject=probe.subject, observed_outcome=actual,
+            basis="SINGLE_ORDINARY_OBSERVED_ACTION_CURRENT_UNVERIFIED",
+        )),))
 
     def _dream_measurement_for_link(self, projection, detail, scope, link):
         native = detail.get("native_evidence")
@@ -989,6 +1249,12 @@ class Memory:
                 options = tuple(dict(source.long_goal_options).values())
                 if (type(proposal) is not LongGoalProposal
                         or source.long_goal_scope is None
+                        or proposal.will_mode is not None and (
+                            proposal.replace_id is None and not source.will_enabled
+                            or proposal.replace_id is not None and proposal.replace_id not in source.will_plan_ids)
+                        or proposal.will_mode == "COMPLETE" and proposal.replace_id not in source.will_complete_ids
+                        or proposal.will_mode is None and (proposal.replace_id in source.will_plan_ids
+                            or proposal.replace_id is None and source.will_enabled)
                         or (proposal.replace_id is not None and proposal.replace_id not in source.long_goal_plan_ids)
                         or any(not any((c.kind, c.subject, c.cell) == (o.kind, o.subject, o.cell)
                                        and (c.kind == "inventory" or c.minimum == o.minimum)
@@ -1322,6 +1588,159 @@ class Memory:
                 "expected_outcome", "observed_outcome", "action_cell") if key in evidence
                 and (key != "expected_delta" or evidence["predicate"] == "ACTION_INVENTORY_DELTA")},
         )
+
+    @staticmethod
+    def _analogy_view(record_id, fact, current):
+        if not isinstance(fact, dict) or not isinstance(evidence := fact.get("evidence"), dict):
+            return None
+        try:
+            historical = action_prediction_from_record({
+                "hypothesis_index": fact["hypothesis_index"],
+                "expected_delta": evidence["expected_delta"], "probe": evidence["action_probe"],
+            }).probe
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (fact.get("epistemic_status") != "OBSERVED"
+                or fact.get("verification_status") not in {"SUPPORTED", "REFUTED"}
+                or evidence.get("predicate") != "ACTION_OBSERVED_OUTCOME"
+                or historical.predicate != current.predicate
+                or historical.cell == current.cell
+                or (historical.scope, historical.operation, historical.subject, historical.before,
+                    historical.basis, historical.heading) != (
+                    current.scope, current.operation, current.subject, current.before,
+                    current.basis, current.heading)
+                or not isinstance(evidence.get("action_cell"), list)
+                or tuple(evidence["action_cell"]) != historical.cell
+                or (evidence.get("self_id"), evidence.get("session_id"), evidence.get("body_epoch"),
+                    (evidence.get("level"), evidence.get("native_epoch"))) != historical.scope
+                or (evidence.get("operation"), evidence.get("subject")) != (
+                    historical.operation, historical.subject)
+                or type(evidence.get("issued_sequence")) is not int
+                or type(evidence.get("observed_sequence")) is not int
+                or not 0 <= evidence["issued_sequence"] < evidence["observed_sequence"]
+                or evidence.get("observed_outcome") not in {"SUCCESS", "FAILED"}):
+            return None
+        expected = "SUCCESS" if evidence["expected_delta"] else "FAILED"
+        if (evidence.get("expected_outcome") != expected
+                or fact["verification_status"] != ("SUPPORTED" if evidence["observed_outcome"] == expected else "REFUTED")
+                or evidence.get("reason") not in (
+                    {"DIG": {"OBSERVED_BLOCK_REMOVAL"}, "PLACE": {"OBSERVED_PLACEMENT"},
+                     "MOVE": {"DESTINATION_ARRIVED"}}[historical.operation]
+                    if evidence["observed_outcome"] == "SUCCESS" else
+                    {"DESTINATION_BLOCKED", "DESTINATION_NO_PROGRESS"} if historical.operation == "MOVE" else set()
+                )):
+            return None
+        return dict(Memory._action_verification_view(record_id, fact),
+                    evidence_scope="HISTORICAL_ANALOGY_CURRENT_OUTCOME_UNVERIFIED",
+                    related_cell=list(current.cell),
+                    matched_condition="OPERATION_SUBJECT_AND_SCOPE" if current.operation != "MOVE"
+                    else "ROUTE_BASIS_DIRECTION_AND_SCOPE")
+
+    def action_analogy_candidates(self, scope, probes):
+        """Find at most two typed, relevant, same-body historical outcomes.
+
+        Current qualifications come from Capability, not Memory. A historical
+        material effect is not passage; a route outcome is not transferred
+        without matching the measured route basis and direction.
+        """
+        if not self._owned_scope(scope):
+            return ()
+        scoped = (scope.self_id, scope.session_id, scope.body_epoch, (scope.level, scope.native_epoch))
+        current = tuple(dict.fromkeys(p for p in probes if type(p) is ActionProbe
+                                      and p.predicate == "ACTION_OBSERVED_OUTCOME"
+                                      and p.scope == scoped))[:16]
+        found = {}
+        with self._lock:
+            for probe in current:
+                # Read a small newest window, not an unbounded scan of a
+                # common condition that repeatedly occurred at one address.
+                for row in self._db.execute(_ANALOGY_QUERY, _analogy_query_values(probe)):
+                    if (view := self._analogy_view(row[0], json.loads(row[1]), probe)) is not None:
+                        found.setdefault(row[0], (view, probe))
+                        break
+                if len(found) == RETRIEVED_LIMIT:
+                    break
+        return tuple(found.values())
+
+    def related_understanding(self, entries, probes):
+        """Bounded, read-only L2 context from durable notes' real provenance.
+
+        An old scope can guide a question, not identify the current World.
+        New body/World evidence and outcome qualification remain independent.
+        """
+        current = tuple(dict.fromkeys(p for p in probes if type(p) is ActionProbe
+                                      and p.scope[0] == self._self_id))[:16]
+        if not self._self_id or not current:
+            return ()
+        def relevant(operation, subject, level, basis=None, heading=None):
+            return any((p.operation, p.subject, p.scope[3][0]) == (operation, subject, level)
+                       and (operation != "MOVE" or p.basis == basis and p.heading == heading)
+                       for p in current)
+        def matches(record_id):
+            item = self._db.execute("SELECT kind,source,payload FROM records WHERE id=?",
+                                    (record_id,)).fetchone()
+            if item is None:
+                return False
+            kind, source, raw = item
+            fact = json.loads(raw)
+            if not isinstance(fact, dict):
+                return False
+            if kind == "KNOWLEDGE" and source == "Execution":
+                evidence = fact.get("evidence")
+                if not isinstance(evidence, dict):
+                    return False
+                try:
+                    p = action_prediction_from_record(dict(hypothesis_index=fact["hypothesis_index"],
+                        expected_delta=evidence["expected_delta"],probe=evidence["action_probe"])).probe
+                except (TypeError, KeyError, ValueError):
+                    return False
+                return (p.scope[0] == self._self_id and evidence.get("self_id") == self._self_id
+                        and fact.get("epistemic_status") == "OBSERVED"
+                        and fact.get("verification_status") in {"SUPPORTED", "REFUTED"}
+                        and relevant(p.operation,p.subject,p.scope[3][0],p.basis,p.heading))
+            if kind == "EXPERIENCE" and source == "Continuity":
+                index = self._db.execute(
+                    "SELECT id,scope,topic,at,skill,outcome,reason,session_id,event_id"
+                    " FROM experience_index WHERE id=?", (record_id,)).fetchone()
+                projection = self._dream_projection(index,current[0].scope[1])
+                if projection is not None:
+                    facts = dict(projection.facts)
+                    measurement = facts.get("local_action_verification", facts.get("local_action_observation"))
+                    # DREAM's projection intentionally strips the exact route
+                    # basis. Never substitute a generic movement label for it.
+                    if projection.operation != "MOVE" and isinstance(measurement, dict):
+                        return relevant(projection.operation,measurement.get("subject"),projection.observed_level)
+            return False
+        rows = []
+        with self._lock:
+            for entry in reversed(entries[-16:]):
+                if entry["lenses"] != ["WORLD"] or entry["epistemic_status"] == "OBSERVED":
+                    continue
+                refs = []
+                for source in entry["refs"][:2]:
+                    if source.get("knowledge_id") is not None:
+                        refs.append(source["knowledge_id"])
+                    refs.extend(source.get("evidence_ids", source.get("experience_ids", ())))
+                if not any(matches(ref) for ref in tuple(dict.fromkeys(refs))[:8]):
+                    continue
+                rows.append(dict(id=entry["id"],text=entry["text"], epistemic_status=entry["epistemic_status"],
+                                 scope_relationship="HISTORICAL_CURRENT_CONDITIONS_UNVERIFIED"))
+                if len(rows) == RETRIEVED_LIMIT:
+                    break
+        return tuple(rows)
+
+    def action_analogy_knowledge(self, record_id, scope, source_probe, current_probes):
+        """Resolve the offered analogy, not an arbitrary new source/condition."""
+        if (not self._owned_scope(scope) or type(source_probe) is not ActionProbe
+                or source_probe.predicate != "ACTION_OBSERVED_OUTCOME"
+                or source_probe.scope != (scope.self_id, scope.session_id, scope.body_epoch,
+                                           (scope.level, scope.native_epoch))
+                or not any(equivalent_action_probe(source_probe, current) for current in current_probes)):
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT payload FROM records WHERE id=? AND kind='KNOWLEDGE' AND source='Execution'",
+                                   (record_id,)).fetchone()
+            return self._analogy_view(record_id, json.loads(row[0]), source_probe) if row else None
 
     @staticmethod
     def _action_subjects(subjects):
@@ -1922,4 +2341,17 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
                    + ",".join(f"({key})" for key in _PENDING_KEYS) + f",id) WHERE {_PENDING_WHERE}")
         db.execute("CREATE INDEX IF NOT EXISTS known_action_exact ON records("
                    + ",".join(f"({key})" for key in _KNOWN_KEYS) + f") WHERE {_KNOWN_WHERE}")
+        db.execute("CREATE INDEX IF NOT EXISTS action_analogy_recent ON records("
+                   + ",".join(f"({key})" for key in _ANALOGY_KEYS)
+                   + ",json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC)"
+                   + f" WHERE {_ANALOGY_WHERE}")
+        db.execute("""CREATE TABLE IF NOT EXISTS subject_judgement_index(
+            id TEXT PRIMARY KEY REFERENCES records(id), scope TEXT NOT NULL, level TEXT NOT NULL,
+            operation TEXT NOT NULL, subject_ref TEXT NOT NULL, kind TEXT NOT NULL, condition TEXT NOT NULL,
+            route TEXT, at INTEGER NOT NULL, sign INTEGER NOT NULL CHECK(sign IN (-1,1)),
+            request_id TEXT NOT NULL, UNIQUE(scope,request_id))""")
+        db.execute("""CREATE INDEX IF NOT EXISTS subject_judgement_kind_recent
+            ON subject_judgement_index(level,operation,kind,condition,at DESC,id DESC)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS subject_judgement_individual_recent
+            ON subject_judgement_index(scope,subject_ref,operation,kind,condition,at DESC,id DESC)""")
         yield Memory(db, self_id)

@@ -3,6 +3,7 @@ import asyncio
 
 import pytest
 
+from adapters.mineflayer import v02_live
 from adapters.mineflayer.v02_move import MoveHold
 from test_v02_a2 import until
 from test_v02_b1_stop import events, started
@@ -17,6 +18,8 @@ def test_postsettle_timeout_retires_only_old_grant(tmp_path, monkeypatch, late):
         root, journal, child, body = configured(tmp_path, monkeypatch, "arrival")
         original = child.send_observe
         missed = []
+        # This fault case deliberately drops the read-only :next reply.
+        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
 
         async def delay(key, **kwargs):
             if key.endswith(":next"):

@@ -5,14 +5,16 @@ from dataclasses import asdict, dataclass, field
 from .agro import AGRO_EFFECTS, CROPS, HOES, agro_views, valid_cell
 from .observations import observed_block_name
 from .prerequisites import item_name
+from .walk import WalkDestination
 
 MAX_PLANS = 3
 MAX_CONDITIONS = 12
-KINDS = frozenset(("inventory", "fixture", "terrain", "tilled", "sown", "harvested"))
+KINDS = frozenset(("inventory", "fixture", "terrain", "tilled", "sown", "harvested", "location"))
 _AGRO = {"tilled": "TILL", "sown": "SOW", "harvested": "HARVEST"}
 _SCOPE_LEVEL = re.compile(r"[a-z0-9_.:/-]{1,128}")
 _ID = re.compile(r"lg:[1-9][0-9]{0,11}")
-_STATES = frozenset(("ACTIVE", "WAITING_OBSERVATION", "REVIEW_REQUIRED", "COMPLETED"))
+_STATES = frozenset(("ACTIVE", "WAITING_OBSERVATION", "REVIEW_REQUIRED", "COMPLETED", "PURPOSE_ONLY"))
+WILL_STRENGTH = {"LOW": .20, "MID": .35, "HIGH": .50}
 
 
 def valid_scope(scope):
@@ -33,6 +35,7 @@ class LongGoalCondition:
     def __post_init__(self):
         if (self.kind not in KINDS or not item_name(self.subject)
                 or self.subject in {"unknown", "entity", "player"}
+                or self.kind == "location" and self.subject == "descent"
                 or (self.kind == "inventory" and (
                     type(self.minimum) is not int or not 1 <= self.minimum <= 36 * 64 or self.cell is not None))
                 or (self.kind != "inventory" and self.minimum is not None)
@@ -97,6 +100,18 @@ class LongGoalCondition:
                 if self.cell is None or base == f"{raw_scope[0]}@{raw_scope[1]}:" + ":".join(map(str, self.cell)):
                     return False
             return False if self.cell is not None and seen else None
+        if self.kind == "location":
+            # The accepted cell is an intention, not a safety/route claim.
+            # Current body position alone may witness arrival in the already
+            # attributed scope using the same fixed-destination radius.
+            if not any(s.type == "PositionX" and s.subject == "self" for s in frame.percepts):
+                return None
+            position = tuple(next((s.value for s in frame.percepts
+                                   if s.type == "Position" + axis and s.subject == "self"), None)
+                             for axis in "XYZ")
+            if not all(type(value) is int for value in position):
+                return None
+            return WalkDestination(frame.sequence, *self.cell, "nearby", self.subject).reached(position)
         if self.kind == "terrain":
             if readback is not None and readback.key[2:] == self.cell:
                 return readback.kind == self.subject
@@ -144,11 +159,21 @@ class LongGoalProposal:
     conditions: tuple[LongGoalCondition, ...]
     maintain: tuple[str, ...] = ()
     replace_id: str | None = None
+    reason: str | None = None
+    importance: str | None = None
+    will_mode: str | None = None
 
     def __post_init__(self):
         if (type(self.purpose) is not str or not self.purpose.strip() or len(self.purpose) > 128
                 or type(self.conditions) is not tuple or not 0 <= len(self.conditions) <= MAX_CONDITIONS
-                or not self.conditions and self.replace_id is None
+                or not self.conditions and self.replace_id is None and self.will_mode != "PURPOSE"
+                or (self.will_mode is None and (self.reason is not None or self.importance is not None))
+                or (self.will_mode is not None and (
+                    type(self.will_mode) is not str or self.will_mode not in {"PURPOSE", "PLAN", "WITHDRAW", "COMPLETE"}
+                    or type(self.reason) is not str or not self.reason.strip() or len(self.reason) > 128
+                    or type(self.importance) is not str or self.importance not in WILL_STRENGTH
+                    or (self.will_mode == "PLAN") != bool(self.conditions)
+                    or self.will_mode in ("WITHDRAW", "COMPLETE") and self.replace_id is None))
                 or any(type(c) is not LongGoalCondition for c in self.conditions)
                 or type(self.maintain) is not tuple or len(self.maintain) > 3
                 or any(type(s) is not str or not s.strip() or len(s) > 64 for s in self.maintain)
@@ -158,8 +183,15 @@ class LongGoalProposal:
             raise ValueError("invalid long goal proposal")
 
     def view(self):
-        return {"purpose": self.purpose, "conditions": [c.view() for c in self.conditions],
-                "maintain": list(self.maintain), "replace_id": self.replace_id}
+        result = {"purpose": self.purpose, "conditions": [c.view() for c in self.conditions],
+                  "maintain": list(self.maintain), "replace_id": self.replace_id}
+        if self.will_mode is not None:
+            result.update(reason=self.reason, importance=self.importance, will_mode=self.will_mode)
+        return result
+
+    @property
+    def strength(self):
+        return WILL_STRENGTH.get(self.importance, .35)
 
 
 @dataclass
@@ -194,13 +226,39 @@ class LongGoalBook:
             if proposal.replace_id not in self._plans:
                 return None
             key = proposal.replace_id
-            if not proposal.conditions:
+            old = self._plans[key]
+            previous = old.proposal
+            # Ordinary QUESTION cannot silently erase a Will or its motivation.
+            # A Will revision is explicit and bound to a presented plan ID.
+            if previous.will_mode is not None and proposal.will_mode is None:
+                return None
+            if previous.will_mode is None and proposal.will_mode is not None:
+                return None
+            if proposal.will_mode == "COMPLETE":
+                # A thought may conclude the purpose was achieved only after
+                # all facts of the same qualified plan have been observed.
+                if (old.scope != scope or old.state != "REVIEW_REQUIRED"
+                        or previous.will_mode != "PLAN" or old.index != len(previous.conditions)
+                        or old.last_sequence < 0 or previous.purpose != proposal.purpose):
+                    return None
+                old.state = "COMPLETED"
+                return key
+            if proposal.will_mode == "WITHDRAW" or proposal.will_mode is None and not proposal.conditions:
                 del self._plans[key]
                 return key
         else:
+            if proposal.will_mode is not None:
+                same = next((p for p in self._plans.values()
+                             if p.proposal.will_mode is not None and p.state != "COMPLETED"
+                             and p.proposal.purpose.strip().casefold() == proposal.purpose.strip().casefold()), None)
+                if same is not None:
+                    return same.id if same.scope == scope and same.proposal == proposal else None
             existing = next((p for p in self._plans.values() if p.scope == scope
                  and p.proposal.purpose == proposal.purpose and p.proposal.conditions == proposal.conditions
-                 and p.proposal.maintain == proposal.maintain and p.state in ("ACTIVE","WAITING_OBSERVATION")), None)
+                 and p.proposal.maintain == proposal.maintain
+                 and p.proposal.will_mode == proposal.will_mode and p.proposal.reason == proposal.reason
+                 and p.proposal.importance == proposal.importance
+                 and p.state in ("ACTIVE","WAITING_OBSERVATION","PURPOSE_ONLY")), None)
             if existing:
                 return existing.id
             if len(self._plans) >= self.max_plans:
@@ -210,7 +268,26 @@ class LongGoalBook:
                 del self._plans[finished]
             key = f"lg:{self._next}"
             self._next += 1
-        self._plans[key] = _Plan(key, proposal, scope)
+        if proposal.replace_id is not None:
+            old = self._plans[key]
+            same_plan = (proposal.will_mode == old.proposal.will_mode == "PLAN"
+                         and proposal.purpose == old.proposal.purpose
+                         and proposal.conditions == old.proposal.conditions
+                         and proposal.maintain == old.proposal.maintain)
+            if (proposal.will_mode is not None and old.scope == scope
+                    and (old.proposal.view() == proposal.view() or same_plan)):
+                # A reason/importance revision changes motivation, not the
+                # already witnessed conditions. The replacement ID is routing,
+                # not part of the condition sequence. A different scope,
+                # purpose, condition sequence or maintain policy still rebinds.
+                old.proposal = proposal
+                if old.state == "REVIEW_REQUIRED" and old.current is not None:
+                    # Explicitly requalified aliases: resume the still unmet
+                    # step, not all previously observed milestones.
+                    old.state = "WAITING_OBSERVATION"
+                return key
+        state = "PURPOSE_ONLY" if proposal.will_mode == "PURPOSE" else "WAITING_OBSERVATION"
+        self._plans[key] = _Plan(key, proposal, scope, state=state)
         return key
 
     def reconsider(self, plan_id):
@@ -236,6 +313,8 @@ class LongGoalBook:
                 plan.state = "REVIEW_REQUIRED"
                 changed |= before != (plan.index,plan.state)
                 continue
+            if plan.state == "PURPOSE_ONLY":
+                continue  # Having no known method is not completion.
             if frame.sequence <= plan.last_sequence:
                 continue
             plan.last_sequence = frame.sequence
@@ -265,7 +344,10 @@ class LongGoalBook:
                     plan.state = "ACTIVE" if truth is False else "WAITING_OBSERVATION"
                     break
                 if plan.current is None:
-                    plan.state = "COMPLETED"
+                    # An observed intermediate sequence is evidence for
+                    # reflection, not necessarily the end of an open-ended
+                    # Will. Ordinary legacy Long Goals keep their contract.
+                    plan.state = "REVIEW_REQUIRED" if plan.proposal.will_mode == "PLAN" else "COMPLETED"
             # Free-text maintain hints are never machine conditions. Completed
             # intentions do not revive solely because an intermediate was consumed.
             changed |= before != (plan.index,plan.state)
@@ -276,15 +358,45 @@ class LongGoalBook:
                                    if p.state == "ACTIVE" and p.current is not None
                                    and (scope is None or p.scope == scope)))
 
+    def pending_conditions(self, scope):
+        """Unmet purposes survive unreadable observations, not authority changes."""
+        if not valid_scope(scope):
+            return ()
+        return tuple(dict.fromkeys(p.current for p in self._plans.values()
+                                   if p.scope == scope and p.current is not None
+                                   and p.state in ("ACTIVE", "WAITING_OBSERVATION")))
+
+    def condition_strength(self, condition, scope):
+        return max((p.proposal.strength for p in self._plans.values()
+                    if p.current == condition and p.scope == scope
+                    and p.state in ("ACTIVE", "WAITING_OBSERVATION")), default=0)
+
     def view(self):
-        return tuple({"plan_id":p.id,"purpose":p.proposal.purpose,"state":p.state,
-                      "index":p.index,"total":len(p.proposal.conditions),
-                      "current":p.current.view() if p.current else None,
-                      "maintain":list(p.proposal.maintain)} for p in self._plans.values())
+        rows = []
+        for p in self._plans.values():
+            row = {"plan_id":p.id,"purpose":p.proposal.purpose,"state":p.state,
+                   "index":p.index,"total":len(p.proposal.conditions),
+                   "current":p.current.view() if p.current else None,
+                   "maintain":list(p.proposal.maintain)}
+            if p.proposal.will_mode is not None:
+                row.update(reason=p.proposal.reason, importance=p.proposal.importance,
+                           will_mode=p.proposal.will_mode, strength=0 if p.state == "COMPLETED" else p.proposal.strength)
+                if p.index and p.proposal.will_mode == "PLAN":
+                    row["last_completed_condition"] = p.proposal.conditions[p.index-1].view()
+                    if p.last_sequence >= 0:
+                        row["last_observed_sequence"] = p.last_sequence
+            rows.append(row)
+        return tuple(rows)
 
     def export(self):
+        def saved(proposal):
+            data = asdict(proposal)
+            if proposal.will_mode is None:
+                for key in ("reason", "importance", "will_mode"):
+                    data.pop(key)
+            return data
         return {"format":1,"next":self._next,"max_plans":self.max_plans,
-                "plans":[{"id":p.id,"proposal":asdict(p.proposal),"scope":p.scope,
+                "plans":[{"id":p.id,"proposal":saved(p.proposal),"scope":p.scope,
                           "index":p.index,"state":p.state} for p in self._plans.values()]}
 
     @classmethod
@@ -304,11 +416,17 @@ class LongGoalBook:
                     or not valid_scope(tuple(row["scope"]))):
                 raise ValueError("invalid saved plan")
             data = row["proposal"]
-            if type(data) is not dict or set(data) != {"purpose","conditions","maintain","replace_id"}:
+            fields = {"purpose","conditions","maintain","replace_id"}
+            if type(data) is not dict or set(data) not in (fields, fields | {"reason","importance","will_mode"}):
                 raise ValueError("invalid saved proposal")
             conditions = tuple(LongGoalCondition(**(c | {"cell":tuple(c["cell"]) if c["cell"] is not None else None}))
                                for c in data["conditions"])
-            proposal = LongGoalProposal(data["purpose"], conditions, tuple(data["maintain"]), data["replace_id"])
+            proposal = LongGoalProposal(data["purpose"], conditions, tuple(data["maintain"]), data["replace_id"],
+                                        data.get("reason"), data.get("importance"), data.get("will_mode"))
+            if (proposal.will_mode in ("WITHDRAW", "COMPLETE")
+                    or row["state"] == "PURPOSE_ONLY" and proposal.will_mode != "PURPOSE"
+                    or proposal.will_mode == "PURPOSE" and row["state"] not in ("PURPOSE_ONLY", "REVIEW_REQUIRED")):
+                raise ValueError("invalid saved Will")
             if (type(row["index"]) is not int or not 0 <= row["index"] <= len(conditions)
                     or row["state"] == "COMPLETED" and row["index"] != len(conditions)
                     or row["state"] in ("ACTIVE","WAITING_OBSERVATION") and row["index"] == len(conditions)):

@@ -11,6 +11,7 @@ from .v02_move import (
     CancelledBeforeDispatch,
     MoveHold,
     NativeNotApplied,
+    PreflightReadTimeout,
     StaleBeforeDispatch,
     StoppedBeforeDispatch,
     _ack,
@@ -78,6 +79,8 @@ async def perform_sleep(channel, journal, ref, target, valid, stopping):
         before = await channel.probe(epoch, _id(ref, "before"))
     except asyncio.CancelledError:
         raise CancelledBeforeDispatch
+    except TimeoutError as error:
+        raise PreflightReadTimeout(_id(ref, "before")) from error
     cell = available_bed(before, target)
     if cell is None or not valid(before):
         raise StaleTarget

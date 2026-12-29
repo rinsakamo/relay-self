@@ -16,6 +16,7 @@ from relay_v02.route_construction import RouteObstruction, TerrainChoice
 from relay_v02.storage import create
 from test_v02_a2 import until
 from test_v02_b1_stop import events, started
+from test_v02_choice_restoration import ordinary_context_fit
 
 
 class Body(MockWorldBody):
@@ -120,7 +121,7 @@ class Backend(MockBackend):
                 return k
         if self.mode not in ("defer", "danger"):
             for k, item in data["options"].items():
-                if isinstance(item, dict) and item["goal_id"] == CONSTRUCTION_GOAL:
+                if isinstance(item, dict) and CONSTRUCTION_GOAL in (item["goal_id"], *item.get("motive_refs", ())):
                     capture = os.getenv("ROUTE_L1_CAPTURE")
                     external = os.getenv("ROUTE_L1_ANSWER")
                     if capture and self.mode == "normal":
@@ -225,7 +226,7 @@ def test_linked_native_route_observation_to_real_effect_wal(tmp_path, monkeypatc
     from dataclasses import replace
     from itertools import count
 
-    from adapters.mineflayer import v02_live, v02_move
+    from adapters.mineflayer import v02_move
     from adapters.mineflayer.process_session import MineflayerProcessSession
     from adapters.mineflayer.python_protocol import MineflayerObservation
     from adapters.mineflayer.v02_effects import EffectJournal
@@ -297,8 +298,6 @@ def test_linked_native_route_observation_to_real_effect_wal(tmp_path, monkeypatc
 
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-        monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
         body = LiveBody(
             child.started.config, journal=journal, operations=frozenset({"MOVE", "LOOK", "DIG"})
         )
@@ -319,6 +318,12 @@ def test_linked_native_route_observation_to_real_effect_wal(tmp_path, monkeypatc
             await until(lambda: any(e["skill_id"] == "DIG" for e in events(s, "RUN_ENDED")))
             ended = next(e for e in events(s, "RUN_ENDED") if e["skill_id"] == "DIG")
             assert ended["reason"] == "OBSERVED_BLOCK_REMOVAL" and journal.ready()
+            # A single physical DIG projected both ordinary material and
+            # construction motives; the fixture must select that shared row.
+            assert any(CONSTRUCTION_GOAL in row.get("motive_refs", ())
+                       for payload in backend.selects for row in payload["options"].values()
+                       if isinstance(row, dict) and row["skill"]["operation"] == "DIG")
+            assert CONSTRUCTION_GOAL not in s.execution.capability.goals
             assert child.sent == ["start", "stop", "dig_block"]
             assert any(
                 row[2] == "OBSERVED" and '"block": [1, 65, 2]' in row[-1]
@@ -451,12 +456,12 @@ def test_unresolved_hunger_can_choose_current_route_edit_without_l2_proposal(
             cap = session.execution.capability
             assert HUNGER_GOAL in cap.goals
             context = session.execution.cognition.context
-            options = [c for c in context.presentable()
+            options = [c for c in ordinary_context_fit(context)
                        if c.goal_id == HUNGER_GOAL and c.skill.operation == "DIG"]
             if choose_edit:
                 await until(lambda: any(e["skill_id"] == "DIG" for e in events(session, "RUN_ENDED")))
                 await asyncio.sleep(.05)
-                options = [c for c in context.presentable()
+                options = [c for c in ordinary_context_fit(context)
                            if c.goal_id == HUNGER_GOAL and c.skill.operation == "DIG"]
                 assert len(body.calls) == 1
                 assert len(options) == 3

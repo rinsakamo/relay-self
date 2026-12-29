@@ -13,7 +13,7 @@ from .area_exploration import validate_idle_seconds
 from .budget import BudgetTargets
 from .decision import Capability, Cognition, Context, Schema
 from .execution import Action, Execution
-from .memory import Memory, memory
+from .memory import Memory, attributed_scope, memory
 from .perception import Perception
 from .persistence import Persistence
 from .plugins import Backend, WorldBody
@@ -283,17 +283,56 @@ async def start(
                 )
                 cap.understanding = state.understanding
                 cap.long_goals = state.long_goals
-                schema = Schema(cap.replace, frontier=cap.frontier, danger_known=db.danger_assessment)
+                def subject_judgement(subject, kind, condition, route, observed_at):
+                    return db.subject_judgement(attributed_scope(perception, cap.motive_scope()),
+                                                subject, kind, condition, route, observed_at)
+
+                schema = Schema(cap.replace, frontier=cap.frontier, danger_known=db.danger_assessment,
+                                subject_judgement=subject_judgement)
                 cap.exploration = schema
+
+                def combat_scope(frame=None):
+                    frame = frame or perception.body_frame
+                    if (frame is None or frame is not perception.body_frame or frame.subject_scope is None
+                            or not perception.body_available or cap._frame_scopes(frame) - {frame.subject_scope}):
+                        return None
+                    return attributed_scope(perception, (perception.self_id, perception.session_id,
+                                                         perception.body_epoch, frame.subject_scope))
+
+                def combat_history(subject, kind, condition, observed_at, exclude_since):
+                    return db.combat_judgement(combat_scope(), subject, kind, condition,
+                                               observed_at, exclude_since)
+
+                def combat_observation(frame, row):
+                    db.accept_combat_observation(combat_scope(frame), row)
+
+                schema.appraisal.configure_combat(combat_history, combat_observation)
                 context = Context(state, cap)
                 cognition = Cognition(context, backend, stop)
                 action = Action(world, cap)
                 execution = Execution(cap, cognition, action, state.continuity)
+                def can_respond(operation):
+                    # A pending physical Run has already been admitted even
+                    # before action_started becomes true. Never race it.
+                    return (execution.selection_block_reason(operation) is None
+                            and not any(run.detail["operation"] in cap.operations
+                                        and run.detail["operation"] not in ("THINK", "CHAT")
+                                        for run in execution.runs.values()))
+
+                def response_terminal(ref, epoch):
+                    if ((ref.self_id, ref.session_id, epoch) ==
+                            (perception.self_id, perception.session_id, perception.body_epoch)
+                            and perception.body_available):
+                        execution.notice_observation_opportunity()
+                        execution.observe_decision_opportunities()
+
                 reflex = Reflex(
                     action, state.continuity, stop,
                     on_terminal=execution.recheck_body_availability,
                     counter_min_health=dev_counter_min_health,
+                    can_respond=can_respond, on_response_terminal=response_terminal,
                 )
+                context.blocked = lambda operation: execution.selection_blocked(operation) or reflex.blocks(operation)
                 stack.callback(
                     perception.unsubscribe, perception.subscribe(schema.rules, schema.observe)
                 )
@@ -368,6 +407,8 @@ async def start(
                     if not callable(bind_stop):
                         raise ValueError("DEV counter requires an ATTACK stop boundary")
                     triggers.callback(perception.subscribe_frames(reflex.observe_damage))
+                if operations & {"MOVE", "ATTACK"} and not counter:
+                    triggers.callback(perception.subscribe_frames(reflex.observe_damage_response))
                 reflex.observe(perception.get("Threat"))
                 if "SWIM" in operations:
                     triggers.callback(perception.subscribe_frames(reflex.observe_water))

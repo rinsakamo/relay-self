@@ -35,6 +35,17 @@ class Receipt:
 
 
 @dataclass(frozen=True)
+class AttackPreflightRefusal(Receipt):
+    """No-effect refusal associated with an already observed Body frame.
+
+    sequence stays None: the observation is not an effect receipt.
+    """
+    target: str
+    native_session: str
+    observed_sequence: int
+
+
+@dataclass(frozen=True)
 class MoveRouteRefusal(Receipt):
     """Confirmed START refusal; never an execution or authority receipt."""
     route_key: str | None = None

@@ -6,7 +6,7 @@ from itertools import count
 
 import pytest
 
-from adapters.mineflayer import v02_live, v02_move
+from adapters.mineflayer import v02_move
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.python_protocol import parse_mineflayer_line
 from adapters.mineflayer.v02_effects import EffectJournal
@@ -152,8 +152,6 @@ def physical(tmp_path, monkeypatch, case):
 
     monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-    monkeypatch.setattr(v02_move, "_RPC_S", 0.15)
-    monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", 0.15)
     return root, journal, child, world
 
 

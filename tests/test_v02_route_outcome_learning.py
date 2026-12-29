@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from adapters.mineflayer import v02_live, v02_move
+from adapters.mineflayer import v02_move
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.v02_effects import EffectJournal
 from adapters.mineflayer.v02_live import LiveBody
@@ -151,8 +151,6 @@ def test_route_question_actual_l1_dig_terminal(tmp_path, monkeypatch, mode):
             return child
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-        monkeypatch.setattr(v02_move, "_RPC_S", .15)
-        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", .15)
         body = LiveBody(child.started.config, journal=journal, operations=frozenset({"MOVE", "LOOK", "DIG"}))
         backend = OutcomeBackend(mode)
         backend.recall_ready = False
@@ -287,8 +285,6 @@ def test_current_move_prediction_is_separate_selected_run(tmp_path, monkeypatch,
             return child
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
-        monkeypatch.setattr(v02_move, "_RPC_S", .15)
-        monkeypatch.setattr(v02_live, "_NEXT_PROBE_SECONDS", .15)
         body = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"MOVE", "LOOK"}))
         backend = OutcomeBackend("normal")
         stop, worker, session = await started(root, backend, body, explore_regions=True)

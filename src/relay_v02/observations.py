@@ -224,6 +224,8 @@ def valid_environment_features(value):
 WATER_ESCAPE_STATUS = {"CLEAR": 1, "UNKNOWN": 2, "STANCE": 3, "UNQUALIFIED": 4,
                        "OBSTRUCTED": 5, "BOUNDED": 6, "INAPPLICABLE": 7}
 
+WATER_RETURN_STATUS = {"NONE": 1, "QUALIFIED": 2, "BLOCKED": 3, "UNKNOWN": 4}
+
 LIMITS = {
     "BodyHealth": 20,
     "BodyOxygen": 20,
@@ -232,6 +234,8 @@ LIMITS = {
     "WaterGrounded": 1,
     "WaterEscape": 2,
     "WaterEscapeStatus": 7,
+    "WaterReturnStatus": 4,
+    "WaterReturnDistance": 128,
     "MenuOffer": 1,
     "MenuProof": 1,
     "MenuState": 2**31 - 1,

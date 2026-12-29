@@ -135,8 +135,26 @@ class QuestionInput:
     long_goal_options: tuple[tuple[str, LongGoalCondition], ...] = ()
     long_goal_plan_ids: tuple[str, ...] = ()
     long_goal_scope: tuple | None = None
+    analogy_ref: tuple[str, ActionProbe] | None = None
+    will_enabled: bool = False
+    will_plan_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
+        if self.analogy_ref is not None:
+            pair = self.analogy_ref
+            if (type(pair) is not tuple or len(pair) != 2 or pair[0] not in self.knowledge_refs
+                    or type(pair[1]) is not ActionProbe or pair[1].predicate != "ACTION_OBSERVED_OUTCOME"
+                    or pair[1].scope[:2] != (self.ref.self_id, self.ref.session_id)):
+                raise ValueError("invalid bound QUESTION analogy")
+            try:
+                projected = json.loads(self.prompt)["retrieved_verification"]
+                if (projected["record_id"] != pair[0]
+                        or projected["evidence_scope"] != "HISTORICAL_ANALOGY_CURRENT_OUTCOME_UNVERIFIED"
+                        or projected["related_cell"] != list(pair[1].cell)
+                        or (projected["operation"], projected["subject"]) != (pair[1].operation, pair[1].subject)):
+                    raise ValueError("analogy not presented")
+            except (TypeError, KeyError, ValueError) as exc:
+                raise ValueError("invalid presented QUESTION analogy") from exc
         if type(self.recalled_hypotheses) is not int or not 0 <= self.recalled_hypotheses <= 2:
             raise ValueError("invalid recalled QUESTION count")
         if not isinstance(self.depth, QuestionDepth):
@@ -200,6 +218,24 @@ class QuestionInput:
         if (scope is not None and (not valid_scope(scope) or scope[0] != self.ref.session_id)
                 or scope is None and (options or ids)):
             raise ValueError("invalid bound QUESTION long-goal scope")
+        from .will import WILL_GOAL
+        if (type(self.will_enabled) is not bool or type(self.will_plan_ids) is not tuple
+                or not all(type(key) is str for key in self.will_plan_ids)
+                or len(set(self.will_plan_ids)) != len(self.will_plan_ids)
+                or not set(self.will_plan_ids) <= set(ids)
+                or self.will_enabled and (self.goal_id != WILL_GOAL or scope is None)):
+            raise ValueError("invalid Will QUESTION binding")
+        if self.will_enabled or self.will_plan_ids:
+            try:
+                data = json.loads(self.prompt, object_pairs_hook=_object, parse_constant=_constant)
+                if (self.will_enabled != (data.get("will_enabled") is True)
+                        or tuple(data.get("will_plan_ids", ())) != self.will_plan_ids
+                        or self.will_enabled and not data["goal"].get("will_evidence")
+                        or {row["plan_id"] for row in data.get("long_goal_plans", ()) if "will_mode" in row}
+                           != set(self.will_plan_ids)):
+                    raise ValueError("Will binding not presented")
+            except (TypeError, KeyError, ValueError, RecursionError) as exc:
+                raise ValueError("invalid presented Will binding") from exc
         if options or ids:
             # Compact retries have their own fitted input and their own exact aliases.
             # A typed reference alone cannot establish that it was actually sent.
@@ -211,6 +247,19 @@ class QuestionInput:
                     raise ValueError("long-goal references not presented")
             except (TypeError, ValueError, RecursionError) as exc:
                 raise ValueError("invalid presented QUESTION long-goal references") from exc
+
+
+    @property
+    def will_complete_ids(self):
+        # The current packet explicitly carries an already observed terminal
+        # condition. Book still checks its authoritative scope and milestone.
+        if not self.will_plan_ids:
+            return ()
+        return tuple(row["plan_id"] for row in json.loads(self.prompt).get("long_goal_plans", ())
+                     if row["plan_id"] in self.will_plan_ids and row.get("will_mode") == "PLAN"
+                     and row.get("state") == "REVIEW_REQUIRED" and row.get("total", 0) > 0
+                     and row.get("index") == row.get("total")
+                     and type(row.get("last_observed_sequence")) is int)
 
 
 @dataclass(frozen=True)
@@ -377,8 +426,15 @@ def _parse_long_goal(source, raw):
     if not isinstance(source, QuestionInput) or source.long_goal_scope is None:
         raise ValueError("long goal is unavailable")
     required = {"purpose", "steps", "maintain"}
-    if type(raw) is not dict or not required <= set(raw) <= required | {"replace_id"}:
+    meta = {"will_mode", "reason", "importance"}
+    if type(raw) is not dict or not required <= set(raw) <= required | {"replace_id"} | meta:
         raise ValueError("invalid long goal")
+    present_meta = set(raw) & meta
+    if present_meta and present_meta != meta:
+        raise ValueError("incomplete Will metadata")
+    will_mode = raw.get("will_mode")
+    if present_meta and will_mode not in ("PURPOSE", "PLAN", "WITHDRAW", "COMPLETE"):
+        raise ValueError("invalid Will mode")
     purpose, steps, maintain = raw["purpose"], raw["steps"], raw["maintain"]
     replacement = raw.get("replace_id")
     if (
@@ -388,7 +444,13 @@ def _parse_long_goal(source, raw):
         or not all(nonempty(line) and len(line) <= 64 for line in maintain)
         or replacement is not None and (
             type(replacement) is not str or replacement not in source.long_goal_plan_ids)
-        or not steps and replacement is None
+        or not steps and replacement is None and will_mode != "PURPOSE"
+        or will_mode is not None and (
+            replacement is None and not source.will_enabled
+            or replacement is not None and replacement not in source.will_plan_ids)
+        or will_mode == "COMPLETE" and replacement not in source.will_complete_ids
+        or will_mode is None and (replacement in source.will_plan_ids
+                                  or replacement is None and source.will_enabled)
     ):
         raise ValueError("invalid long-goal purpose, steps or replacement")
     options = dict(source.long_goal_options)
@@ -408,10 +470,11 @@ def _parse_long_goal(source, raw):
         conditions.append(condition)
     # An identical crop event may intentionally occur in a later cycle;
     # the Book must observe a distinct readback, never reuse one proof.
-    state_conditions = [c for c in conditions if c.kind in ("inventory", "fixture", "terrain")]
+    state_conditions = [c for c in conditions if c.kind in ("inventory", "fixture", "terrain", "location")]
     if len(set(state_conditions)) != len(state_conditions):
         raise ValueError("duplicate long-goal state condition")
-    return LongGoalProposal(purpose, tuple(conditions), tuple(maintain), replacement)
+    return LongGoalProposal(purpose, tuple(conditions), tuple(maintain), replacement,
+                            raw.get("reason"), raw.get("importance"), will_mode)
 
 
 def _normalize_question_intent(result):
@@ -630,6 +693,7 @@ def _parse_hypotheses(source, raw, limit, inspection_refs):
                 raise ValueError("invalid verified delta")
             changes = tuple(_operation(op, review=True) for op in delta["changes"])
             if any(op.op not in {"ADD", "MODIFY"} or op.epistemic not in QUESTION_EPISTEMIC
+                   or source.analogy_ref is not None and op.epistemic == "REMEMBERED"
                    or (op.op == "ADD" and op.lenses != ("WORLD",))
                    or (op.op == "MODIFY" and op.entry_id not in source.presented_ids)
                    for op in changes):

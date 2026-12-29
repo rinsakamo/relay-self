@@ -14,6 +14,7 @@ from test_v02_b1_stop import events, started
 from test_v02_b2_live_effects import records
 from test_v02_c_creation import CreateChild
 from test_v02_c_walk_native import WalkOnce
+from test_v02_choice_restoration import ordinary_context_fit
 
 
 class Work(CreateChild):
@@ -49,7 +50,7 @@ async def run(root):
         cap = session.execution.capability
 
         def selectables():
-            return [c.skill.skill_id for c in ctx.presentable()]
+            return [c.skill.skill_id for c in ordinary_context_fit(ctx)]
         def bound():
             return [c.skill.skill_id for c in cap.candidates()]
         async def snapshot(n=1):

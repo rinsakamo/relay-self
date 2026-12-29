@@ -128,7 +128,7 @@ class Backend(MockBackend):
                 return k
         if self.mode not in ("defer", "danger"):
             for k, item in data["options"].items():
-                if isinstance(item, dict) and item["goal_id"] == CONSTRUCTION_GOAL:
+                if isinstance(item, dict) and CONSTRUCTION_GOAL in (item["goal_id"], *item.get("motive_refs", ())):
                     capture = os.getenv("ROUTE_L1_CAPTURE")
                     external = os.getenv("ROUTE_L1_ANSWER")
                     if capture and self.mode == "normal":

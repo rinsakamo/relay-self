@@ -87,7 +87,6 @@ def test_ordinary_quota_and_exact_overlap_dedup_still_hold():
     ObservedBlock(0, 64, 10, "dirt"),  # distant
     ObservedBlock(1, 64, 0, "air"),
     ObservedBlock(1, 64, 0, "unknown"),
-    ObservedBlock(1, 64, 0, "oak_log"),  # not an adjacent wall editing fact
     ObservedBlock(1, 64, 0, "water"),
 ])
 def test_improper_wall_cannot_enter_body_projection(block):
@@ -127,3 +126,9 @@ def test_new_wall_binding_requires_current_hand_and_actor_and_linked_proof():
     assert gather_evidence("DIG", ref, before, after) == {"block": list(cell), "level": SCOPE[0]}
     changed = replace(after, snapshot=replace(after.snapshot, actor=replace(actor, spawn_seq=3)))
     assert gather_evidence("DIG", ref, before, changed) is None
+
+
+def test_observed_diggable_solid_not_limited_to_legacy_materials():
+    wall = ObservedBlock(1, 64, 0, "oak_log")
+    row = decode(wire((wall,)))
+    assert gather_bindings("DIG", row)[0][1:] == (wall.key[:3], "oak_log")
