@@ -23,7 +23,8 @@ from test_v02_b4_chat import ChatBody, TraceChat, events
 TARGETS = "select_seconds = 1\nthink_seconds = 2\nthink_output_tokens = 30\n"
 MEASURED = Measurements(
     500, ("A", "B"), (Sample("SELECT", 3000, 200, 10), Sample("THINK", 2500, 50, 10),
-                         Sample("QUESTION", 3000, 100, 10)), 500
+                         Sample("QUESTION", 3000, 100, 10),
+                         Sample("STRUCTURED_QUESTION", 2000, 200, 5000)), 1000
 )
 
 
@@ -145,6 +146,8 @@ def test_normal_cli_applies_and_reports_opted_in_budgets(tmp_path, monkeypatch, 
             "select": {"max_input_chars": 3000, "max_inference_time": 1, "max_output_tokens": 1},
             "think": {"max_input_chars": 2500, "max_inference_time": 2, "max_output_tokens": 30},
             "question": {"max_input_chars": 3000, "max_inference_time": 2, "max_output_tokens": 30},
+            "structured_question": {"max_input_chars": 2000, "max_inference_time": 20,
+                                    "max_output_tokens": 512},
         }
     else:
         assert "cognition_budgets" not in active_json

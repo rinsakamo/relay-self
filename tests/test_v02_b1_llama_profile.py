@@ -89,18 +89,21 @@ def test_startup_measures_then_reuses_across_individuals_and_recalibrates(tmp_pa
     async def all_cases():
         await case(roots[0], profile)
         await case(roots[1], profile)
-        assert len(backend.probes) == 13
+        assert len(backend.probes) == 14
         await case(roots[1], replace(profile, force=True))
-        assert len(backend.probes) == 26
+        assert len(backend.probes) == 28
         await case(
             roots[1], llama_profile_preparation(tmp_path / "profiles", {**RIG, "gpu": "other"})
         )
-        assert len(backend.probes) == 39
+        assert len(backend.probes) == 42
 
     asyncio.run(all_cases())
     assert measured[0] == measured[1]
     assert measured[0].stable_context_tokens == 74
-    assert [s.kind for s in measured[0].samples] == ["SELECT"] * 4 + ["THINK"] * 4 + ["QUESTION"] * 5
+    assert [s.kind for s in measured[0].samples] == (
+        ["SELECT"] * 4 + ["THINK"] * 4 + ["QUESTION"] * 3
+        + ["STRUCTURED_QUESTION"] * 2 + ["QUESTION"]
+    )
     assert all(s.response_ms > 0 for s in measured[0].samples)
     assert "not in calibration" not in str(backend.probes)
     assert len(list((tmp_path / "profiles").glob("*.json"))) == 2
@@ -266,7 +269,7 @@ def test_representative_calibration_uses_real_context_and_the_exact_presented_la
         assert all(key in json.dumps(body["response_format"]) for key in request.presented_ids)
 
 
-@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13])
+@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13, 14, "15-external", "15-structured", 16])
 def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revision):
     from hashlib import sha256
 
@@ -279,10 +282,14 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         await backend.connect()
         current = await profile.identify(backend)
         old_tag = {4: "llama-profile-b-only-v4", 6: "llama-profile-b-only-v6-question-relevance",
-                   11: "llama-profile-v11-learned-location", 13: "llama-profile-v13-purpose-progress"}.get(
+                   11: "llama-profile-v11-learned-location", 13: "llama-profile-v13-purpose-progress",
+                   14: "llama-profile-v14-will", "15-external": "llama-profile-v15-external-knowledge",
+                   "15-structured": "llama-profile-v15-structured-question",
+                   16: "llama-profile-v16-structured-question-external-knowledge"}.get(
             revision, f"llama-profile-v{revision}"
         )
-        old_key = f"{old_tag}:{THINK_DEV_TOKENS}:{RIG['settings_sha256']}"
+        structured = "512:20:" if revision in ("15-structured", 16) else ""
+        old_key = f"{old_tag}:{THINK_DEV_TOKENS}:{structured}{RIG['settings_sha256']}"
         old = replace(current, settings_sha256=sha256(old_key.encode()).hexdigest())
         stale = Measurements(
             100,
@@ -292,8 +299,8 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         profile.store.save(old, stale)
         previous_bytes = profile.store.path(old).read_bytes()
         result = await profile.prepare(backend)
-        assert len(backend.probes) == 13 and await profile.prepare(backend) == result
-        assert len(backend.probes) == 13 and result.select_identifiers == ("A", "B", "C")
+        assert len(backend.probes) == 14 and await profile.prepare(backend) == result
+        assert len(backend.probes) == 14 and result.select_identifiers == ("A", "B", "C")
         assert profile.store.load(old) == stale
         assert profile.store.path(old).read_bytes() == previous_bytes
         assert profile.store.path(old) != profile.store.path(current)
@@ -307,7 +314,7 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
 
 
 def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp_path):
-    from relay_v02.budget import BudgetTargets
+    from relay_v02.budget import STRUCTURED_QUESTION_TOKENS, BudgetTargets
     from relay_v02.llama_backend import THINK_DEV_TOKENS
 
     class SpanLlama(FakeLlama):
@@ -315,7 +322,7 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
             response = super()._http(path, payload)
             if path == "/v1/chat/completions":
                 # Explicit synthetic counters, never estimates based on characters.
-                counts = (180, 360, 690, 520, 240, 450, 1000, 1340, 300, 1200, 2000, 1000, 1300)
+                counts = (180, 360, 690, 520, 240, 450, 1000, 1340, 300, 1200, 2000, 1000, 1300, 1450)
                 response["usage"]["prompt_tokens"] = counts[len(self.probes) - 1]
             return response
 
@@ -335,6 +342,8 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
     assert longest.input_tokens + THINK_DEV_TOKENS > measured.stable_context_tokens
     assert targets.resolve(measured).think.max_input_chars == complete.input_chars
     assert targets.resolve(measured).question.max_input_chars == measured.samples[9].input_chars
+    assert targets.resolve(measured).structured_question.max_input_chars == measured.samples[-2].input_chars
+    assert targets.resolve(measured).structured_question.max_output_tokens == STRUCTURED_QUESTION_TOKENS
     # Remove the last successful observation. The first long sample's 14
     # generated tokens cannot be promoted into a 256-token reservation.
     reduced = replace(
@@ -361,10 +370,21 @@ def test_question_probes_use_ordinary_bound_refs_and_are_deterministic(monkeypat
     monkeypatch.setattr(Context, "compile_question", compile_question)
     monkeypatch.setattr("sqlite3.connect", lambda *_a, **_k: pytest.fail("live catalog"))
     requests = question_calibration_inputs()
-    assert tuple(calls) == requests
+    # The new guide input is compiled from the short case, but measured last
+    # so the exact previous thirteen inputs keep their original sequence.
+    assert (calls[0], *calls[2:], calls[1]) == requests
     assert requests == question_calibration_inputs()
-    assert len(requests) == 5
-    short, medium, large, will, will_review = requests
+    assert len(requests) == 6
+    short, medium, large, will, will_review, guide = requests
+    assert len(guide.external_knowledge_refs) == 2 and not guide.knowledge_refs
+    guide_rows = json.loads(guide.prompt)["external_knowledge"]
+    assert all(row["purpose_link"]["related_next_refs"] for row in guide_rows)
+    assert any(row.get("matching_test_refs") == [] for row in guide_rows)
+    assert all(not row.external_knowledge_refs for row in requests[:4])
+    assert will_review.external_knowledge_refs and will_review.structured_output
+    will_rows = json.loads(will_review.prompt)["external_knowledge"]
+    assert any(row.get("matching_test_refs") and row["purpose_link"]["related_long_refs"] for row in will_rows)
+    assert len(will_review.prompt) > 2500 and will_review.action_refs and will_review.long_goal_options
     assert will.will_enabled and not will.will_plan_ids
     assert not will_review.will_enabled and len(will_review.will_plan_ids) == 2
     assert will_review.will_complete_ids == (will_review.will_plan_ids[-1],)
@@ -397,10 +417,13 @@ def test_incomplete_new_profile_never_reuses_legacy_question_ceiling(tmp_path):
         try:
             profile = llama_profile_preparation(tmp_path, RIG)
             current = await profile.identify(backend)
-            missing = Measurements(100, ("A",), (Sample("SELECT", 20, 9, 1), Sample("THINK", 12, 8, 1)))
+            # A profile can contain ordinary QUESTION but still be missing
+            # the new typed structured-output evidence.
+            missing = Measurements(100, ("A",), (Sample("SELECT", 20, 9, 1), Sample("THINK", 12, 8, 1),
+                                   Sample("QUESTION", 26, 18, 1)), 100)
             profile.store.save(current, missing)
             measured = await profile.prepare(backend)
-            assert len(backend.probes) == 13 and measured.question_context_tokens is not None
+            assert len(backend.probes) == 14 and measured.question_context_tokens is not None
             assert profile.store.load(current) == measured
         finally:
             await backend.close()
@@ -428,4 +451,50 @@ def test_question_invalid_explicit_wire_blocks_startup_and_profile_publish(tmp_p
                         profile_preparation=llama_profile_preparation(tmp_path / "profiles", RIG))
         assert len(backend.probes) == 9
         assert not (tmp_path / "profiles").exists()
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_will_calibration_reserves_typed_output_without_weakening_length_guard(tmp_path, truncate):
+    """HTTP 200 is not enough; only the strictly decoded terminal response qualifies."""
+    from relay_v02.budget import STRUCTURED_QUESTION_TOKENS
+
+    class WillLlama(FakeLlama):
+        def __init__(self):
+            super().__init__()
+            self.reservations = []
+
+        def _http(self, path, payload=None):
+            response = super()._http(path, payload)
+            if path == "/v1/chat/completions":
+                context = self.probes[-1]
+                structured = bool(context.get("will_enabled") or context.get("will_plan_ids"))
+                self.reservations.append(payload["max_tokens"])
+                if structured:
+                    # Synthetic counter reproduces an output that cannot fit the
+                    # old 256-token ceiling. This is not a tokenizer measurement.
+                    if truncate or payload["max_tokens"] < 300:
+                        response["choices"][0]["finish_reason"] = "length"
+                        response["usage"]["completion_tokens"] = payload["max_tokens"]
+                    else:
+                        response["usage"]["completion_tokens"] = 300
+            return response
+
+    async def case():
+        backend = WillLlama()
+        await backend.connect()
+        profile = llama_profile_preparation(tmp_path, RIG)
+        try:
+            if truncate:
+                with pytest.raises(ValueError, match="valid terminal result"):
+                    await profile.prepare(backend)
+                assert backend.reservations == [1]*4 + [256]*7 + [STRUCTURED_QUESTION_TOKENS]
+                assert not list(tmp_path.glob("*.json"))
+            else:
+                result = await profile.prepare(backend)
+                assert backend.reservations == [1]*4 + [256]*7 + [STRUCTURED_QUESTION_TOKENS]*2 + [256]
+                assert [s.kind for s in result.samples[-6:]] == ["QUESTION"]*3 + ["STRUCTURED_QUESTION"]*2 + ["QUESTION"]
+        finally:
+            await backend.close()
+
     asyncio.run(case())

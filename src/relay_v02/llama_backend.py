@@ -9,14 +9,13 @@ from string import ascii_uppercase
 from threading import Event
 
 from . import dev_trace as trace
-from .budget import QuestionDepth
+from .budget import THINK_DEV_TOKENS, QuestionDepth
 from .llama_think import dream_payload, imagine_payload, question_payload, reply_payload
 from .plugins import ContextOverflow, PreDispatchContextOverflow, PreparationOutage
 from .think import MAX_OUTPUT_CHARS
 
 BUILD = "b11066-07183d010"
 CONTEXT = 8192
-THINK_DEV_TOKENS = 256  # Explicit provisional DEV cap, not a calibrated Profile.
 INSTRUCTION = (
     "現在の状況で最も適切な候補を一つ選ぶ。危険や不足を観測で判断し、"
     "条件付き知識は条件が一致する場合のみ使う。有効な候補がなければ見送る。"
@@ -198,7 +197,11 @@ class LlamaBackend:
         return self._begin_think(reply_payload(request, model=self.model, max_tokens=limit))
 
     def begin_question(self, request, *, max_tokens=None, admit=None):
-        limit = THINK_DEV_TOKENS if max_tokens is None else max_tokens
+        limit, _ = request.depth.output_limits(structured=request.structured_output)
+        if max_tokens is not None:
+            if type(max_tokens) is not int or max_tokens < 1:
+                raise ValueError("QUESTION requires a positive output token budget")
+            limit = min(limit, max_tokens)
         return self._begin_think(
             question_payload(request, model=self.model, max_tokens=limit), admit=admit,
         )

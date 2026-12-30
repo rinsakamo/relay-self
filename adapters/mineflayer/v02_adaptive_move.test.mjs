@@ -112,11 +112,11 @@ function fixture ({ chest, pig, food, foodItem='porkchop', columns, blockMap, ho
     assert.equal(pulse.active(),false)
     return status
   }
-  function finish (run, settle=true) {
+  function finish (run, settle=true, released=false) {
     pulse.stop()
     steps.noteStop({ action_id:run.id+':stop',witness:run.id+':before' })
     if (settle) for(let i=0;i<30;i++) tick()
-    assert.equal(project(run.id+':next',run.row.source_seq,run.target),null)
+    assert.equal(project(run.id+':next',run.row.source_seq,run.target,released),null)
     assert.equal(armCount,1)
     assert.ok(!Object.values(control).some(Boolean),'controls remained active')
     return steps.destinationStatus()
@@ -340,15 +340,22 @@ test('a frontier whose last linked position overshoots is never arrival', () => 
 })
 
 
-test('an uncertain entity registry at settlement is not evidence of absent walking lanes', () => {
+for(const release of [false,true])test('uncertain registry at settlement: '+(release?'proven release UNKNOWN; no closure':'unproven release retains HOLD'), () => {
   const f=fixture({chest:new Vec3(0,0,-9)})
   const r=f.begin('unknown-registry')
   f.bot.entities[8]={id:99,name:'unusable',position:new Vec3(5,0,5)}
+  assert.equal(f.sample().readiness.nearby,false)
   assert.equal(f.follow(r).status,'UNKNOWN')
-  assert.deepEqual(f.finish(r),{target:r.target,status:'UNKNOWN',cause:'ENTITY_UNKNOWN',next_walk:'UNKNOWN'})
+  const terminal=f.finish(r,true,release)
+  // Fresh readiness failure does not fabricate a release. The fixture's
+  // explicit proof flag stands for the independently matched Native STOP proof.
+  if(release)assert.deepEqual(terminal,{target:r.target,status:'UNKNOWN',cause:'ENTITY_UNKNOWN',next_walk:'UNKNOWN'})
+  else assert.equal(terminal,null)
   assert.equal(f.project('fresh'),null)
   delete f.bot.entities[8]
-  assert.ok(f.project('now-known'))
+  const fresh=f.project('now-known')
+  if(release)assert.ok(fresh?.source_seq>r.row.source_seq)
+  else assert.equal(fresh,null)
 })
 
 

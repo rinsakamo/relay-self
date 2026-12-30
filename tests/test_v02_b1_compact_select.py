@@ -36,8 +36,13 @@ def observed():
         Sample("SELECT", length, 100 + i * 100, ms)
         for i, (length, ms) in enumerate(zip((487, 975, 2141), (100, 300, 600), strict=True))
     )
+    # Keep SELECT and ordinary THINK/QUESTION fixture cutoffs identical. The
+    # new profile explicitly requires a successful structured QUESTION witness;
+    # a 512-token reservation needs a separate observed span. Synthetic, not
+    # a loosening of the real profile precondition.
     return Measurements(500, ("A", "B", "C"), (*samples, Sample("THINK", 532, 150, 100),
-                         Sample("QUESTION", 1000, 150, 100)), 500)
+                         Sample("QUESTION", 1000, 150, 100),
+                         Sample("STRUCTURED_QUESTION", 1000, 150, 100)), 800)
 
 
 @pytest.mark.parametrize("seconds,limit", [(0.2, 487), (0.4, 975), (1, 2141)])

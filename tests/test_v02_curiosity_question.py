@@ -85,6 +85,7 @@ def native(tmp_path, monkeypatch):
         kind = "pig"
         truncated = False
         extra_zombie = False
+        nearby_ready = True
 
         async def receive(self):
             row = await super().receive()
@@ -104,7 +105,8 @@ def native(tmp_path, monkeypatch):
                 coverage, candidate_count=len(near) + int(self.truncated), truncated=self.truncated,
             )
             return replace(row, snapshot=replace(
-                sample, nearby_entities=near, nearby_entities_coverage=cov, footing=None,
+                sample, nearby_ready=self.nearby_ready,
+                nearby_entities=near, nearby_entities_coverage=cov, footing=None,
             ))
 
     child = Native(journal)
@@ -135,8 +137,10 @@ def assert_no_body_operations(child, body):
 
 
 @pytest.mark.parametrize("at_spawn", [True, False])
-def test_normal_select_then_bound_question_then_normal_save(native, at_spawn):
+@pytest.mark.parametrize("truncated", [False, True])
+def test_normal_select_then_bound_question_then_normal_save(native, at_spawn, truncated):
     root, child, body = native
+    child.truncated = truncated
     if not at_spawn:
         child.kind = None
 
@@ -265,7 +269,7 @@ def test_broken_observation_before_generation_never_posts_or_retries(native, pau
     asyncio.run(case())
 
 
-@pytest.mark.parametrize("kind,truncated", [(None, False), ("pig", True), ("zombie", False)])
+@pytest.mark.parametrize("kind,truncated", [(None, False), (None, True), ("zombie", False)])
 def test_no_valid_calm_opening_stays_without_select(native, kind, truncated):
     root, child, body = native
     child.kind, child.truncated = kind, truncated
@@ -743,6 +747,42 @@ def test_intrinsic_opening_wakes_once_on_confirmed_danger_clear(tmp_path, scenar
             # observation may open it exactly once, just like uninterrupted recovery.
             assert len(backend.selects) == 1
             assert not backend.requests
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
+    asyncio.run(case())
+
+
+def test_partial_positive_novelty_reopens_normal_question_without_physical_grant(native):
+    root, child, body = native
+    child.kind, child.nearby_ready = None, False
+
+    async def case():
+        backend = QuestionWire()
+        stop, worker, session = await started(root, backend, body)
+        try:
+            assert not backend.selects
+            assert session.perception.body_frame.nearby_subjects == ()
+            assert not session.perception.body_frame.nearby_subjects_complete
+            assert not session.perception.confirmed("NearbyReady")
+            child.kind = "pig"
+            await publish(session, child)
+            await until(lambda: len(events(session, "RUN_ENDED")) == 1)
+            assert option_skills(backend.selects[0]) == ["QUESTION"]
+            assert events(session, "RUN_ENDED")[0]["reason"] == "QUESTION_REGISTERED"
+            assert session.perception.get("Threat").state.value is None
+            assert session.perception.get("NearbyCount").state.value is None
+            assert not session.perception.confirmed("NearbyReady")
+            assert_no_body_operations(child, body)
+            # A hidden/unknown row cannot bind a physical action, but a
+            # positively sampled danger remains available to ordinary Self.
+            child.extra_zombie = True
+            await publish(session, child)
+            assert session.perception.get("Threat").state.value == 1
+            assert session.perception.body_frame.nearby_subjects_complete is False
+            assert session.execution.capability.threat_active()
+            assert_no_body_operations(child, body)
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)

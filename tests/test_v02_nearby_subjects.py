@@ -5,10 +5,18 @@ from types import SimpleNamespace
 import pytest
 
 from adapters.mineflayer.python_protocol import (
+    MineflayerAdapterProtocolError,
     MineflayerEntityFact,
     MineflayerPosition,
 )
-from adapters.mineflayer.v02_live import LiveBody, _nearby_subjects, _nearby_threat
+from adapters.mineflayer.v02_live import (
+    LiveBody,
+    _location,
+    _nearby_subjects,
+    _nearby_threat,
+    _observed_entity_kinds,
+    _observed_player_presence,
+)
 from relay_v02.perception import DamageEvent, Frame, NearbySubject, Perception, State
 from test_v02_c_walk_native import wire
 
@@ -48,7 +56,8 @@ def test_projection_keeps_observed_relative_vector_and_incarnation_without_radiu
 
 
 def test_unreadable_empty_truncated_and_duplicate_samples_remain_distinct():
-    assert _nearby_subjects(row(ready=False)) == (None,None,None)
+    assert _nearby_subjects(row(ready=False)) == ((),False,16)
+    assert _nearby_threat(row(ready=False)) is None
     assert _nearby_subjects(row()) == ((),True,16)
     assert _nearby_threat(row()) == 0
     partial = row(tuple(fact(i,"pig","animal",x=3) for i in range(20,36)),
@@ -104,3 +113,34 @@ def test_damage_only_joins_exact_current_observed_birth_or_falls_back_to_unknown
     assert LiveBody._damage(body,SimpleNamespace(source_entity_id=7,source_seen_since=2)) == DamageEvent(7,2)
     assert LiveBody._damage(body,SimpleNamespace(source_entity_id=7,source_seen_since=1)) == DamageEvent()
     assert LiveBody._damage(body,SimpleNamespace(source_entity_id=8,source_seen_since=2)) == DamageEvent()
+
+
+def test_partial_coverage_preserves_positive_valid_subjects_but_not_absence_or_birth():
+    partial = row((fact(), fact(8, "pig", "animal", x=3, born=0)), ready=False)
+    subjects, complete, radius = _nearby_subjects(partial)
+    assert (complete, radius) == (False, 16)
+    assert subjects == (NearbySubject(7, 2, "skeleton", (10, 0, 0), True),
+                        NearbySubject(8, None, "pig", (3, 0, 0), False))
+    assert _nearby_threat(partial) == 1
+    assert _nearby_threat(row((fact(8, "pig", "animal", x=3),), ready=False)) is None
+    assert _nearby_subjects(row((fact(), fact(7, x=4)), ready=False)) == ((), False, 16)
+    foreign = replace(partial, snapshot=replace(partial.snapshot, actor=None))
+    assert _nearby_subjects(foreign) == (None, None, None)
+    assert _nearby_threat(foreign) is None
+
+
+def test_explicit_old_positive_birth_is_rejected_or_excluded_not_reinterpreted():
+    current = row((fact(born=2), fact(8, "player", "player", x=3, born=2),
+                   fact(9, "pig", "animal", x=5, born=3)), ready=False, seq=4)
+    snapshot = replace(current.snapshot, actor=replace(current.snapshot.actor, spawn_seq=3))
+    with pytest.raises(MineflayerAdapterProtocolError, match="entity birth outside current body"):
+        replace(current, snapshot=snapshot)
+    # A defensive consumer must not turn explicitly stale identity into a fresh
+    # anonymous kind/danger observation even if handed a synthetic raw sample.
+    fake = SimpleNamespace(snapshot=snapshot, seq=4)
+    subjects, complete, _ = _nearby_subjects(fake)
+    assert not complete and [subject.kind for subject in subjects] == ["pig"]
+    location = tuple(_location(snapshot))
+    assert _observed_entity_kinds(snapshot, location) == ("pig",)
+    assert _observed_player_presence(snapshot, location) is None
+    assert _nearby_threat(fake) is None

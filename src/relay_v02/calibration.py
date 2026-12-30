@@ -4,6 +4,7 @@ No directory, Self, live memory, World, previous prompt or backend is taken as i
 These are size samples, not a benchmark of action quality or a simulated model.
 """
 
+import json
 from hashlib import sha256
 from types import SimpleNamespace
 from uuid import UUID
@@ -359,6 +360,26 @@ def question_calibration_inputs():
         if request is None or (walls and not request.action_refs):
             raise ValueError("ordinary QUESTION calibration context unavailable")
         requests.append(request)
+        if not walls:
+            # A distinct synthetic sample through the real Context. Never populate
+            # a Self/Memory during calibration, and preserve all old probe inputs.
+            food.knowledge_domain = "synthetic:1"
+            food.retrieve_external_knowledge = lambda *_: (
+                dict(record_id="probe-guide-1", source="Oracle", domain="synthetic:1",
+                     text="Grain can make bread.",
+                     condition="Same recipe.",
+                     certainty="UNVERIFIED_CLAIM", verification="UNVERIFIED", epistemic_status="REMEMBERED",
+                     subjects=["bread", "wheat"], prediction=dict(operation="TABLE_CRAFT", subject="bread",
+                         predicate="ACTION_INVENTORY_DELTA", before=0, expected_delta=1, recipe_id="probe-bread")),
+                dict(record_id="probe-guide-2", source="PlayerGuide", domain="synthetic:1",
+                     text="パンについて聞いた。",
+                     condition="現地で確認。",
+                     certainty="UNVERIFIED_CLAIM", verification="UNVERIFIED", epistemic_status="REMEMBERED",
+                     subjects=["bread"]),
+            )
+            guide_request = context.compile_question(candidate, Ref(p.self_id, p.session_id, _id(696), _id(697)), 4096)
+            if guide_request is None or len(guide_request.external_knowledge_refs) != 2:
+                raise ValueError("external knowledge calibration input unavailable")
 
     # Will has additional typed branches (purpose without a method, a
     # grounded condition plan, and revision/withdrawal of a presented Will).
@@ -414,13 +435,71 @@ def question_calibration_inputs():
     if not completed_id:
         raise ValueError("Will completion calibration plan unavailable")
     cap.finish_question(candidate)
+    # Structured review can include attributed external knowledge too. A
+    # separate structured timing/char calibration on only the former tiny
+    # Will examples would exclude the actual related-knowledge envelope.
+    # Keep the first sample short; measure an ordinary richer review packet
+    # through the same compiler, without increasing the probe count or
+    # reading from a live Self or importing anything into Memory.
+    from dataclasses import replace
+
+    old = p.body_frame
+    richer_inventory = tuple(State("Inventory", count, subject) for count, subject in (
+        (2, "birch_log"), (0, "birch_planks"), (0, "stick"), (0, "crafting_table"),
+        (2, "coal"), (0, "torch"), (2, "red_mushroom"), (2, "brown_mushroom"),
+        (0, "bowl"), (0, "mushroom_stew"), (0, "wooden_pickaxe"),
+        (0, "wooden_axe"), (0, "wooden_sword"), (0, "wooden_shovel"), (0, "chest"),
+    ))
+    richer_rules = tuple(ProductionRule("probe-" + product, "CRAFT", product, ingredients, produced)
+                         for product, ingredients, produced in (
+                             ("birch_planks", (("birch_log", 1),), 4),
+                             ("stick", (("oak_planks", 2),), 4),
+                             ("crafting_table", (("oak_planks", 4),), 1),
+                             ("torch", (("coal", 1), ("stick", 1)), 4),
+                             ("bowl", (("oak_planks", 3),), 4),
+                             ("mushroom_stew", (("bowl", 1), ("red_mushroom", 1), ("brown_mushroom", 1)), 1),
+                         ))
+    # The richer review also retains ordinary workbench prerequisites from
+    # the Body catalogue. No open menu or physical TABLE_CRAFT is invented.
+    richer_rules += tuple(ProductionRule("probe-" + product, "TABLE_CRAFT", product, ingredients)
+                          for product, ingredients in (
+                              ("wooden_pickaxe", (("oak_planks", 3), ("stick", 2))),
+                              ("wooden_axe", (("oak_planks", 3), ("stick", 2))),
+                              ("wooden_sword", (("oak_planks", 2), ("stick", 1))),
+                              ("wooden_shovel", (("oak_planks", 1), ("stick", 2))),
+                              ("chest", (("oak_planks", 8),)),
+                          ))
+    cap.operations |= {"TABLE_CRAFT"}
+    richer = replace(old, sequence=old.sequence+1, observed_at=old.observed_at+1,
+                     percepts=(*old.percepts, *richer_inventory, State("CraftReady", 1),
+                               State("CraftReady", 1, "oak_planks"), State("CraftReady", 1, "birch_planks")),
+                     production_rules=(replace(old.production_rules[0], rule_id="craft:oak_planks"), *richer_rules))
+    if not p.receive(richer):
+        raise ValueError("structured review calibration observation unavailable")
+    cap.note_motive_frame(richer)
+    food.knowledge_domain = "synthetic:1"
+    food.retrieve_external_knowledge = lambda *_: (
+        dict(record_id="probe-review-guide-1", source="Oracle", domain="synthetic:1",
+             text="Timber may help make tools.",
+             condition="Same observed recipe.",
+             certainty="UNVERIFIED_CLAIM", verification="UNVERIFIED", epistemic_status="REMEMBERED",
+             subjects=["oak_planks", "oak_log"], prediction=dict(operation="CRAFT", subject="oak_planks",
+                     predicate="ACTION_INVENTORY_DELTA", before=0, expected_delta=4, recipe_id="craft:oak_planks")),
+        dict(record_id="probe-review-guide-2", source="PlayerGuide", domain="synthetic:1",
+             text="木を確かめる。",
+             condition="現地で確認。", certainty="UNVERIFIED_CLAIM",
+             verification="UNVERIFIED", epistemic_status="REMEMBERED", subjects=["oak_log"]),
+    )
     cap.refresh_long_goals()
     review = cap.curiosity_question(LONG_GOAL_REVIEW)
     if review is None:
         raise ValueError("Will review calibration candidate unavailable")
     request = context.compile_question(review, Ref(p.self_id,p.session_id,_id(694),_id(695)), 6144)
     if (request is None or request.will_plan_ids != (plan_id, completed_id)
-            or request.will_complete_ids != (completed_id,)):
+            or request.will_complete_ids != (completed_id,)
+            or not request.external_knowledge_refs
+            or not any(row.get("matching_test_refs") for row in json.loads(request.prompt)["external_knowledge"])):
         raise ValueError("Will review calibration input unavailable")
     requests.append(request)
+    requests.append(guide_request)
     return tuple(requests)

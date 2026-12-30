@@ -6,8 +6,9 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
+from .budget import STRUCTURED_QUESTION_SECONDS, STRUCTURED_QUESTION_TOKENS, THINK_DEV_TOKENS
 from .calibration import calibration_inputs, question_calibration_inputs
-from .llama_backend import BUILD, CONTEXT, THINK_DEV_TOKENS
+from .llama_backend import BUILD, CONTEXT
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
 from .think import parse_question, parse_reply
 
@@ -41,17 +42,19 @@ async def measure_llama_profile(backend, configuration):
         record("SELECT", prompt, usage)
 
     for request in replies:
-        raw, usage = await _sample(backend.begin_reply(request))
+        raw, usage = await _sample(backend.begin_reply(request, max_tokens=THINK_DEV_TOKENS))
         if parse_reply(request, raw) is None:
             raise ValueError("invalid calibration THINK result")
         record("THINK", request.prompt, usage)
 
     for request in question_calibration_inputs():
-        raw, usage = await _sample(backend.begin_question(request))
+        tokens, _ = request.depth.output_limits(structured=request.structured_output)
+        raw, usage = await _sample(backend.begin_question(request, max_tokens=tokens))
         if (parse_question(request, raw) is None or
                 "intent" not in json.loads(raw)["result"]):
             raise ValueError("invalid calibration QUESTION result")
-        samples.append(Sample("QUESTION", len(request.prompt), usage.input_tokens, usage.response_ms))
+        kind = "STRUCTURED_QUESTION" if request.structured_output else "QUESTION"
+        samples.append(Sample(kind, len(request.prompt), usage.input_tokens, usage.response_ms))
         question_span = max(question_span, usage.input_tokens + usage.output_tokens)
 
     # Store only the largest span observed to succeed, not 8192 as a claimed
@@ -88,10 +91,15 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = f"llama-profile-v14-will:{THINK_DEV_TOKENS}:{configuration.settings_sha256}"
+    signature = (f"llama-profile-v17-structured-question-knowledge-purpose:{THINK_DEV_TOKENS}:"
+                 f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
+                 f"{configuration.settings_sha256}")
     configuration = replace(configuration, settings_sha256=sha256(signature.encode()).hexdigest())
 
     async def identify(_):
         return configuration
 
-    return ProfilePreparation(ProfileStore(directory), identify, measure_llama_profile, force, require_question=True)
+    return ProfilePreparation(
+        ProfileStore(directory), identify, measure_llama_profile, force,
+        require_question=True, require_structured_question=True,
+    )

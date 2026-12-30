@@ -455,6 +455,7 @@ class Perception:
             and (focus is None or (
                 frame.percepts and not frame.speech and frame.damage is None
                 and frame.body_change is None
+                and all(row.born_seq >= max(1, self.body_since) for row in focus.entities)
                 and (focus.witness is None or frame.native_probe == f"{focus.witness[:-7]}:after:0")
             )),
             "invalid scoped LOOK observation",

@@ -27,7 +27,7 @@ from .plugins import (
 )
 from .runtime import start
 from .state import nonempty, require
-from .storage import create, exclusive, prepare_world_classification
+from .storage import create, exclusive, import_external_knowledge, prepare_world_classification
 
 
 @dataclass(frozen=True)
@@ -375,7 +375,7 @@ def main():
         "command",
         choices=(
             "create", "start", "restore", "console", "console-password", "console-revoke-all",
-            "prepare-world-classification",
+            "prepare-world-classification", "knowledge-import",
         ),
         default="start",
         nargs="?",
@@ -390,8 +390,11 @@ def main():
     parser.add_argument("--local-console-http", action="store_true")
     parser.add_argument("--paper-directory", type=Path)
     parser.add_argument("--dev-prompts", action="store_true")
+    parser.add_argument("--knowledge-file", type=Path)
     args = parser.parse_args()
     try:
+        require((args.command == "knowledge-import") == (args.knowledge_file is not None),
+                "knowledge-import requires --knowledge-file")
         creating = args.command == "create"
         has_restore = bool(args.backup_from or args.resume_restore or args.rollback_restore)
         require(has_restore == (args.command == "restore"), "restore requires an explicit mode")
@@ -425,6 +428,16 @@ def main():
             else:
                 sessions.revoke_all()
             print(json.dumps(dict(status="REVOKED_ALL")))
+            return 0
+        if args.command == "knowledge-import":
+            directory = tomllib.loads(args.config.read_text(encoding="utf-8")).get("directory")
+            require(nonempty(directory), "directory required")
+            root = (args.config.parent / directory).resolve()
+            with args.knowledge_file.open("rb") as stream:
+                raw = stream.read(512 * 1024 + 1)
+            require(len(raw) <= 512 * 1024, "knowledge import too large")
+            ids = import_external_knowledge(root, json.loads(raw))
+            print(json.dumps(dict(status="KNOWLEDGE_IMPORTED", ids=ids)))
             return 0
         launch_options = {}
         root, soul, texts, interval, world, backup_options, backend, targets, profile = config(

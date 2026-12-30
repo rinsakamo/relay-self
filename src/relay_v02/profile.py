@@ -88,7 +88,7 @@ class Sample:
     response_ms: float
 
     def __post_init__(self):
-        require(self.kind in ("SELECT", "THINK", "QUESTION"), "invalid sample kind")
+        require(self.kind in ("SELECT", "THINK", "QUESTION", "STRUCTURED_QUESTION"), "invalid sample kind")
         for count in (self.input_chars, self.input_tokens):
             require(type(count) is int and count > 0, "invalid sample input count")
         require(
@@ -125,11 +125,15 @@ class Measurements:
         require(
             isinstance(self.samples, tuple)
             and all(isinstance(s, Sample) for s in self.samples)
-            and {s.kind for s in self.samples} in ({"SELECT", "THINK"}, {"SELECT", "THINK", "QUESTION"})
-            and all(s.input_tokens <= self.stable_context_tokens for s in self.samples if s.kind != "QUESTION"),
+            and {s.kind for s in self.samples} in (
+                {"SELECT", "THINK"}, {"SELECT", "THINK", "QUESTION"},
+                {"SELECT", "THINK", "QUESTION", "STRUCTURED_QUESTION"},
+            )
+            and all(s.input_tokens <= self.stable_context_tokens for s in self.samples
+                    if s.kind in ("SELECT", "THINK")),
             "invalid calibration samples",
         )
-        questions = [s for s in self.samples if s.kind == "QUESTION"]
+        questions = [s for s in self.samples if s.kind in ("QUESTION", "STRUCTURED_QUESTION")]
         require(
             (not questions and self.question_context_tokens is None) or
             (bool(questions) and type(self.question_context_tokens) is int and self.question_context_tokens > 0
@@ -218,15 +222,22 @@ class ProfilePreparation:
     measure: Callable[[Backend, ProfileConfiguration], Awaitable[Measurements]]
     force: bool = False
     require_question: bool = False
+    require_structured_question: bool = False
 
     async def prepare(self, backend: Backend) -> Measurements:
         configuration = await self.identify(backend)
+        def complete(measurements):
+            return (
+                (not self.require_question or measurements.question_context_tokens is not None)
+                and (not self.require_structured_question
+                     or any(s.kind == "STRUCTURED_QUESTION" for s in measurements.samples))
+            )
         if not self.force:
             cached = await joined_io(self.store.load, configuration)
-            if cached is not None and (not self.require_question or cached.question_context_tokens is not None):
+            if cached is not None and complete(cached):
                 return cached
         measurements = await self.measure(backend, configuration)
-        require(not self.require_question or measurements.question_context_tokens is not None,
+        require(complete(measurements),
                 "missing QUESTION calibration measurements")
         await joined_io(self.store.save, configuration, measurements)
         return measurements

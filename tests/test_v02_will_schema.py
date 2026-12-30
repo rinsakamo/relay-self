@@ -289,10 +289,13 @@ def test_review_cannot_acknowledge_unpresented_will(tmp_path):
                                             (rows[1]["plan_id"], 0, "NEW_WILL_EVIDENCE", 3))
 
 
-def test_mock_runtime_forms_one_will_without_action(tmp_path):
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_mock_runtime_forms_one_will_without_action(tmp_path, calibrated):
     import asyncio
 
+    from relay_v02.budget import BudgetTargets
     from relay_v02.plugins import MockBackend, MockInference
+    from relay_v02.profile import Measurements, Sample
     from relay_v02.storage import create
     from test_v02_a2 import until
     from test_v02_b1_stop import events, started
@@ -315,7 +318,7 @@ def test_mock_runtime_forms_one_will_without_action(tmp_path):
                 if not admit():
                     return ""
                 assert request.will_enabled
-                self.will_requests.append(request)
+                self.will_requests.append((request, max_tokens))
                 return wire("自分の未来を広げたい")
             return MockInference(asyncio.create_task(think()))
 
@@ -325,6 +328,14 @@ def test_mock_runtime_forms_one_will_without_action(tmp_path):
         body, model = Body((), health=20, hunger=20), Model()
         stop, task, session = await started(root, model, body)
         try:
+            if calibrated:
+                session.execution.cognition.configure_budgets(BudgetTargets(5, 12, 256).resolve(
+                    Measurements(8192, ("A", "B"), (
+                        Sample("SELECT", 4096, 700, 1000), Sample("THINK", 4096, 800, 1000),
+                        Sample("QUESTION", 4096, 900, 2000),
+                        Sample("STRUCTURED_QUESTION", 2048, 800, 15000),
+                    ), 8192),
+                ))
             for hunger in (10, 20, 10, 20):
                 body.hunger = hunger
                 await session.perception.wait_through(body.publish())
@@ -333,6 +344,12 @@ def test_mock_runtime_forms_one_will_without_action(tmp_path):
             assert cap.long_goals.view()[0]["purpose"] == "自分の未来を広げたい"
             await until(lambda: any(row["skill_id"] == "QUESTION" for row in events(session, "RUN_ENDED")))
             assert len(model.will_requests) == 1
+            (request, reserved), = model.will_requests
+            assert request.structured_output and reserved == 512
+            assert session.execution.cognition.latest_think["budget"] == {
+                "max_input_chars": 2048 if calibrated else 4096,
+                "max_inference_time": 20, "max_output_tokens": 512,
+            }
             assert cap.long_goals.view()[0]["state"] == "PURPOSE_ONLY"
             await unchanged(session, body)
             assert len(model.will_requests) == 1

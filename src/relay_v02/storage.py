@@ -140,6 +140,16 @@ def prepare_world_classification(root, world):
             return db.prepare_world_classification(world)
 
 
+def import_external_knowledge(root, rows):
+    """Offline operator import; preserve Self, Soul and existing Save Points."""
+    with exclusive(root):
+        state = restore(root)
+        with memory(root, state.self_id) as db:
+            ids = db.import_external_knowledge(rows)
+            db.commit()
+            return ids
+
+
 def restore(root):
     meta = read_json(root / "self.json")
     require(

@@ -894,6 +894,11 @@ class MineflayerObservation(MineflayerMessage):
         if any(entity.born_seq is not None and entity.born_seq > self.seq
                for entity in self.snapshot.nearby_entities):
             raise MineflayerAdapterProtocolError("future entity birth")
+        if self.snapshot.actor is not None and any(
+            entity.born_seq is not None and 0 < entity.born_seq < self.snapshot.actor.spawn_seq
+            for entity in self.snapshot.nearby_entities
+        ):
+            raise MineflayerAdapterProtocolError("entity birth outside current body")
         gather = self.snapshot.gather
         if gather is not None and (
             not isinstance(gather, GatherObservation)
@@ -941,7 +946,8 @@ class MineflayerObservation(MineflayerMessage):
             )
             if (
                 actor is None or actor.spawn_seq > self.seq or self.snapshot.health <= 0
-                or not self.snapshot.nearby_ready or self.snapshot.nearby_entities_coverage.truncated
+                # LOOK is positive-only and has a separate current pose witness.
+                # Incomplete nearby coverage does not make a read a physical grant.
                 or self.kind in ("death", "respawn", "forcedMove")
                 or not valid_look_view(focus, self.seq)
                 or any(cell.key[:2] != focus.scope for cell in cells)
@@ -949,7 +955,7 @@ class MineflayerObservation(MineflayerMessage):
                     and self.snapshot.observed_objects.scope != focus.scope)
                 or repeated_surface or repeated_terrain
                 or any(row.entity_id in nearby or row.entity_id == actor.entity_id
-                       for row in focus.entities)
+                       or row.born_seq < actor.spawn_seq for row in focus.entities)
                 or (focus.witness is not None and (
                     self.kind != "probe" or self.request_id != f"{focus.witness[:-7]}:after:0"
                 ))
