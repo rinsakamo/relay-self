@@ -25,7 +25,8 @@ def test_cli_observed_profile_sends_full_question_reservation(tmp_path, monkeypa
     write_config(cfg, "select_seconds = 5\nthink_seconds = 12\nthink_output_tokens = 256\n")
     measure = AsyncMock(return_value=Measurements(
         8192, ("A", "B"), (Sample("SELECT", 4096, 500, 100), Sample("THINK", 2048, 1000, 1000),
-                          Sample("QUESTION", 4096, 1000, 1000)), 8192,
+                          Sample("QUESTION", 4096, 1000, 1000),
+                          Sample("STRUCTURED_QUESTION", 2048, 1100, 12500)), 8192,
     ))
     backend = QuestionBackend(completion_tokens=200)
     world = SurvivalWorld(health=20, bread=0, apple=0, hunger=12)
@@ -73,6 +74,9 @@ def test_cli_observed_profile_sends_full_question_reservation(tmp_path, monkeypa
     budget = json.loads(capsys.readouterr().out.splitlines()[0])["cognition_budgets"]
     assert budget["select"] == {"max_input_chars": 4096, "max_inference_time": 5, "max_output_tokens": 1}
     assert budget["question"] == observations["budget"]
+    assert budget["structured_question"] == {
+        "max_input_chars": 2048, "max_inference_time": 20, "max_output_tokens": 512,
+    }
     assert budget["think"]["max_input_chars"] == 2048
     assert llama_backend.CONTEXT == 8192
 

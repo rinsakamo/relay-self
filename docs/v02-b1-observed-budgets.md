@@ -25,6 +25,30 @@ instead of falling back. The Launcher ACTIVE JSON includes the effective
 previous DEV behavior, even with Profile caching enabled. Changing targets
 does not require remeasuring a matching Profile.
 
+## Typed Will output reservation
+
+Ordinary QUESTION retains its 256-token/12–20-second depth policy and the
+existing operator-derived THINK ceiling. A QUESTION whose actually presented
+typed contract includes Will creation or revision may have to express a
+purpose, reason, condition sequence and optional hypotheses in one strict
+JSON result. It has a separate provisional DEV reservation of 512 generated
+tokens and 20 seconds, not a change to normal THINK_REPLY or to the
+1/2/3 hypothesis depth presets. This distinct bound is not the operator's
+ordinary `think_output_tokens`/`think_seconds` target.
+
+Profile v16 (combined external knowledge and structured QUESTION) explicitly
+probes both contracts with their respective output limits, including one
+representative structured review with knowledge. The physical successful QUESTION span is shared, but ordinary and
+structured sample latencies and character cutoffs are derived independently.
+Lack of qualifying structured evidence fails resolution; neither earlier
+v15 profile key may be reused, and no time or token extrapolation is made.
+The actual typed compiled request determines the reservation. If optional
+Will references change its contract, fit to the matching measured ceiling
+before dispatch; any predispatch compact retry stays within the original
+deadline. A truncated or invalid result remains rejected without automatic
+generation retry. Actual timing and adequate representative prompt coverage
+must still be tested on the intended model.
+
 DREAM has no dispatch or budget here. Adapter templated capacity checks,
 one-token generated SELECT, and stop confirmation are unchanged; Slot wait
 and Context compilation are not part of the inference deadline. For this

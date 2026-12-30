@@ -147,21 +147,22 @@ def test_adapter_uses_only_distinct_positive_current_registry_evidence():
             entity(17, "not a type", "mob"),
             entity(18, "wolf", None),
         ),
-        nearby_entities_coverage=SimpleNamespace(truncated=False, max_distance=16),
+        nearby_entities_coverage=SimpleNamespace(truncated=False, max_distance=16, candidate_count=8),
     )
     assert _observed_entity_kinds(snapshot, tuple(_location(snapshot))) == ("pig", "fox")
     good = snapshot.nearby_entities
     mutations = (
-        ("actor", None),
-        ("nearby_ready", False),
-        ("nearby_entities", (*good, entity(10, "cat", "mob"))),
-        ("nearby_entities", (*good, entity(11, "cat", "mob"))),
-        ("nearby_entities", (*good, entity(98, "cat", "mob", x=17))),
-        ("nearby_entities_coverage", SimpleNamespace(truncated=True, max_distance=16)),
+        ("actor", None, ()),
+        ("nearby_ready", False, ("pig", "fox")),
+        ("nearby_entities", (*good, entity(10, "cat", "mob")), ("pig", "fox")),
+        ("nearby_entities", (*good, entity(11, "cat", "mob")), ("pig", "fox")),
+        ("nearby_entities", (*good, entity(98, "cat", "mob", x=17)), ("pig", "fox")),
+        ("nearby_entities_coverage", SimpleNamespace(truncated=True, max_distance=16, candidate_count=9),
+         ("pig", "fox")),
     )
-    for field, value in mutations:
+    for field, value, expected in mutations:
         candidate = SimpleNamespace(**(vars(snapshot) | {field: value}))
-        assert _observed_entity_kinds(candidate, tuple(_location(candidate))) == ()
+        assert _observed_entity_kinds(candidate, tuple(_location(candidate))) == expected
 
 
 @pytest.mark.parametrize(

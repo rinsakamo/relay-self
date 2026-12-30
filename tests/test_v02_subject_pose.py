@@ -24,7 +24,10 @@ def test_exact_snapshot_pose_preserves_subcell_position_and_current_world_identi
     ))
     assert _subject_pose(r, _nearby_subjects(r)) == (ORIGIN, SCOPE)
     r = replace(r, snapshot=replace(r.snapshot, nearby_ready=False))
-    assert _subject_pose(r, _nearby_subjects(r)) == (None, None)
+    assert _subject_pose(r, _nearby_subjects(r)) == (ORIGIN, SCOPE)
+    assert _nearby_subjects(r) == ((), False, 16)
+    foreign = replace(r, snapshot=replace(r.snapshot, actor=None, observed_objects=None))
+    assert _subject_pose(foreign, _nearby_subjects(foreign)) == (None, None)
 
 
 def test_missing_or_conflicting_snapshot_scope_is_not_motion_observation():

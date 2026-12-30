@@ -269,6 +269,8 @@ async def start(
         session_id = str(uuid4())
         perception = Perception(state.self_id, session_id)
         with memory(root, state.self_id) as db:
+            # Unversioned or unrelated adapters get no external game guidance.
+            db.knowledge_domain = getattr(world, "knowledge_domain", None)
             async with AsyncExitStack() as stack:
                 stack.callback(state.continuity.subscribe(db.accept))
                 if trace.active():

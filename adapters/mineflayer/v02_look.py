@@ -1,4 +1,4 @@
-"""Bind one focused Perception sample to the existing isolated LOOK request."""
+"""Bind a positive-only focused read independently of complete nearby coverage."""
 
 from dataclasses import asdict
 
@@ -13,8 +13,7 @@ def look_binding(row, target):
     snapshot = row.snapshot
     view = snapshot.look_focus
     if (
-        snapshot.actor is None or not snapshot.nearby_ready
-        or snapshot.nearby_entities_coverage.truncated or snapshot.health <= 0
+        snapshot.actor is None or snapshot.health <= 0
         or view is None or target not in view.targets
         or view.witness is not None and (not view.directional or target == view.target)
     ):
@@ -33,8 +32,7 @@ def look_evidence(target, before, after):
         before.session_id != after.session_id or before.seq >= after.seq or after.kind != "probe"
         or before.request_id is None or after.request_id != f"{before.request_id[:-7]}:after:0"
         or actor != snapshot.actor or position != snapshot.position
-        or snapshot.health <= 0 or not snapshot.nearby_ready
-        or snapshot.nearby_entities_coverage.truncated
+        or snapshot.health <= 0
         or not look_correlated(target, before.snapshot.look_focus, view, before.request_id)
     ):
         return None

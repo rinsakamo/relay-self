@@ -745,7 +745,14 @@ test('generic packet causation is distinct from melee candidacy and requires a p
   publish([arrow])
   damage(8,9)
   publish([skeleton],false)
-  damage(8,9)
+  damage(8,9,skeleton) // Positive subject survives partial neighborhood coverage.
+  const partial = { readiness: { nearby: false },
+    nearby_entities: [{id: skeleton.id, name: skeleton.name, type: skeleton.type, born_seq: 0}] }
+  assert.equal(observedDamageSubjects(bot, partial, seq, actor, gate.serverBirth).size, 0)
+  partial.nearby_entities[0].born_seq = gate.serverBirth(skeleton)
+  assert.equal(observedDamageSubjects(bot, partial, seq, entityBinding({...bot.entity}, actor.since), gate.serverBirth).size, 0)
+  assert.equal(observedDamageSubjects(bot, {...partial, actor: {entity_id: actor.id, spawn_seq: seq+1}},
+    seq, actor, gate.serverBirth).size, 0)
   publish([skeleton])
   // Same numeric ID and UUID reused: prior published birth is not authority.
   skeleton=spawn(7,'skeleton')
@@ -757,4 +764,101 @@ test('generic packet causation is distinct from melee candidacy and requires a p
   damage(8,8,skeleton)
   bot.emit('death')
   assert.equal(gate.serverBirth(skeleton),undefined)
+})
+
+test('positive positional recovery of a retained unbound entity never mints a new incarnation', () => {
+  const bot = fixture()
+  bot.version = '1.21.8'
+  bot._client.write = () => assert.fail('CPU positional observation cannot write')
+  require('mineflayer/lib/plugins/entities')(bot)
+  bot.health = 20
+  bot.food = 20
+  bot.foodSaturation = 5
+  bot.inventory = { items: () => [] }
+  const diagnostics = [], changes = []
+  let seq = 1
+  const gate = attachRestoreInventoryGate(bot, () => {}, undefined, undefined, () => seq,
+    undefined, row => diagnostics.push(row), () => changes.push(snapshotFromBot(bot, undefined, gate)))
+  bot.emit('inject_allowed')
+  bot._client.emit('login', { entityId: 1 })
+  bot.entity.position.set(0, 64, 0)
+  gate.admitBody(seq)
+  const spawn = (id, x) => bot._client.emit('spawn_entity', {
+    entityId: id, objectUUID: other, type: bot.registry.entitiesByName.zombie.internalId,
+    x, y: 64, z: 0, yaw: 0, pitch: 0
+  })
+  const sync = (id, x) => bot._client.emit('sync_entity_position', {
+    entityId: id, x, y: 64, z: 0, dx: 0, dy: 0, dz: 0, yaw: 0, pitch: 0
+  })
+  const snapshot = () => snapshotFromBot(bot, undefined, gate)
+  spawn(7, 40)
+  assert.equal(changes.length, 0, 'far already bound birth has no local generation to republish')
+  const previous = bot.entities[7]
+  assert.equal(gate.serverBirth(previous), 1)
+  assert.equal(snapshot().readiness.nearby, true)
+  bot.emit('death')
+  bot.emit('respawn')
+  seq = 100
+  gate.admitBody(seq)
+  assert.equal(gate.currentEntity(previous), false)
+  assert.equal(gate.positionCurrent(previous), false)
+  assert.equal(gate.serverBirth(previous), undefined)
+  assert.equal(snapshot().readiness.nearby, false)
+  const count = diagnostics.length
+  for (let i = 0; i < 100; i++) snapshot()
+  assert.equal(diagnostics.length, count, 'unchanged observation gap does not spray diagnostics')
+  bot._client.emit('rel_entity_move', { entityId: 7, dX: 4096, dY: 0, dZ: 0, onGround: false })
+  assert.equal(gate.positionCurrent(previous), false)
+  assert.equal(snapshot().readiness.nearby, false)
+  assert.equal(changes.length, 0, 'delta cannot mint fresh geometry')
+  sync(7, 40)
+  assert.equal(changes.length, 1)
+  assert.equal(changes.at(-1).readiness.nearby, true)
+  for (let i = 0; i < 100; i++) sync(7, 40)
+  assert.equal(changes.length, 1, 'unchanged server position cannot spray cognition wakes')
+  assert.equal(gate.positionCurrent(previous), true)
+  assert.equal(snapshot().readiness.nearby, true)
+  assert.equal(gate.currentEntity(previous), false)
+  assert.equal(gate.serverBirth(previous), undefined)
+  assert.deepEqual(snapshot().nearby_entities, [])
+  previous.position.x = 39
+  assert.equal(gate.positionCurrent(previous), false)
+  assert.equal(snapshot().readiness.nearby, false)
+  sync(7, 40)
+  assert.equal(gate.positionCurrent(previous), true)
+  sync(7, 17)
+  assert.equal(changes.length, 2, 'sync after lost witness reopens once, outside change does not')
+  bot._client.emit('rel_entity_move', { entityId: 7, dX: -8192, dY: 0, dZ: 0, onGround: false })
+  assert.equal(changes.length, 3, 'fresh-bound relative step crosses local relevance boundary')
+  assert.equal(changes.at(-1).readiness.nearby, false)
+  bot._client.emit('entity_teleport', { entityId: 7, x: 3, y: 64, z: 0, yaw: 0, pitch: 0 })
+  assert.equal(changes.length, 3)
+  assert.equal(snapshot().readiness.nearby, false)
+  assert.deepEqual(snapshot().nearby_entities.map(r => [r.id, r.name, r.type, r.born_seq]), [[7, null, null, 0]])
+  sync(7, 40)
+  assert.equal(snapshot().readiness.nearby, true)
+  // The same raw object may survive a World handoff, without its coordinates.
+  bot.world = {}
+  assert.equal(gate.positionCurrent(previous), false)
+  assert.equal(snapshot().readiness.nearby, false)
+  sync(7, 40)
+  assert.equal(snapshot().readiness.nearby, true)
+  bot.entities = { ...bot.entities }
+  assert.equal(gate.positionCurrent(previous), false)
+  assert.equal(snapshot().readiness.nearby, false)
+  sync(7, 40)
+  assert.equal(snapshot().readiness.nearby, true)
+  seq++
+  const beforeSpawn = changes.length
+  spawn(7, 3)
+  assert.equal(changes.length, beforeSpawn + 1)
+  assert.deepEqual(changes.at(-1).nearby_entities.map(r => [r.id, r.born_seq]), [[7, 101]])
+  assert.equal(snapshot().readiness.nearby, true)
+  assert.deepEqual(snapshot().nearby_entities.map(r => [r.id, r.born_seq]), [[7, 101]])
+  assert.deepEqual(diagnostics.at(-1).reasons, { registry: 0, position_unknown: 0,
+    local_unbound: 0, local_identity: 0, outside_unbound: 0, truncated: 0 })
+  bot._client.emit('start_configuration')
+  assert.equal(gate.currentEntity(bot.entities[7]), false)
+  assert.equal(gate.positionCurrent(bot.entities[7]), false)
+  assert.equal(snapshot().readiness.nearby, false)
 })

@@ -316,7 +316,7 @@ OPTIONAL = {
 def operation_ready(operation, hand, nearby):
     """Availability only: a binding, authorization and dispatch checks are still required."""
     return (operation not in ("EAT", "ATTACK", "CRAFT", "PLACE", "DIG", "ACQUIRE", "SLEEP", "DROP", "USE", "UNUSE", *AGRO_OPERATIONS) or hand is True) and (
-        operation not in ("MOVE", "SWIM", "REST", "ATTACK", "PLACE", "DIG", "ACQUIRE", "SLEEP", "DROP", "LOOK", *AGRO_OPERATIONS, *MENU_OPERATIONS) or nearby is True
+        operation not in ("MOVE", "SWIM", "REST", "ATTACK", "PLACE", "DIG", "ACQUIRE", "SLEEP", "DROP", *AGRO_OPERATIONS, *MENU_OPERATIONS) or nearby is True
     )
 
 

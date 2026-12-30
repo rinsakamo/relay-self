@@ -129,12 +129,12 @@ def test_projection_requires_another_native_player_not_a_name_or_foreign_sample(
         (with_entities(s, (replace(player, name="item", entity_type="other"),)), False),
 
         (with_entities(s, (entity(s, None),)), None),
-        (with_entities(s, (player,), ready=False), None),
+        (with_entities(s, (player,), ready=False), True),
         (with_entities(s, (player, player)), None),
         (with_entities(s, (entity(s, "player", id_=10),)), None),
         (with_entities(s, (entity(s, "player", offset=17),)), None),
         (with_entities(s, (entity(s, "player", distance=17),)), None),
-        (with_entities(s, many, truncated=True), None),
+        (with_entities(s, many, truncated=True), True),
         (with_entities(replace(s, actor=None), (player,)), None),
     ):
         assert v02_live._observed_player_presence(view, tuple(v02_live._location(view))) is expected

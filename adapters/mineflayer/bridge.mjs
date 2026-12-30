@@ -137,7 +137,7 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
     } else if (kind === 'surroundings') return
     if (look) {
       const ready = kind !== 'respawn' && kind !== 'forcedMove' && kind !== 'death' &&
-        lookAvailable(snapshot)
+        lookAvailable()
       const view = kind === 'probe' ? look.read(requestId, seq, ready, sight?.frontSurface) : ready ? look.view() : null
       if (view) snapshot.look_focus = view
     }
@@ -289,10 +289,11 @@ const environment = environmentObserver(bot, columns, RaycastIterator, false, Bo
 const look = config.look ? nativeLook(bot, columns,
   entity => freshInventory.serverIncarnation(entity), environment.focus, true) : null
 
-function lookAvailable (snapshot) {
+// A LOOK is a bounded logical read, never a clearance or movement grant.
+// nativeLook captures its own live pose, loaded cells and released controls.
+function lookAvailable () {
   return spawned && pulseReady && !closing && !ended && bot.health > 0 &&
-    freshInventory.currentSelf() && !movePulse.active() && !sleep?.blocksEffects() &&
-    snapshot.readiness.nearby && !snapshot.nearby_entities_coverage.truncated
+    freshInventory.currentSelf() && !movePulse.active() && !sleep?.blocksEffects()
 }
 const bed = config.life_view ? observeBed(bot, columns) : null
 const homeProbe = config.life_view === 'paper_home_return_v1' ? registeredPadProbe(bot, columns) : null
@@ -360,6 +361,11 @@ const freshInventory = attachRestoreInventoryGate(bot, returning => {
   // In particular a stationary submerged body must see its changing oxygen.
   if (spawned && pulseReady && !closing && !ended && !parentGone && bot.health > 0 &&
       freshInventory.currentSelf()) emitObservation('health')
+}, row => process.stderr.write(JSON.stringify({ kind: 'nearby_coverage', seq, ...row }) + '\n'), () => {
+  // Event-driven requalification after a freshly applied Native observation.
+  // Never rearm from a time delay or from the old body's operation authority.
+  if (spawned && pulseReady && !closing && !ended && !parentGone && bot.health > 0 &&
+      freshInventory.currentSelf()) emitObservation('entities')
 })
 
 const gather = config.gather && gatherObserver(bot, columns, environment, freshInventory, () =>
@@ -821,9 +827,8 @@ async function handleEffect (command) {
     }
     if (command.effect === LOOK_EFFECT) {
       const bound = witness
-      const snapshot = snapshotFromBot(bot, undefined, freshInventory)
       if (!look) throw new Error('look_unavailable')
-      look.arm(bound, () => witness === bound && lookAvailable(snapshot), markDispatched, command.direction)
+      look.arm(bound, () => witness === bound && lookAvailable(), markDispatched, command.direction)
       // A pending correlated sample is read-only (consumed by the next
       // probe, or cleared by a forced move). No physical writer remains.
       markAuthorityReleased()

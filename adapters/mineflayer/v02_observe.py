@@ -97,6 +97,11 @@ class MineflayerObservationBody:
         self._closed = False
         self.restart_safe = True  # No native attachment has been attempted.
 
+    @property
+    def knowledge_domain(self):
+        # A versioned game domain is not a server, dimension or position identity.
+        return f"minecraft:{self.config.version}" if self.config.version else None
+
     async def connect(self, self_id: str, session_id: str) -> frozenset[str]:
         if self._closed or self._identity is not None:
             raise RuntimeError("use a new observation body for a new Runtime session")

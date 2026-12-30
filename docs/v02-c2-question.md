@@ -40,7 +40,10 @@ always binds the same target as low. Physical options and DEFER still compete.
 For this DEV policy the thresholds are 0.5 (mid) and 0.8 (high), with
 low/mid/high ceilings of 256/256/256 generated tokens and 12/12/20 seconds,
 further clamped by the existing Session ceilings, with unchanged 1/2/3
-hypothesis limits. The unconfigured QUESTION/IMAGINE uses 256 output tokens
+hypothesis limits. A typed Will creation/review uses a separate 512-token,
+20-second structured reservation, with the same hypothesis limits and
+separate observed timing bounds (see [B1 budget](v02-b1-observed-budgets.md)).
+The unconfigured ordinary QUESTION/IMAGINE uses 256 output tokens
 and 12 seconds; SELECT, REPLY and DREAM retain their previous logical
 inference deadlines. The completion transport's read timeout allows a
 terminal response through the highest QUESTION deadline and stop grace.
@@ -63,3 +66,73 @@ lifecycle, SQLite and save/reload with a simulated HTTP responder. They
 do not establish Gemma output quality, a changed choice, or hardware/World
 qualification. [Short DREAM](v02-c2-dream.md) is a separate C2 slice.
 L2 retrieval and later evidence-based revision of questions remain separate work.
+
+## Attributed external knowledge (C2)
+
+The operator may teach an existing, **stopped** Self by importing a JSON
+array through the ordinary local launcher:
+
+```sh
+relay knowledge-import --config relay.toml --knowledge-file guide.json
+```
+
+Example `guide.json` (the source is a player-accessible recipe, not hidden
+server observations):
+
+```json
+[
+  {
+    "source": "PlayerGuide",
+    "origin": "Recipe shown by the player",
+    "domain": "minecraft:1.21.8",
+    "topic": "material",
+    "subjects": ["oak_log", "oak_planks"],
+    "text": "One oak log can be made into four oak planks.",
+    "condition": "Check the currently offered one-craft recipe and held stock."
+  }
+]
+```
+
+`source` is `Oracle` or `PlayerGuide`, `origin` is optional attributable
+context, and `domain` is the explicitly versioned adapter domain. `topic`
+and `subjects` are short typed relevance labels, not search-language queries.
+Optional `level` limits a general claim to a dimension; this does not identify
+an individual World. A genuinely local claim must use an exact current
+`scope`: `[Self ID, session ID, body epoch, level, native epoch]`. Such a
+claim is not available in a new incarnation. Omit `scope` for portable,
+conditional game teaching. Imports are explicit, bounded and deduplicated,
+exclusive to the Self, and do not change its Soul, save slots or experiences.
+
+Only a full QUESTION (including Will formation/review) may request at most
+ two relevant rows from the indexed Memory. Creation of a Goal, L1 SELECT,
+Perception, admission estimates, compact retries, REPLY and DREAM perform no
+external retrieval. Current observations/qualified option aliases take
+precedence. A broad purpose may look by topic if no current specific subject
+matches. External claims are distinct data, never authority or evidence of
+what happened. They can help L2 decide whether to REFLECT, TEST or propose a
+currently available Goal condition or own future purpose. They cannot supply
+new aliases, directly change Understanding, or fabricate EXPERIENCE.
+
+If the operator knows an exact typed one-craft yield, an optional
+`prediction` may specify `operation` (`CRAFT` or `TABLE_CRAFT`), `subject`
+(output), `predicate` (`ACTION_INVENTORY_DELTA`), `before`, `expected_delta`
+and the existing *semantic* `recipe_id` (for example `craft:oak_planks`, not an
+execution grant or a menu/session token). A claim without known identity can
+still be taught as prose. Only an actually presented claim and a subsequently
+qualified matching independent Action observation can record one historical
+supporting/refuting check. Recipe variants, quantities/transfer roles, absent
+or foreign measurements and other bodies/contexts must not be conflated.
+The prose remains an attributed unverified claim; the measured result is a
+separate existing Execution KNOWLEDGE record, retaining its own provenance.
+Subsequent normal experience and DREAM use the existing factual paths. A
+single test does not establish a universal recipe, causal theory, or a new
+capability. No live model is required to import knowledge.
+
+The optional QUESTION input changes the formal measurement set: the profile
+key is now v16, with the previous thirteen probes plus one synthetic external
+knowledge QUESTION and the new separate structured Will reservation. The
+longer structured review sample also contains two attributed synthetic
+knowledge hints, so its measured input allowance can represent actual
+knowledge-assisted Will reasoning. The four
+ordinary QUESTION probes reserve 256 tokens and the two structured probes
+512 tokens. Neither previous v15 profile is compatible.

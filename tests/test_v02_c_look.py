@@ -99,7 +99,7 @@ class LookChild(ScriptedChild):
         payload.update(session_id=msg.session_id, seq=msg.seq, kind=msg.kind)
         snap = payload["snapshot"]
         snap.update(actor=dict(entity_id=10, spawn_seq=self.spawn_seq),
-                    readiness=dict(hand=True, nearby=True))
+                    readiness=dict(hand=True, nearby=self.mode_result != "partial"))
         if msg.request_id is not None:
             payload["request_id"] = msg.request_id
         if msg.kind == "forcedMove":
@@ -161,7 +161,7 @@ class Defer(MockBackend):
         return next(key for key, row in options.items() if row == "DEFER")
 
 
-@pytest.mark.parametrize("mode", ("passed", "empty", "wall", "wall-only", "terrain",
+@pytest.mark.parametrize("mode", ("passed", "partial", "empty", "wall", "wall-only", "terrain",
                                   "terrain-only", "ack-only", "other-epoch", "other-heading",
                                   "moved", "stopping", "defer"))
 def test_live_look_is_selectable_once_and_ack_never_proves_sight(tmp_path, monkeypatch, mode):
@@ -194,12 +194,12 @@ def test_live_look_is_selectable_once_and_ack_never_proves_sight(tmp_path, monke
             result, = events(session, "RUN_ENDED")
             op, _, state, proof = records(journal)[0]
             assert op == "LOOK" and child.sent == ["look_at_observed"] and len(child.readers) == 1
-            if mode in ("passed", "empty", "wall", "wall-only", "terrain", "terrain-only"):
+            if mode in ("passed", "partial", "empty", "wall", "wall-only", "terrain", "terrain-only"):
                 assert (result["reason"], result["outcome"], state) == (LOOK_REASON, "SUCCESS", "OBSERVED")
                 facts = json.loads(proof)["facts"]
                 assert journal.ready() and facts["scope"] == "POSITIVE_ONLY"
                 assert [row["kind"] for row in facts["entities"]] == (
-                    ["sheep"] if mode in ("passed", "wall", "terrain") else []
+                    ["sheep"] if mode in ("passed", "partial", "wall", "terrain") else []
                 )
                 if mode in ("wall", "wall-only"):
                     assert facts["front_surface"] == dict(block="stone", x=1, y=65, z=-1, distance=2)
@@ -207,6 +207,12 @@ def test_live_look_is_selectable_once_and_ack_never_proves_sight(tmp_path, monke
                     assert "front_surface" not in facts
                 assert child.samples == 1 and len([p for p in child.probes if ":after:" in p]) == 1
                 frame = session.perception.body_frame
+                if mode == "partial":
+                    # Successful LOOK is only a positive read. It confers no
+                    # nearby completeness, MOVE, DIG or attack authority.
+                    assert not session.perception.confirmed("NearbyReady")
+                    assert all(not session.perception.operation_ready(op)
+                               for op in ("MOVE", "DIG", "PLACE", "ATTACK", "ACQUIRE", "SWIM"))
                 assert frame.observed_objects is None and not frame.observed_entity_kinds
                 if mode in ("terrain", "terrain-only"):
                     assert facts["terrain"] == [TERRAIN_CHEST]

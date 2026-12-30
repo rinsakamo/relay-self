@@ -1,4 +1,4 @@
-import { protectedMob } from './entity_spatial.mjs'
+import { MAX_NEARBY_ENTITY_DISTANCE, protectedMob, validRegistryPosition } from './entity_spatial.mjs'
 import { foodItems } from './food_profile.mjs'
 export function attachInventoryUpdateListenerAfterInjection (
   bot,
@@ -260,7 +260,11 @@ export function observedMobs (bot, snapshot, seq, previous = new Map()) {
 // Positive, published entity observations, not a melee-attack allowlist.
 export function observedDamageSubjects (bot, snapshot, seq, actor, serverBirth) {
   const subjects = new Map()
-  if (!actor || snapshot.readiness?.nearby !== true) return subjects
+  if (!actor || !bot.entity || !sameEntity(actor, bot.entity) ||
+      (snapshot.actor && (snapshot.actor.entity_id !== actor.id || snapshot.actor.spawn_seq !== actor.since))) return subjects
+  // An independently bound positive subject can explain observed damage even
+  // when some unrelated registry coverage is incomplete. This is not attack
+  // authority; observedMobs and all execution witness checks remain unchanged.
   for (const fact of snapshot.nearby_entities) {
     const entity = bot.entities?.[fact.id]
     const birth = fact.born_seq
@@ -488,13 +492,15 @@ function appliedAbsolutePosition (packet, position) {
 // One join/respawn barrier. A full current inventory does not imply a selected
 // hand. A fresh position does not refresh the old body's entity registry.
 export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, onLoss = () => {},
-  nextSequence = null, onOxygenChange = () => {}) {
+  nextSequence = null, onOxygenChange = () => {}, onNearbyDiagnostic = () => {}, onNearbyChange = () => {}) {
   // Pin once at the server login. Neither an old bot.entity reference nor
   // a synthetic self entitySpawn can replace this connection's own actor.
   let identity
   let pending = null
   let hand = false
   let entities = new WeakMap()
+  let positions = new WeakMap()
+  let nearbyDiagnosticKey = null
   let birthScope = new WeakMap()
   let bodyFloor = 0
   let wireSpawn = null
@@ -504,12 +510,18 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     oxygenScopeOpen = false
     oxygen = null
   }
+  function clearEntityEvidence () {
+    wireSpawn = null
+    entities = new WeakMap()
+    positions = new WeakMap()
+    nearbyDiagnosticKey = null
+    birthScope = new WeakMap()
+  }
   function clear () {
     clearOxygen()
-    wireSpawn = pending = null
+    clearEntityEvidence()
+    pending = null
     hand = false
-    entities = new WeakMap()
-    birthScope = new WeakMap()
     bodyFloor = 0
   }
   function lost () {
@@ -530,14 +542,21 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     clear()
     if (currentSelf()) pending = { returning: true }
   })
+  function localScope() {
+    return { registry: bot.entities, world: bot.world, dimension: bot.game?.dimension }
+  }
+  function currentScope(observed) {
+    return observed.registry === bot.entities && observed.world === bot.world &&
+      observed.dimension === bot.game?.dimension
+  }
   bot.on('entitySpawn', entity => {
-    const seen = { id: entity.id, uuid: entity.uuid }
+    const seen = { id: entity.id, uuid: entity.uuid, ...localScope() }
     entities.set(entity, seen)
     if (wireSpawn && wireSpawn.id === entity.id && wireSpawn.uuid === entity.uuid) wireSpawn.seen = seen
   })
   bot.on('entityGone', entity => {
     if (identity && identity.id === entity.id) lost()
-    else entities.delete(entity)
+    else { entities.delete(entity); positions.delete(entity) }
   })
 
   function bind () { return pending && currentSelf() }
@@ -587,6 +606,7 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     if (nextSequence && bot.version === '1.21.8') {
       bot._client.prependListener('spawn_entity', ({ entityId, objectUUID }) => {
         entities.delete(bot.entities?.[entityId])
+        positions.delete(bot.entities?.[entityId])
         wireSpawn = typeof objectUUID === 'string' && objectUUID.length !== 0
           ? { id: entityId, uuid: objectUUID, seq: nextSequence() }
           : null
@@ -595,15 +615,75 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     // Pinned entities.js also emits a synthetic self entitySpawn on a
     // normal health/spawn. Only a *server* spawn packet replaces the ID.
     bot._client?.on('spawn_entity', packet => {
+      const e = bot.entities?.[packet.entityId]
       const seen = wireSpawn?.seen
-      if (seen && seen === entities.get(bot.entities?.[packet.entityId])) seen.bornAt = wireSpawn.seq
+      if (seen && seen === entities.get(e)) seen.bornAt = wireSpawn.seq
+      rememberPosition(packet)
       wireSpawn = null
       if (identity && packet.entityId === identity.id) lost()
+      // The Mineflayer entitySpawn callback runs before bornAt is applied.
+      // Publish the actual generation once, after the server packet handler.
+      else if (e && seenEntity(e)?.bornAt !== undefined && relativeClass(e.position) === true) onNearbyChange()
     })
+    // An independently applied absolute position can restore geometric
+    // relevance without inventing an entity birth/identity. A relative delta
+    // alone, a synthetic callback, or cached respawn coordinates cannot.
+    function relativeClass(p) {
+      const origin = bot.entity?.position
+      if (!validRegistryPosition(origin) || !validRegistryPosition(p)) return null
+      const dx = p.x - origin.x, dy = p.y - origin.y, dz = p.z - origin.z
+      return Math.sqrt(dx * dx + dy * dy + dz * dz) <= MAX_NEARBY_ENTITY_DISTANCE
+    }
+    function recordPosition(e) {
+      const prior = positionEvidence(e)
+      const p = { x: e.position.x, y: e.position.y, z: e.position.z }
+      positions.set(e, { id: e.id, uuid: e.uuid, p, ...localScope() })
+      // This only changes the observation projection for unbound entities.
+      // The prior and new positions are compared against the same own origin.
+      if (!seenEntity(e) && (!prior || relativeClass(prior.p) !== relativeClass(p))) onNearbyChange()
+    }
+    function losePosition(e) {
+      if (positionEvidence(e)) {
+        positions.delete(e)
+        if (!seenEntity(e)) onNearbyChange()
+      }
+    }
+    function rememberPosition(packet) {
+      if (bot.version !== '1.21.8' || !currentSelf()) return
+      const e = bot.entities?.[packet.entityId]
+      if (!e || e === bot.entity || seenEntity(e) ||
+          !Number.isSafeInteger(e.id) || e.id !== packet.entityId) return
+      if (e.isValid !== false && validRegistryPosition(packet) && validRegistryPosition(e.position) &&
+          ['x', 'y', 'z'].every(k => packet[k] === e.position[k])) recordPosition(e)
+      else losePosition(e)
+    }
+    if (bot.version === '1.21.8') {
+      for (const event of ['entity_teleport', 'sync_entity_position']) {
+        bot._client?.on(event, rememberPosition)
+      }
+      for (const event of ['rel_entity_move', 'entity_move_look']) {
+        bot._client?.on(event, packet => {
+          // A delta can update a previously witnessed base, never invent one.
+          const e = bot.entities?.[packet.entityId]
+          const prior = positionEvidence(e)
+          if (!prior || !currentSelf()) return
+          if (e.isValid !== false && validRegistryPosition(e.position) &&
+              ['x', 'y', 'z'].every(k => {
+                const d = packet['d' + k.toUpperCase()]
+                return Number.isInteger(d) && d >= -32768 && d <= 32767 &&
+                  prior.p[k] + d / 4096 === e.position[k]
+              })) recordPosition(e)
+          else losePosition(e)
+        })
+      }
+    }
     bot._client?.on('entity_destroy', packet => {
       if (identity && packet.entityIds?.includes(identity.id)) lost()
     })
-    bot._client?.prependListener('start_configuration', clearOxygen)
+    bot._client?.prependListener('start_configuration', () => {
+      clearOxygen()
+      clearEntityEvidence()
+    })
     bot._client?.prependListener('respawn', clearOxygen)
     bot._client?.on('entity_metadata', observeOxygen)
     bot._client?.on('position', packet => {
@@ -628,9 +708,15 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
 
   function seenEntity (entity) {
     const seen = entities.get(entity)
-    return seen && seen.id === entity.id && seen.uuid === entity.uuid ? seen : undefined
+    return seen && seen.id === entity.id && seen.uuid === entity.uuid && currentScope(seen) &&
+      bot.entities?.[entity.id] === entity ? seen : undefined
   }
 
+  function positionEvidence(entity) {
+    const observed = positions.get(entity)
+    return observed && observed.id === entity.id && observed.uuid === entity.uuid &&
+      currentScope(observed) && bot.entities?.[entity.id] === entity ? observed : undefined
+  }
   function scopedBirth(entity) {
     const seen = seenEntity(entity)
     if (seen?.bornAt === undefined) return undefined
@@ -646,6 +732,7 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
       if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error('invalid body birth scope')
       bodyFloor = sequence
       birthScope = new WeakMap()
+      nearbyDiagnosticKey = null
     },
     ready () {
       if (!bind()) return
@@ -657,6 +744,25 @@ export function attachRestoreInventoryGate (bot, admit, refreshHand = () => {}, 
     handKnown: () => hand && currentSelf() && Number.isInteger(bot.quickBarSlot) &&
       bot.quickBarSlot >= 0 && bot.quickBarSlot < 9,
     currentEntity: entity => !!seenEntity(entity),
+    positionCurrent(entity) {
+      const observed = positionEvidence(entity)
+      if (!observed) return false
+      if (validRegistryPosition(entity.position) &&
+          ['x', 'y', 'z'].every(k => observed.p[k] === entity.position[k])) return true
+      // This observation itself already sees the invalidation. Retire the
+      // witness so a later exact server position is a meaningful new change.
+      positions.delete(entity)
+      return false
+    },
+    nearbyDiagnostic(known, reasons) {
+      // Emit scope/reason transitions only, not every perception or count
+      // change, with no target IDs, names or positions. Bounded counter data.
+      const key = JSON.stringify([known, ...Object.values(reasons).map(n => n > 0)])
+      if (key === nearbyDiagnosticKey) return
+      nearbyDiagnosticKey = key
+      onNearbyDiagnostic({ known, body_spawn_seq: bodyFloor || null,
+        reasons: Object.fromEntries(Object.entries(reasons).map(([k, n]) => [k, Math.min(n, 65535)])) })
+    },
     // Use one admitted-body-relative sequence for both approaches and hits.
     // Unknown stays unknown; the WeakMap key is the exact raw server incarnation.
     serverBirth: entity => scopedBirth(entity)?.bornAt,

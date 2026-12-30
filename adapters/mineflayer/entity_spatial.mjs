@@ -56,20 +56,53 @@ export function protectedMob (bot, entity) {
 
 export function nearbyEntityObservation (bot, goneId, scope, requireFiniteNumber) {
   let known = !!bot.entities && typeof bot.entities === 'object' && !Array.isArray(bot.entities) &&
-    bot.entities[bot.entity.id] === bot.entity
+    [Object.prototype, null].includes(Object.getPrototypeOf(bot.entities)) &&
+    Object.hasOwn(bot.entities, bot.entity.id) && bot.entities[bot.entity.id] === bot.entity
+  const reasons = { registry: Number(!known), position_unknown: 0, local_unbound: 0,
+    local_identity: 0, outside_unbound: 0, truncated: 0 }
+  const incomplete = reason => {
+    known = false
+    reasons[reason]++
+    return null
+  }
+  const origin = bot.entity.position
   const profile = {
     ...profiles.nearby, distance: n => requireFiniteNumber('entity distance', n),
     coordinate: (axis, n) => requireFiniteNumber('entity.position.' + axis, n)
   }
-  const { rows, count } = recognize(bot, bot.entity.position, profile, entity => {
-    if (!Number.isInteger(entity?.id) || !entity.position ||
-        (scope && (entity.id === bot.entity.id || !scope.currentEntity(entity)))) {
-      known = false
+  const { rows, count } = recognize(bot, origin, profile, (entity, key) => {
+    // The registry can contain fetchEntity placeholders (default Vec3(0,0,0)).
+    // A current incarnation or an applied current-world position can establish
+    // spatial relevance; an unobserved placeholder or cached prior-world row cannot.
+    if (!validRegistryPosition(entity?.position)) return incomplete('position_unknown')
+    const current = !scope || scope.currentEntity(entity)
+    const positionCurrent = scope?.positionCurrent?.(entity) === true
+    const spatial = current || positionCurrent
+    if (!spatial) return incomplete('position_unknown')
+    const id = entity.id
+    const identity = Number.isSafeInteger(id) && id >= 0 && id <= 2 ** 31 - 1 &&
+      id !== bot.entity.id && String(id) === key && entity.isValid !== false
+    // Radius determines the local registry sample, not the authority to act
+    // on an entity. A distant raw-geometry row need not bind a current target.
+    // Unknown position, including a placeholder, never proves local absence.
+    const dx = entity.position.x - origin.x, dy = entity.position.y - origin.y, dz = entity.position.z - origin.z
+    const distance = Math.sqrt(dx * dx + dy * dy + dz * dz)
+    if (distance > profile.maxDistance) {
+      if (!current || !identity) reasons.outside_unbound++
       return null
     }
-    if (entity.id === bot.entity.id) return null
+    if (!identity) {
+      // Legacy unscoped fixture snapshots can represent self with a copy.
+      if (!scope && id === bot.entity.id && String(id) === key) return null
+      return incomplete('local_identity')
+    }
+    if (!current) {
+      incomplete('local_unbound')
+      // An exact applied position is useful geometry, not a current identity.
+      return positionCurrent ? { id, name: null, type: null, born_seq: 0, position: entity.position } : null
+    }
     return {
-      id: entity.id,
+      id,
       name: typeof entity.name === 'string' && entity.name.trim() !== '' ? entity.name : null,
       type: typeof entity.type === 'string' && entity.type.trim() !== '' ? entity.type : null,
       ...(protectedMob(bot, entity) ? { protected: true } : {}),
@@ -77,6 +110,8 @@ export function nearbyEntityObservation (bot, goneId, scope, requireFiniteNumber
       position: entity.position
     }
   }, entity => entity === bot.entity || (goneId !== undefined && entity?.id === goneId))
+  reasons.truncated = Math.max(0, count - profile.maxEntities)
+  scope?.nearbyDiagnostic?.(known, reasons)
   return {
     known,
     entities: rows.map(({ position, distance, ...row }) => ({ ...row, distance, position })),

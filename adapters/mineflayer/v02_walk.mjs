@@ -1683,11 +1683,13 @@ export function observedSteps (
             // never arrival or a co-published new grant. Without that proof
             // preserve the former HOLD/closed boundary.
             if (!releasedBody) { closed = true; return null }
-            result='UNKNOWN'; cause='STANCE'
+            // Keep the observed stop cause; losing the subsequent stance is
+            // not evidence for a different failure or a physical closure.
+            result='UNKNOWN'; cause=cause ?? 'STANCE'
           } else if (result === 'ARRIVED') result = 'UNKNOWN'
         } catch {
           if (drive.path && !releasedBody) { closed = true; return null }
-          result = 'UNKNOWN'; cause='STANCE'
+          result = 'UNKNOWN'; cause=cause ?? 'STANCE'
         }
         if (drive.path) {
           // One diagnostic preview of the newly settled stance. No new

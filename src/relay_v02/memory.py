@@ -9,6 +9,7 @@ from threading import Lock
 from uuid import uuid4
 
 from . import dev_trace as trace
+from . import external_knowledge as external
 from .action_learning import (
     ACTION_OPERATIONS,
     MENU_ACTION_OPERATIONS,
@@ -456,6 +457,7 @@ class Memory:
     def __init__(self, db, self_id=None):
         self._db = db
         self._self_id = self_id
+        self.knowledge_domain = None
         self._scope = None
         self._dream_session = None
         self._dream_generation = None
@@ -1185,6 +1187,80 @@ class Memory:
             ).fetchone()
         return {"kind": row[0], "payload": json.loads(row[1])} if row else None
 
+    def import_external_knowledge(self, rows):
+        """Explicit attributed, unverified operator claims; no experience writes."""
+        if (not self._self_id or type(rows) not in (tuple, list)
+                or not 1 <= len(rows) <= external.MAX_ROWS):
+            raise ValueError("invalid external knowledge batch")
+        normalized = tuple(external.normalize(row, self._self_id) for row in rows)
+        ids = tuple(external.record_key(row) for row in normalized)
+        with self._lock:
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN")
+            self._db.execute("SAVEPOINT external_import")
+            try:
+                for ident, row in zip(ids, normalized, strict=True):
+                    stamp = now()
+                    payload = dict(row, epistemic_status="REMEMBERED", verification_status="UNVERIFIED",
+                                   created_at=stamp)
+                    inserted = self._db.execute(
+                        "INSERT INTO records VALUES (?, 'KNOWLEDGE',NULL,?,?) ON CONFLICT(id) DO NOTHING",
+                        (ident, row["source"], json.dumps(payload, ensure_ascii=False)),
+                    )
+                    if inserted.rowcount == 1:
+                        scope = json.dumps(row["scope"], separators=(",", ":")) if "scope" in row else ""
+                        self._db.executemany("INSERT INTO external_knowledge_index VALUES (?,?,?,?,?,?,?)", (
+                            (ident, row["domain"], scope, row.get("level", ""), subject, row["topic"], stamp)
+                            for subject in ("", *row["subjects"])
+                        ))
+            except sqlite3.Error:
+                self._db.execute("ROLLBACK TO external_import")
+                raise
+            finally:
+                self._db.execute("RELEASE external_import")
+        return ids
+
+    def retrieve_external_knowledge(self, domain, scope, topic, subjects):
+        """Only L2 callers; no scope, no knowledge. A claim grants no action."""
+        if not self._owned_scope(scope) or domain != self.knowledge_domain or domain is None:
+            return ()
+        with self._lock:
+            ids = external.lookup(self._db, domain, scope, topic, subjects)
+            return tuple(external.view(ident, payload) for ident in ids
+                         if (payload := self._external_record(ident)) is not None
+                         and external.applicable(payload, domain, scope))
+
+    def _external_record(self, ident):
+        record = self._db.execute("SELECT source,payload FROM records WHERE id=? AND kind='KNOWLEDGE'", (ident,)).fetchone()
+        if record is None or record[0] not in external.SOURCES:
+            return None
+        payload = json.loads(record[1])
+        return payload if payload.get("source") == record[0] else None
+
+    def _record_external_check(self, probe, evidence, knowledge_id, origin):
+        """Called only inside the independent action verification transaction."""
+        if (self.knowledge_domain is None or probe.predicate != "ACTION_INVENTORY_DELTA"
+                or "observed_delta" not in evidence):
+            return
+        scope = ExperienceScope(*probe.scope[:3], *probe.scope[3])
+        ids = origin.get("external_knowledge_refs", ())
+        if origin.get("external_knowledge_domain") != self.knowledge_domain:
+            return
+        for ident in ids[:external.MAX_RESULTS]:
+            payload = self._external_record(ident)
+            if (payload is None or not external.applicable(payload, self.knowledge_domain, scope)
+                    or not (prediction := payload.get("prediction"))):
+                continue
+            if not external.matches_prediction(prediction, probe):
+                continue
+            delta = evidence["observed_delta"]
+            payload["latest_check"] = dict(
+                measurement_id=knowledge_id, observed_delta=delta,
+                status="SUPPORTED" if delta == prediction["expected_delta"] else "REFUTED",
+            )
+            self._db.execute("UPDATE records SET payload=? WHERE id=?",
+                             (json.dumps(payload, ensure_ascii=False), ident))
+
     def retrieve_questions(self, observation, *, self_id):
         """Read at most two relevant unresolved hypotheses at QUESTION compile."""
         topic = question_topic(observation)
@@ -1236,6 +1312,11 @@ class Memory:
             observation["idle_landmark"] = source.landmark.view()
         else:
             identity["question_depth"] = source.depth.value
+            if external_refs := getattr(source, "external_knowledge_refs", ()):
+                if self.knowledge_domain is None:
+                    raise ValueError("unbound external knowledge domain")
+                identity["external_knowledge_refs"] = list(external_refs)
+                identity["external_knowledge_domain"] = self.knowledge_domain
             if source.missing_target is not None:
                 observation["missing_target"] = source.missing_target.view()
             if result.next_goal is not None:
@@ -1563,6 +1644,7 @@ class Memory:
                         "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, 'Execution', ?)",
                         (knowledge_id, probe.subject, json.dumps(fact, ensure_ascii=False)),
                     )
+                    self._record_external_check(probe, evidence, knowledge_id, origin)
                 self._db.execute("UPDATE records SET payload=? WHERE id=?",
                                  (json.dumps(payload, ensure_ascii=False), plan.question_id))
             except sqlite3.Error:
@@ -2354,4 +2436,5 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
             ON subject_judgement_index(level,operation,kind,condition,at DESC,id DESC)""")
         db.execute("""CREATE INDEX IF NOT EXISTS subject_judgement_individual_recent
             ON subject_judgement_index(scope,subject_ref,operation,kind,condition,at DESC,id DESC)""")
+        external.create_index(db)
         yield Memory(db, self_id)

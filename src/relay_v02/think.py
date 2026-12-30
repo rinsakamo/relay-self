@@ -138,8 +138,57 @@ class QuestionInput:
     analogy_ref: tuple[str, ActionProbe] | None = None
     will_enabled: bool = False
     will_plan_ids: tuple[str, ...] = ()
+    external_knowledge_refs: tuple[str, ...] = ()
 
     def __post_init__(self):
+        # External hints are read-only provenance, not verification references.
+        external = self.external_knowledge_refs
+        if (type(external) is not tuple or len(external) > 2
+                or not all(type(key) is str and nonempty(key) and len(key) <= 128 for key in external)
+                or len(set(external)) != len(external) or set(external) & set(self.knowledge_refs)):
+            raise ValueError("invalid bound external knowledge references")
+        if external or '"external_knowledge":' in self.prompt:
+            try:
+                context = json.loads(self.prompt, object_pairs_hook=_object, parse_constant=_constant)
+                rows = context["external_knowledge"]
+                if type(rows) is not list or tuple(row["record_id"] for row in rows) != external:
+                    raise ValueError("external knowledge not presented")
+                # Supplemental links cannot add an alias to any intent's
+                # authoritative catalogue. Prose relevance does not test advice.
+                from .external_knowledge import matches_prediction
+                menus = {"related_action_refs": dict(self.action_refs),
+                         "related_next_refs": dict(self.next_goal_refs),
+                         "related_long_refs": dict(self.long_goal_options)}
+                fields = {"related_action_refs": "action_options", "related_next_refs": "next_goal_options",
+                          "related_long_refs": "long_goal_options"}
+                def offered(key, alias):
+                    return (type(alias) is str and alias in menus[key]
+                            and type(context.get(fields[key])) is dict and alias in context[fields[key]])
+                for row in rows:
+                    if "purpose_link" in row:
+                        link = row["purpose_link"]
+                        if (type(link) is not dict or link.get("purpose_ref") not in ("goal", "purpose_progress")
+                                or link["purpose_ref"] not in context
+                                or link.get("state") not in ("PRESENTED_REFERENCE", "REFERENCE_NOT_PRESENTED", "NO_CURRENT_REFERENCE")
+                                or (link["state"] == "PRESENTED_REFERENCE") != any(link.get(key) for key in menus)
+                                or any(
+                                    type(refs := link.get(key, [])) is not list or len(refs) > 2
+                                    or any(not offered(key, alias) for alias in refs)
+                                    or len(set(refs)) != len(refs)
+                                    for key in menus
+                                )):
+                            raise ValueError("external knowledge purpose link not presented")
+                    if "matching_test_refs" in row:
+                        refs = row["matching_test_refs"]
+                        if type(refs) is not list or len(refs) > 2 or any(
+                            not offered("related_action_refs", alias)
+                            or not matches_prediction(row.get("prediction"), menus["related_action_refs"][alias])
+                            for alias in refs
+                        ):
+                            raise ValueError("external knowledge matching test not presented")
+            except (KeyError, ValueError, TypeError) as exc:
+                raise ValueError("invalid presented external knowledge") from exc
+
         if self.analogy_ref is not None:
             pair = self.analogy_ref
             if (type(pair) is not tuple or len(pair) != 2 or pair[0] not in self.knowledge_refs
@@ -248,6 +297,11 @@ class QuestionInput:
             except (TypeError, ValueError, RecursionError) as exc:
                 raise ValueError("invalid presented QUESTION long-goal references") from exc
 
+
+    @property
+    def structured_output(self):
+        # Only an actually presented typed Will branch changes the envelope.
+        return self.will_enabled or bool(self.will_plan_ids)
 
     @property
     def will_complete_ids(self):

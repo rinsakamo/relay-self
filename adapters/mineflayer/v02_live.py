@@ -334,6 +334,43 @@ class _Adjacent:
         return RouteFix(row.session_id, row.seq, destination, "forward", remaining, None, arrived)
 
 
+def _local_registry(snapshot):
+    """Independent positive current rows; completeness is a separate fact."""
+    actor, rows, coverage = snapshot.actor, snapshot.nearby_entities, snapshot.nearby_entities_coverage
+    p = snapshot.position
+    origin = (p.x, p.y, p.z)
+    axes = ("PositionX", "PositionY", "PositionZ")
+    if actor is None or not all(
+        math.isfinite(v) and valid_value(axis, math.floor(v))
+        for axis, v in zip(axes, origin, strict=True)
+    ):
+        return None, False
+    radius = coverage.max_distance
+    valid_ids = {entity.entity_id for entity in rows
+                 if sum(other.entity_id == entity.entity_id for other in rows) == 1}
+    positive = []
+    for entity in rows:
+        relative = (entity.position.x - p.x, entity.position.y - p.y, entity.position.z - p.z)
+        distance = math.hypot(*relative)
+        if (
+            entity.entity_id == actor.entity_id or entity.entity_id not in valid_ids
+            or type(entity.entity_id) is not int or not 0 <= entity.entity_id < 2**53
+            # Explicit older births are not positive current observations.
+            # Zero/None can still carry anonymous/legacy geometric observations.
+            or 0 < (getattr(entity, "born_seq", 0) or 0) < actor.spawn_seq
+            or not all(math.isfinite(x) for x in relative)
+            or distance > radius or entity.distance > radius
+            or not math.isclose(distance, entity.distance, rel_tol=1e-8, abs_tol=1e-8)
+        ):
+            continue
+        positive.append((entity, relative))
+    complete = (
+        snapshot.nearby_ready and not coverage.truncated
+        and len(positive) == coverage.candidate_count == len(rows)
+    )
+    return tuple(positive), complete
+
+
 def _location(snapshot):
     """SIM59 current native block cells. No home, heading or route inference."""
     p = snapshot.position
@@ -345,43 +382,28 @@ def _location(snapshot):
     )
     for kind, cell in zip(axes, cells, strict=True):
         yield State(kind, cell if valid else None)
-    rows, coverage = snapshot.nearby_entities, snapshot.nearby_entities_coverage
-    complete = (
-        valid
-        and snapshot.nearby_ready
-        and not coverage.truncated
-        and len({e.entity_id for e in rows}) == len(rows)
-        and all(
-            e.entity_id != snapshot.actor.entity_id
-            and e.distance <= coverage.max_distance
-            and math.dist(xyz, (e.position.x, e.position.y, e.position.z)) <= coverage.max_distance
-            for e in rows
-        )
-    )
-    yield State("NearbyCount", len(rows) if complete else None)
+    local, complete = _local_registry(snapshot)
+    yield State("NearbyCount", len(local) if complete else None)
 
 
 def _observed_entity_kinds(snapshot, location):
-    # Reuse the current-body registry coverage check; never infer sight or absence.
-    if not any(item.type == "NearbyCount" and item.value is not None for item in location):
-        return ()
+    # Positive kind observations survive incomplete coverage; no inferred absence.
+    local, _complete = _local_registry(snapshot)
     return tuple(dict.fromkeys(
-        row.name for row in snapshot.nearby_entities
+        row.name for row, _ in local or ()
         if row.entity_type not in (None, "unknown", "player") and observed_entity_kind(row.name)
     ))
 
 
 def _observed_player_presence(snapshot, location):
-    # A complete current registry proves only this local snapshot, not human
-    # attention, identity, availability or absence elsewhere in the World.
-    if not any(item.type == "NearbyCount" and item.value is not None for item in location):
-        return None
-    rows = snapshot.nearby_entities
+    # Presence is independently positive; absence needs complete current coverage.
+    local, complete = _local_registry(snapshot)
+    rows = tuple(row for row, _ in local or ())
     if any(row.entity_type == "player" for row in rows):
         return True
     # Pinned Mineflayer's unclassified spawn is type "other", name "unknown".
     # Other known rows (e.g. an item) cannot stand in for a player.
-    if any(
+    if not complete or any(
         row.entity_type in (None, "unknown")
         or (row.entity_type == "other" and row.name in (None, "unknown"))
         for row in rows
@@ -391,30 +413,14 @@ def _observed_player_presence(snapshot, location):
 
 
 def _nearby_subjects(row):
-    """Project the current received registry; never infer unseen people or danger."""
+    """Project positive current facts without interpreting partial omission."""
     snapshot = row.snapshot
-    actor, rows, coverage = (
-        snapshot.actor, snapshot.nearby_entities, snapshot.nearby_entities_coverage
-    )
-    if actor is None or not snapshot.nearby_ready:
+    local, complete = _local_registry(snapshot)
+    if local is None:
         return None, None, None
-    radius = coverage.max_distance
-    origin = snapshot.position
-    valid_ids = {entity.entity_id for entity in rows
-                 if sum(other.entity_id == entity.entity_id for other in rows) == 1}
+    actor = snapshot.actor
     subjects = []
-    for entity in rows:
-        relative = (entity.position.x - origin.x, entity.position.y - origin.y,
-                    entity.position.z - origin.z)
-        distance = math.hypot(*relative)
-        if (
-            entity.entity_id == actor.entity_id or entity.entity_id not in valid_ids
-            or not 0 <= entity.entity_id < 2**53
-            or not all(math.isfinite(x) for x in relative)
-            or distance > radius or entity.distance > radius
-            or not math.isclose(distance, entity.distance, rel_tol=1e-8, abs_tol=1e-8)
-        ):
-            continue
+    for entity, relative in local:
         born = entity.born_seq
         # Never turn an absent/zero/old birth into a concrete incarnation.
         if born is None or not actor.spawn_seq <= born <= row.seq:
@@ -425,8 +431,7 @@ def _nearby_subjects(row):
             entity.entity_id, born, kind, relative,
             mob_danger(entity.name, entity.entity_type),
         ))
-    complete = not coverage.truncated and len(subjects) == coverage.candidate_count == len(rows)
-    return tuple(subjects), complete, radius
+    return tuple(subjects), complete, snapshot.nearby_entities_coverage.max_distance
 
 
 def _subject_pose(row, sample):
@@ -604,7 +609,7 @@ class LiveBody(MineflayerObservationBody):
         self._active_destination = None
         self._route_obstruction = None
         self._route_actor = None
-        self._idle_route_obstruction = self._last_walk_qualification = None
+        self._idle_route_obstruction = self._last_walk_qualification = self._last_local_coverage = None
         self._terrain_owner = self._terrain_before = None
 
     def bind_dev_attack_stop(self, is_stopping):
@@ -716,7 +721,7 @@ class LiveBody(MineflayerObservationBody):
             self._terrain_owner = self._terrain_before = None
             self._pickup_attempts.clear()
             self._route_obstruction = self._route_actor = None
-            self._idle_route_obstruction = self._last_walk_qualification = None
+            self._idle_route_obstruction = self._last_walk_qualification = self._last_local_coverage = None
             self._attack_repeat = None
             self._probe_fix = self._position = self._rest_health = None
             self._stationary = False
@@ -778,6 +783,13 @@ class LiveBody(MineflayerObservationBody):
         location = tuple(_location(row.snapshot))
         subjects = _nearby_subjects(row)
         subject_origin, subject_scope = _subject_pose(row, subjects)
+        coverage = (nearby, subjects[1], subjects[0] is not None and bool(subjects[0]),
+                    subject_origin is not None)
+        if coverage != self._last_local_coverage:
+            self._last_local_coverage = coverage
+            trace.emit("world.local_coverage", seq=row.seq, nearby_ready=coverage[0],
+                       complete=coverage[1], positive_rows=len(subjects[0] or ()),
+                       scoped_pose=coverage[3])
         extra = [
             State("HandReady", 1 if bound and row.snapshot.hand_ready else None),
             State("NearbyReady", 1 if nearby else None),

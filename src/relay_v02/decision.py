@@ -70,6 +70,7 @@ from .equipment import (
     replacement_targets,
 )
 from .experience_confidence import OBSERVED_HALF_LIFE_MS, decayed_weight
+from .external_knowledge import matches_prediction as external_prediction_matches
 from .failure_review import EffectContext, FailureEvidence, FailureReview, Purpose, Strategy
 from .home_knowledge import HomeMaintenance, placement_cell
 from .imagine import IMAGINE_GOAL, IMAGINE_STRENGTH, IdleLandmark, idle_landmarks
@@ -5767,6 +5768,7 @@ class Context:
         self.select_input_limit = lambda: 4096
         self.think_input_limit = lambda: 4096
         self.question_input_limit = lambda: self.think_input_limit()
+        self.structured_question_input_limit = lambda: self.question_input_limit()
         self._adapter_input_rejections = {}  # At most one proof per L2 profile/motive/preset.
         # Bounded lazy projection of same-incarnation uncertain START
         # refusals already read from the causal ledger during SELECT. This
@@ -6553,6 +6555,141 @@ class Context:
             return (group, probe in known, distance) if route_purpose else (group, distance, probe in known)
         return tuple(sorted(probes, key=priority))
 
+    def _question_external_knowledge(self, data, goal, candidate, wanted, probes, relevant_cell, scope):
+        # Only actual QUESTION compilation (including Will), never SELECT,
+        # candidate enumeration, perception, or compact-retry compilation.
+        cap = self.capability
+        domain = getattr(cap.memory, "knowledge_domain", None)
+        retrieve = getattr(cap.memory, "retrieve_external_knowledge", None)
+        if not domain or scope is None or not callable(retrieve):
+            return ()
+        keys = set(wanted)
+        broad_food = False
+        parent = cap.reviewed_goal(goal.review) if isinstance(goal.review, FailureEvidence) and goal.review.strategy.recipe[0] == "purpose" else goal
+        if (candidate.missing_target is not None and candidate.missing_target.target_type is NeedTargetType.FOOD
+                or parent is not None and parent.goal_id in FOOD_NEED_GOALS
+                or goal.will_evidence is not None and goal.will_evidence.subject == "BodyHunger"):
+            topic = "food"
+            broad_food = True
+            # A broad desire does not make every known edible registry name
+            # a specific current subject. Preserve actual qualified/observed
+            # food first, otherwise search by the purpose itself.
+            food = set(cap.classified("Food"))
+            keys.difference_update(food)
+            keys.update(probe.subject for probe in probes if probe.subject in food)
+            if goal.observed_kind is not None:
+                keys.add(goal.observed_kind)
+            observed = goal.observed_look.subject if goal.observed_look is not None else None
+            subject = getattr(observed, "block", None) or getattr(observed, "kind", None)
+            if subject is not None:
+                keys.add(subject)
+        elif (isinstance(goal.review, ShelterReview) or goal.will_evidence is not None
+                and goal.will_evidence.subject == "BodyHealth"):
+            topic = "shelter"
+        elif isinstance(goal.review, RouteObstruction):
+            topic = "view"
+            # The adjacent actual edit offers belong to this obstruction.
+            # An unrelated operation in the ordinary action catalog does not.
+            keys.update(probe.subject for probe in probes if probe.operation in {"DIG", "PLACE"}
+                        and probe.cell is not None)
+        elif (candidate.missing_target is not None or keys):
+            topic = "material"
+        else:
+            topic = (experience_topic(goal.will_evidence.outcome.split(":")[0])
+                     if goal.will_evidence is not None else None) or "view"
+        for plan in data.get("long_goal_plans", ()):
+            condition = plan.get("current")
+            if isinstance(condition, dict) and type(condition.get("subject")) is str:
+                keys.add(condition["subject"])
+        if relevant_cell is not None:
+            keys.update(probe.subject for probe in probes if probe.cell == relevant_cell)
+        rows = retrieve(domain, scope, topic, tuple(sorted(keys)))
+        if broad_food and keys and not rows:
+            rows = retrieve(domain, scope, topic, ())
+        return tuple(rows)[:2]
+
+    def _knowledge_purpose_basis(self, row, probes, options, conditions, terrain, wanted, cell):
+        """Connect advice to already qualified facts, not to a new Skill or Goal."""
+        cap = self.capability
+        subjects = frozenset(row["subjects"])
+        prediction = row.get("prediction")
+        frame = cap.perception.body_frame
+        recipe = None
+        if frame is not None:
+            # The Body's actual rule is authoritative as a recipe option, not
+            # the imported claim. Indexed current product lookup only.
+            catalog = frame.production_catalog
+            rules = tuple(dict.fromkeys((*frame.production_rules,
+                *(catalog.for_products(subjects) if catalog is not None else ()))))
+            relevant = (rule for rule in rules if rule.operation in cap.operations
+                        and rule.product in subjects and
+                        ((prediction is not None and
+                          (rule.rule_id, rule.product, rule.operation) ==
+                          (prediction.get("recipe_id"), prediction.get("subject"), prediction.get("operation")))
+                         or (prediction is None and any(item in subjects for item, _ in rule.ingredients))))
+            recipe = min(relevant, key=lambda rule: (rule.product not in wanted, rule.rule_id), default=None)
+        requirement = None
+        missing = frozenset()
+        if recipe is not None:
+            counts = tuple((item, minimum, cap._current_inventory(item)) for item, minimum in recipe.ingredients)
+            missing = frozenset(item for item, minimum, observed in counts
+                                if type(observed) is int and observed < minimum)
+            unknown = tuple(item for item, _, observed in counts if type(observed) is not int)
+            requirement = dict(operation=recipe.operation, product=recipe.product, rule_id=recipe.rule_id,
+                               missing=[dict(item=item, minimum=minimum, observed=observed)
+                                        for item, minimum, observed in counts if item in missing])
+            if unknown:
+                requirement["unknown"] = list(unknown)
+        exact = tuple(probe for probe in probes if external_prediction_matches(prediction, probe))
+        related = tuple(probe for probe in probes
+                        if (probe.subject in subjects or probe.subject in missing)
+                        and (probe.cell is None or cell is None or probe.cell == cell))
+        actions = tuple(dict.fromkeys((*exact, *related)))
+        next_options = tuple(option for option in options if (
+            isinstance(option, RequirementOption)
+            and (option.rule == recipe or option.rule.product in subjects)
+            or isinstance(option, TerrainChoice) and option.block in subjects
+            and (cell is None or option.cell == cell)))
+        def relevant_condition(condition):
+            if condition.kind == "terrain":
+                choice = terrain.get((condition.subject, condition.cell))
+                return choice is not None and choice.block in subjects and (cell is None or condition.cell == cell)
+            return condition.subject in subjects or condition.kind == "inventory" and condition.subject in missing
+        long_options = tuple(sorted((condition for condition in conditions if relevant_condition(condition)),
+                                    key=lambda condition: (recipe is not None and condition.subject != recipe.product,
+                                                           condition.subject not in missing)))
+        return exact, actions, next_options, long_options, requirement
+
+    @staticmethod
+    def _knowledge_link_view(row, basis, data, action_refs, next_refs, long_refs):
+        exact, actions, options, conditions, requirement = basis
+        def aliases(eligible, offered):
+            # Follow the relevance order (product then missing conditions),
+            # rather than the order in which a general menu happened to fit.
+            return [alias for value in eligible for alias, present in offered if value == present][:2]
+        related = {"related_action_refs": aliases(actions, action_refs),
+                   "related_next_refs": aliases(options, next_refs),
+                   "related_long_refs": aliases(conditions, long_refs)}
+        state = ("PRESENTED_REFERENCE" if any(related.values()) else
+                 "REFERENCE_NOT_PRESENTED" if actions or options or conditions else "NO_CURRENT_REFERENCE")
+        link = dict(purpose_ref="purpose_progress" if "purpose_progress" in data else "goal",
+                    state=state, **{key: refs for key, refs in related.items() if refs})
+        if requirement is not None:
+            # Already-linked prerequisite aliases carry their own sufficient
+            # evidence. Don't repeat those same counts in the small packet.
+            shown_next = {value.item for alias, value in next_refs
+                          if isinstance(value, RequirementOption) and alias in related["related_next_refs"]
+                          and value.rule.rule_id == requirement["rule_id"]
+                          and value.rule.product == requirement["product"]
+                          and value.rule.operation == requirement["operation"]}
+            missing = [entry for entry in requirement["missing"] if entry["item"] not in shown_next]
+            if missing or requirement.get("unknown"):
+                link["requirement"] = dict(requirement, missing=missing)
+        view = dict(row, purpose_link=link)
+        if row.get("prediction") is not None:
+            view["matching_test_refs"] = aliases(exact, action_refs)
+        return view
+
     def compile_question(self, candidate, ref, max_chars, binding=None, *, minimum=False):
         cap = self.capability
         p = cap.perception
@@ -6577,7 +6714,8 @@ class Context:
         else:
             will_experience = ()
         intrinsic = candidate.goal_id in INTRINSIC_QUESTION_GOALS
-        refs = knowledge_refs = ()
+        refs = knowledge_refs = external_knowledge_refs = ()
+        external_available = 0
         experience_refs = will_experience
         # One exact previously measured local result may inform this new
         # question before additional speculative terrain/action choices fill
@@ -6616,10 +6754,12 @@ class Context:
         action_budget_misses = set()
         offered_conditions = ()
         long_budget_misses = set()
-        next_budget_misses = 0
+        next_budget_misses = set()
 
         def fit_action(probe):
             nonlocal action_refs
+            if probe in dict(action_refs).values() or len(action_refs) >= len(ACTION_ALIASES):
+                return False
             alias = ACTION_ALIASES[len(action_refs)]
             proposed = (*action_refs, (alias, probe))
             rows = {key: value.view() for key, value in proposed}
@@ -6644,6 +6784,8 @@ class Context:
 
         def fit_next(option):
             nonlocal next_goal_refs, next_budget_misses
+            if option in dict(next_goal_refs).values():
+                return False
             alias = f"req:{len(next_goal_refs)+1}"
             proposed = (*next_goal_refs, (alias, option))
             rows = {key: value.view() for key, value in proposed}
@@ -6651,7 +6793,7 @@ class Context:
                 next_goal_refs = proposed
                 data["next_goal_options"] = rows
                 return True
-            next_budget_misses += 1
+            next_budget_misses.add(option)
             return False
 
         long_goal_refs = ()
@@ -6770,6 +6912,7 @@ class Context:
         def fit_one(source, fitter):
             return any(fitter(item) for item in source)
 
+        knowledge_basis = []
         first_round = True
         while True:
             action_limit = 1 if minimum else len(ACTION_ALIASES)
@@ -6813,8 +6956,60 @@ class Context:
                         will_plan_ids = new_will_ids
                         presented_plans = plans
                         data.update(extra)
+                if not minimum:
+                    rows = self._question_external_knowledge(
+                        data, goal, candidate, wanted, probes, relevant_cell, recall_scope,
+                    )
+                    external_available = len(rows)
+                    for row in rows:
+                        basis = self._knowledge_purpose_basis(
+                            row, probes, options, offered_conditions, terrain, wanted, relevant_cell,
+                        )
+                        _, related_actions, related_next, related_long, _ = basis
+                        prior_rows = tuple(data.get("external_knowledge", ()))
+
+                        def fit_packet():
+                            proposed = [*prior_rows, self._knowledge_link_view(
+                                row, basis, data, action_refs, next_goal_refs, long_goal_refs)]
+                            if (len(self._think_text(dict(external_knowledge=proposed))) <= min(900, max_chars//4)
+                                    and len(self._think_text(dict(data, external_knowledge=proposed))) <= max_chars):
+                                data["external_knowledge"] = proposed
+                                return True
+                            return False
+
+                        # First preserve ordinary intent options, then give
+                        # the relevant advice a chance to retain its matching
+                        # actual reference. A failed joint fit adds nothing.
+                        if not fit_packet():
+                            continue
+                        for eligible, fitter, current, limit in (
+                            (related_actions, fit_action, lambda: action_refs, 1),
+                            (related_next, fit_next, lambda: next_goal_refs, 1),
+                            (related_long, fit_long, lambda: long_goal_refs, 2),
+                        ):
+                            if not eligible or all(value in dict(current()).values() for value in eligible[:limit]):
+                                continue
+                            for value in eligible:
+                                if value in dict(current()).values():
+                                    continue
+                                saved = dict(data), action_refs, next_goal_refs, long_goal_refs
+                                if fitter(value) and fit_packet():
+                                    break
+                                original, action_refs, next_goal_refs, long_goal_refs = saved
+                                data.clear()
+                                data.update(original)
+                        external_knowledge_refs = (*external_knowledge_refs, row["record_id"])
+                        knowledge_basis.append((row, basis))
             if not any(fitted):
                 break
+        # General fair rounds may have fitted additional relevant aliases.
+        # Refresh the compact links if they still fit, never dangling IDs.
+        for index, (row, basis) in enumerate(knowledge_basis):
+            rows = list(data["external_knowledge"])
+            rows[index] = self._knowledge_link_view(row, basis, data, action_refs, next_goal_refs, long_goal_refs)
+            if (len(self._think_text(dict(external_knowledge=rows))) <= min(900, max_chars//4)
+                    and len(self._think_text(dict(data, external_knowledge=rows))) <= max_chars):
+                data["external_knowledge"] = rows
         material_offer = None
         inventory_subjects = ()
         recalled_hypotheses = 0
@@ -6936,9 +7131,17 @@ class Context:
         trace.emit("context.question_options", run_id=ref.run_id, request_id=ref.request_id,
                    input_chars=len(prompt), budget_chars=max_chars, minimum=minimum,
                    action_available=len(available_probes), action_eligible=len(probes),
-                   action_fitted=len(action_refs), action_budget_misses=len(action_budget_misses),
+                   action_fitted=len(action_refs),
+                   action_budget_misses=len(action_budget_misses-set(dict(action_refs).values())),
+                   external_knowledge_available=external_available,
+                   external_knowledge_fitted=len(external_knowledge_refs),
+                   external_knowledge_linked=sum(row["purpose_link"]["state"] == "PRESENTED_REFERENCE"
+                                                 for row in data.get("external_knowledge", ())),
+                   external_knowledge_test_linked=sum(bool(row.get("matching_test_refs"))
+                                                     for row in data.get("external_knowledge", ())),
                    next_eligible=len(options), next_fitted=len(next_goal_refs),
-                   next_budget_misses=next_budget_misses, long_eligible=len(offered_conditions),
+                   next_budget_misses=len(next_budget_misses-set(dict(next_goal_refs).values())),
+                   long_eligible=len(offered_conditions),
                    long_fitted=len(long_goal_refs), long_budget_misses=len(long_budget_misses-set(dict(long_goal_refs).values())))
         return QuestionInput(
             ref, candidate.goal_id, candidate.question_opening, p.body_sequence, prompt,
@@ -6953,6 +7156,7 @@ class Context:
             long_goal_options=long_goal_refs, long_goal_plan_ids=long_goal_plan_ids,
             long_goal_scope=long_goal_scope, analogy_ref=analogy_ref,
             will_enabled=will_enabled, will_plan_ids=will_plan_ids,
+            external_knowledge_refs=external_knowledge_refs,
         )
 
     def _imagine_data(self, candidate):
@@ -7175,7 +7379,7 @@ class Context:
         revision = (self.state.understanding.revision
                     if candidate.question_opening is None else None)
         return (cap.perception.body_epoch, cap.motive_scope(), self.think_opening(candidate),
-                self._candidate_think_limit(candidate), cap.question_budget, revision,
+                self._candidate_think_limit(candidate, data), cap.question_budget, revision,
                 sha256(self._think_text(stable).encode()).digest())
 
     def reject_adapter_input(self, candidate, rejection):
@@ -7183,12 +7387,21 @@ class Context:
         if rejection is not None:
             self._adapter_input_rejections[self.think_slot(candidate)] = rejection
 
-    def _candidate_think_limit(self, candidate):
-        return self.question_input_limit() if candidate.skill.skill_id == "QUESTION" else self.think_input_limit()
+    @staticmethod
+    def structured_question_data(data):
+        return bool(data and (data.get("will_enabled") or data.get("will_plan_ids")))
+
+    def _candidate_think_limit(self, candidate, data=None):
+        if candidate.skill.skill_id != "QUESTION":
+            return self.think_input_limit()
+        if data is None:
+            data = self._required_think(candidate)
+        return (self.structured_question_input_limit() if self.structured_question_data(data)
+                else self.question_input_limit())
 
     def think_input_fits(self, candidate):
         data = self._required_think(candidate)
-        if data is None or len(self._think_text(data)) > self._candidate_think_limit(candidate):
+        if data is None or len(self._think_text(data)) > self._candidate_think_limit(candidate, data):
             return False
         prior = self._adapter_input_rejections.get(self.think_slot(candidate))
         return prior is None or prior != self.think_rejection(candidate, data=data)
@@ -7227,7 +7440,7 @@ class Context:
             data.get("understanding") or data.get("observed_objects")
             or data.get("recent_experience") or data.get("retrieved_experience")
             or data.get("retrieved_verification") or data.get("classification_offer") or data.get("observed_inventory")
-            or data.get("action_options") or data.get("retrieved_hypotheses")
+            or data.get("action_options") or data.get("retrieved_hypotheses") or data.get("external_knowledge")
             or len(data.get("subjects", ())) + len(data.get("experiences", ())) > 1
         )
 
@@ -7931,6 +8144,7 @@ class Cognition:
         self.context.select_input_limit = self.select_input_limit
         self.context.think_input_limit = self.think_input_limit
         self.context.question_input_limit = self.question_input_limit
+        self.context.structured_question_input_limit = self.structured_question_input_limit
 
     def decision_choices(self, choices):
         return self.context.decision_choices(choices)
@@ -7989,6 +8203,19 @@ class Cognition:
 
     def question_input_limit(self):
         return self._budget.question_limit.max_input_chars if self._budget else self.max_chars
+
+    def structured_question_input_limit(self):
+        return (self._budget.question_bound(structured=True).max_input_chars
+                if self._budget else self.max_chars)
+
+    def _question_request_budget(self, depth, *, structured=False):
+        if self._budget is not None:
+            bound = self._budget.question_bound(structured=structured)
+        else:
+            tokens, seconds = QuestionDepth.LOW.output_limits(structured=structured)
+            bound = RequestBudget(self.max_chars, tokens,
+                                  seconds if structured else self.question_inference_timeout)
+        return bound.for_question(depth, structured=structured)
 
     @property
     def budgets(self) -> CognitionBudgets | None:
@@ -8300,10 +8527,13 @@ class Cognition:
                 if self.stop.is_set() or not self._backend_ready or not callable(begin):
                     return None
                 budget = self._budget.think if self._budget else None
-                if profile == "THINK_QUESTION" and self._budget is not None:
-                    budget = self._budget.question_limit
                 depth = QuestionDepth.LOW if profile == "THINK_IMAGINE" else question_depth
-                if depth is not None:
+                if profile == "THINK_QUESTION":
+                    data = self.context._required_think(candidate, binding)
+                    budget = self._question_request_budget(
+                        depth, structured=self.context.structured_question_data(data),
+                    )
+                elif depth is not None:
                     if budget is None:
                         budget = RequestBudget(
                             self.max_chars, QuestionDepth.LOW.limits[1], self.question_inference_timeout,
@@ -8317,6 +8547,24 @@ class Cognition:
                         break
                     try:
                         request = compile_input(max_chars, minimum=True) if minimum else compile_input(max_chars)
+                        if request is not None and profile == "THINK_QUESTION":
+                            # Optional review aliases may fit (or be omitted)
+                            # only after compiling. Reserve the envelope for
+                            # the actual typed request, never for a guess.
+                            budget = self._question_request_budget(
+                                depth, structured=request.structured_output,
+                            )
+                            if len(request.prompt) > budget.max_input_chars:
+                                max_chars = min(max_chars, budget.max_input_chars)
+                                request = (compile_input(max_chars, minimum=True) if minimum
+                                           else compile_input(max_chars))
+                                if request is not None:
+                                    budget = self._question_request_budget(
+                                        depth, structured=request.structured_output,
+                                    )
+                                    if len(request.prompt) > budget.max_input_chars:
+                                        raise ThinkInputBudget
+                            timeout = budget.max_inference_time
                     except ThinkInputBudget:
                         on_unfit()
                         trace.emit("context.blocked", profile=profile, run_id=ref.run_id,
@@ -8353,7 +8601,8 @@ class Cognition:
                     kwargs = {"max_tokens": budget.max_output_tokens} if budget else {}
                     raw = await self._infer(
                         lambda: begin(request, **kwargs), view, timeout=timeout, budget=budget,
-                        deadline=deadline if minimum else None,
+                        deadline=(min(deadline, loop.time() + timeout)
+                                  if minimum and timeout is not None else deadline if minimum else None),
                     )
                     if view["status"] == THINK_REBUILD_DEADLINE:
                         break

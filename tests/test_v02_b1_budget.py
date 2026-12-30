@@ -41,6 +41,27 @@ def test_mode_limits_stop_at_first_measured_capacity_or_timing_miss():
         )
 
 
+def test_structured_will_has_distinct_observed_latency_and_fixed_reservation():
+    measured = Measurements(3000, ("A", "B"), (
+        Sample("SELECT", 3000, 500, 100), Sample("THINK", 2000, 800, 200),
+        Sample("QUESTION", 4000, 2000, 1000),
+        Sample("STRUCTURED_QUESTION", 1500, 1000, 15000),
+        Sample("STRUCTURED_QUESTION", 3000, 1700, 21000),
+    ), 3000)
+    got = derive_observed_budgets(measured, select_seconds=5, think_seconds=12, think_output=256)
+    assert got.think.max_output_tokens == got.question.max_output_tokens == 256
+    assert got.question.max_input_chars == 4000
+    assert got.structured_question.max_input_chars == 1500
+    assert got.structured_question.max_output_tokens == 512
+    assert got.structured_question.max_inference_time == 20
+    # Ordinary successful samples cannot extrapolate a structured timing
+    # cutoff when every actual structured probe was too slow.
+    from dataclasses import replace
+    slow = replace(measured, samples=measured.samples[:3] + (measured.samples[-1],))
+    with pytest.raises(ValueError, match="insufficient observed STRUCTURED_QUESTION"):
+        derive_observed_budgets(slow, select_seconds=5, think_seconds=12, think_output=256)
+
+
 @pytest.mark.parametrize("allow_think", [True, False])
 def test_normal_runtime_uses_configured_mode_limits(tmp_path, allow_think):
     root = tmp_path / "self"
