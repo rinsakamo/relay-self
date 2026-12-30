@@ -33,14 +33,31 @@ def test_prestart_changed_subject_proof_does_not_strand_ordinary_exploration(tmp
             return child.seq
 
         initial = incoming("a" * 64)
-        backend = Trace()  # L1 chooses DEFER; witness recovery must not force a move.
+        class GatedTrace(Trace):
+            def __init__(self):
+                super().__init__()
+                self.releases = []
+
+            async def select(self, prompt, identifiers):
+                selected = await super().select(prompt, identifiers)
+                release = asyncio.Event()
+                self.releases.append(release)
+                await release.wait()
+                return selected
+
+        backend = GatedTrace()  # L1 chooses DEFER; witness recovery must not force a move.
         stop, worker, session = await started(root, backend, body, explore_regions=True)
         try:
             await session.perception.wait_through(initial)
             ctx = session.execution.cognition.context
             assert session.perception.get("StepOpen").state.value == 1
+            await until(lambda: len(backend.releases) == 1)
+            # Inspect the offered page before DEFER acknowledgement. Once the
+            # response commits, the same page is correctly no longer presentable.
             assert any(c.frontier and c.frontier.control == "left" for c in ctx.presentable())
-            await until(lambda: bool(backend.prompts))
+            backend.releases[0].set()
+            await until(lambda: session.execution.defers == 1)
+            assert not any(c.frontier and c.frontier.control == "left" for c in ctx.presentable())
             count = len(backend.prompts)
             await session.perception.wait_through(incoming("b" * 64, fresh=False))
             assert session.perception.get("StepOpen").state.value is None
@@ -58,6 +75,9 @@ def test_prestart_changed_subject_proof_does_not_strand_ordinary_exploration(tmp
             assert any(c.frontier and c.frontier.control == "right" for c in ctx.presentable())
             assert not child.sent and rows(journal.path) == [] and journal.ready()
             assert not body._hold and not body._adjacent.closed
+            backend.releases[1].set()
+            await until(lambda: session.execution.defers == 2)
+            assert not any(c.frontier and c.frontier.control == "right" for c in ctx.presentable())
             # Stable current evidence is not a new decision 80 times.
             after = len(backend.prompts)
             for _ in range(80):
@@ -65,6 +85,8 @@ def test_prestart_changed_subject_proof_does_not_strand_ordinary_exploration(tmp
             assert len(backend.prompts) == after
             assert child.sent == [] and rows(journal.path) == []
         finally:
+            for release in backend.releases:
+                release.set()
             stop.set()
             await asyncio.wait_for(worker, 3)
 

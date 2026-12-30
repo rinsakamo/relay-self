@@ -7,7 +7,7 @@ import pytest
 
 from adapters.mineflayer.python_protocol import MineflayerEntityFact, MineflayerObservation
 from adapters.mineflayer.v02_live import LiveBody
-from relay_v02.decision import GATHER_GOAL, subject_move_witness
+from relay_v02.decision import GATHER_GOAL, Skill, subject_move_witness
 from relay_v02.observations import ObservedDrop, ObservedObjects
 from relay_v02.plugins import MockBackend
 from relay_v02.storage import prepare_world_classification
@@ -22,13 +22,16 @@ class MaterialModel(MockBackend):
     def __init__(self):
         self.offers = []
         self.choose = True
+        self.offered_skills = []
 
     async def select(self, prompt, identifiers):
         menu = json.loads(prompt)["options"]
         offer = next(((k, v) for k, v in menu.items() if isinstance(v, dict)
                       and v["goal_id"] == GATHER_GOAL and v["skill"]["target"].startswith("subject:")), None)
         if offer is not None:
-            self.offers.append(offer[1]["skill"]["target"])
+            skill = Skill(**offer[1]["skill"])
+            self.offers.append(skill.target)
+            self.offered_skills.append(skill)
         return offer[0] if offer and self.choose else identifiers[-1]
 
 
@@ -109,7 +112,12 @@ def test_same_incarnation_material_move_renews_after_definite_native_refusal(tmp
             await until(lambda: len(model.offers) == 4)
             assert model.offers[-1] != target
             negative = dict(second, outcome="UNKNOWN", reason="HOLD")
-            new_skill = next(c.skill for c in ctx.presentable() if c.skill.target != target)
+            # The actual fitted offer is the witness under test. A subsequent
+            # DEFER may already have removed it from Context.presentable(),
+            # while the Body's independent physical qualification remains.
+            new_skill = model.offered_skills[-1]
+            assert new_skill.target == model.offers[-1] != target
+            assert any(c.skill == new_skill for c in cap.candidates(goal_limit=None))
             assert not ctx._preflight_requalified(negative, new_skill)
             assert not child.sent and not rows(journal.path) and journal.ready()
         finally:
