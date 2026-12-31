@@ -152,6 +152,7 @@ def test_real_runtime_retires_only_independently_released_old_authority(
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
         world = LiveBody(CONFIGURED, journal=journal, operations=frozenset({"MOVE"}))
         backend = ChooseTwice()
+        normal_rpc = v02_move._RPC_S
         if mode == "lost-stop":
             monkeypatch.setattr(v02_move, "_RPC_S", 0.2)
         stop, worker, session = await started(root, backend, world)
@@ -167,6 +168,11 @@ def test_real_runtime_retires_only_independently_released_old_authority(
                     child.emit("move")
                 await session.perception.wait_through(child.seq)
                 assert child.starts == child.stops == 1 and world._hold and not journal.ready()
+                if mode == "lost-stop":
+                    # Only the intentional lost first STOP has the artificial
+                    # short deadline. The new body uses the ordinary RPC
+                    # budget, including under a loaded CPU test suite.
+                    monkeypatch.setattr(v02_move, "_RPC_S", normal_rpc)
             if death:
                 child.respawn(proven=proof)
                 await session.perception.wait_through(child.seq)

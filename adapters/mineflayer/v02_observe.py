@@ -16,6 +16,7 @@ from adapters.mineflayer.process_session import (
 )
 from adapters.mineflayer.python_protocol import (
     MineflayerAdapterErrorMessage,
+    MineflayerAttackCue,
     MineflayerChatInput,
     MineflayerCommandError,
     MineflayerConnectionEnd,
@@ -137,6 +138,9 @@ class MineflayerObservationBody:
     def _damage(self, _event):
         return None
 
+    def _attack_cue(self, _event):
+        return None
+
     async def _next(self, *, spawn=False):
         while True:
             try:
@@ -156,6 +160,11 @@ class MineflayerObservationBody:
                 raise ConnectionError("Mineflayer adapter error")
             if isinstance(event, MineflayerEntityHurt):
                 # A raw damage event is not a qualified v0.2 Threat observation.
+                continue
+            if isinstance(event, MineflayerAttackCue):
+                cue = None if spawn else self._attack_cue(event)
+                if cue is not None:
+                    return Frame(*self._identity, event.seq, time_ns() // 1_000_000, (), attack_cue=cue)
                 continue
             if isinstance(event, MineflayerSelfDamage):
                 damage = None if spawn else self._damage(event)

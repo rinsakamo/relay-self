@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from relay_v02.decision import THREAT_GOAL, Capability, Schema
+from relay_v02.decision import COMBAT_GOAL, THREAT_GOAL, Capability, Schema
 from relay_v02.memory import memory
 from relay_v02.perception import DamageEvent, Frame, NearbySubject, Perception, State
 from relay_v02.plugins import FrontierMoveReceipt, Receipt
@@ -40,7 +40,7 @@ def test_species_radius_absent_and_relative_pressure_changes():
         assert goals[THREAT_GOAL].strength > first
         schema.observe_surroundings(frame(p, 3, kind, 15, health=2))
         assert goals[THREAT_GOAL].strength > first
-    assert len(set(result.values())) == 1 and 0 < next(iter(result.values())) < .95
+    assert len(set(result.values())) == 1 and .58 <= next(iter(result.values())) < .95
 
 
 def test_known_classification_overrides_hint_and_unknown_is_not_certified_clear(tmp_path):
@@ -58,12 +58,12 @@ def test_known_classification_overrides_hint_and_unknown_is_not_certified_clear(
         schema = cap.exploration = Schema(cap.replace, danger_known=db.danger_assessment)
         p.subscribe_frames(schema.observe_surroundings)
         assert p.receive(frame(p, 1, "strange_beta", 8, hint=True))
-        assert THREAT_GOAL not in cap.goals and schema.danger_status is None
+        assert not {THREAT_GOAL, COMBAT_GOAL}.intersection(cap.goals) and schema.danger_status is None
         assert p.receive(frame(p, 2, "strange_gamma", 8, hint=True))
         assert THREAT_GOAL not in cap.goals and schema.danger_status == 0
         assert cap.current()["threat"] == 0
         assert p.receive(frame(p, 3, "strange_alpha", 15, hint=False))
-        assert THREAT_GOAL in cap.goals and schema.danger_status == 1
+        assert {THREAT_GOAL, COMBAT_GOAL} <= cap.goals.keys() and schema.danger_status == 1
         assert cap.current()["threat"] == 1
         assert p.receive(frame(p, 4, empty=True, complete=False))
         assert not cap.witnessed_danger() and not cap.danger_clear()
@@ -78,7 +78,7 @@ def test_actual_damage_is_ephemeral_same_subject_not_species_or_recycled_id():
     schema.observe_surroundings(frame(p, 1, "unknown_kind", 10, hint=None))
     assert schema.danger_subjects == ()
     schema.observe_surroundings(Frame("self","session",2,2,(),damage=DamageEvent(7,1)))
-    assert schema.danger_status == 1 and goals[THREAT_GOAL].strength == .95
+    assert schema.danger_status == 1 and goals[THREAT_GOAL].strength >= .95 and goals[THREAT_GOAL].crisis
     assert tuple(row.entity_id for row in schema.danger_subjects) == (7,)
     schema.observe_surroundings(frame(p, 3, "unknown_kind", 9, hint=None, birth=1))
     assert schema.danger_subjects and schema.danger_status == 1
@@ -433,7 +433,7 @@ def test_general_defense_intersects_danger_incarnation_and_live_attack_offers(tm
         base = frame(p, 1, "skeleton", 2)
         assert p.receive(replace(base, attack_offers=(("skeleton","7:1"),)))
         assert [(s.target, s.meter) for s in cap.defensive_attacks()] == [("7:1","Mob")]
-        assert any(c.goal_id==THREAT_GOAL and c.skill.target=="7:1" for c in cap.candidates(goal_limit=None))
+        assert any(c.goal_id==COMBAT_GOAL and c.skill.target=="7:1" for c in cap.candidates(goal_limit=None))
         # The offer is physically valid but lacks same-incarnation known-danger corroboration.
         assert p.receive(replace(frame(p, 2, "skeleton", 2, birth=2), attack_offers=(("skeleton","7:1"),)))
         assert cap.defensive_attacks() == ()
@@ -458,7 +458,8 @@ def test_retreat_arrival_records_observed_distance_not_safety(tmp_path, birth):
                 State("PositionY", 64), State("PositionZ", 0)),
                 observed_objects=ObservedObjects("minecraft:overworld", 1,
                     (ObservedBlock(1,64,2,"chest"),), ()),
-                frontier_arrival=self.arrival))
+                frontier_arrival=self.arrival, subject_scope=("minecraft:overworld", 1),
+                subject_origin=(float(self.x),64.,0.)))
             return seq
 
         async def operate_retreat(self, target, ref, still_current):
@@ -472,6 +473,9 @@ def test_retreat_arrival_records_observed_distance_not_safety(tmp_path, birth):
             self.walk = self.source = None
             self.arrival = target, (-16.,64.,0.)
             seq = self.publish(probe=f"{ref.request_id}:part:0:next")
+            await self.session.perception.wait_through(seq)
+            self.arrival = None
+            self.publish()
             return FrontierMoveReceipt(ref, seq, "DESTINATION_ARRIVED", target,
                 self.native_session, outcome="SUCCESS", segments=1, forward=16.,
                 horizontal_distance=16.)
@@ -482,13 +486,19 @@ def test_retreat_arrival_records_observed_distance_not_safety(tmp_path, birth):
         body, model = PursuedRetreat(), Trace(choose="MOVE")
         body.skeleton = replace(body.skeleton, born_seq=birth)
         stop, task, session = await started(root, model, body, explore_regions=False)
+        body.session = session
         try:
             await until(lambda: bool(events(session, "RUN_ENDED")))
-            ended, = events(session, "RUN_ENDED")
-            assert (ended["outcome"], ended["reason"]) == ("SUCCESS", "DESTINATION_ARRIVED")
+            rows = events(session, "RUN_ENDED")
+            ended, = [r for r in rows if r["reason"] == "DESTINATION_ARRIVED"]
+            assert ended["outcome"] == "SUCCESS"
             if birth is None:
                 assert "retreat_observation" not in ended
             else:
+                parent, = [r for r in rows if "automatic_escape_scope" in r]
+                assert parent["reason"] == "AUTOMATIC_REAPPRAISAL"
+                assert parent["outcome"] is None
+                assert ended["parent_run_id"] == parent["run_id"]
                 evidence = ended["retreat_observation"]
                 assert evidence["before"]["distance"] == 12.
                 assert evidence["after"]["distance"] == 2.

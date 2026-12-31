@@ -6,9 +6,10 @@ HUNGER_GOAL = "hunger:SATISFY_HUNGER:self"
 FOOD_RESERVE_GOAL = "acquisition:KEEP_FOOD:self"
 RECOVERY_GOAL = "recovery:RECOVER:self"
 THREAT_GOAL = "threat:AVOID:self"
+COMBAT_GOAL = "combat:CONFRONT:self"
 REST_GOAL = "fatigue:REST:self"
 SLEEP_GOAL = "fatigue:SLEEP:self"
-SURVIVAL_GOALS = frozenset({THREAT_GOAL, REST_GOAL, SLEEP_GOAL})
+SURVIVAL_GOALS = frozenset({THREAT_GOAL, COMBAT_GOAL, REST_GOAL, SLEEP_GOAL})
 # A sampled interval or actual recovery, not a timer-triggered inference.
 _REST_SAMPLE_MS = 1000
 

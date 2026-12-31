@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from hashlib import sha256
 from itertools import chain
+from math import floor
 from string import ascii_uppercase
 from uuid import uuid4
 
@@ -114,6 +115,7 @@ from .route_construction import (
 from .sleep import SLEEP_FIELDS, SleepDreamScope, sleep_target
 from .subject_appraisal import SubjectAppraisal, subject_ref
 from .survival import (
+    COMBAT_GOAL,
     FOOD_RESERVE_GOAL,
     HUNGER_GOAL,
     RECOVERY_GOAL,
@@ -145,6 +147,7 @@ from .walk import (
     SUBJECT_START_REFUSALS,
     WALK_STRENGTH,
     ApproachOpening,
+    MoveIntentDirection,
     WalkDestination,
     frontier_target,
     frontier_views,
@@ -472,6 +475,7 @@ class Goal:
     resource_need: ResourceRequirement | None = None
     resource_parent: str | None = None
     will_evidence: WillEvidence | None = None
+    crisis: bool = False  # Current corroborated imminent danger, not a physical veto.
 
     def view(self):
         data = dict(
@@ -1314,17 +1318,17 @@ class Schema:
                 ))
                 return
 
-    def _survival_goal(self, goal_id, strength, description, sequence, *, advisory=False):
+    def _survival_goal(self, goal_id, strength, description, sequence, *, advisory=False, crisis=False):
         # Suppress repeated emission on identical samples; this is not the Goal store.
         previous = self._survival_outputs.get(goal_id)
-        current = (strength, description, advisory) if strength else None
+        current = (strength, description, advisory, crisis) if strength else None
         if previous == current:
             return
         if current is None:
             self._survival_outputs.pop(goal_id)
         else:
             self._survival_outputs[goal_id] = current
-        self.replace(Goal(goal_id, strength, description, sequence, advisory=advisory))
+        self.replace(Goal(goal_id, strength, description, sequence, advisory=advisory, crisis=crisis))
         self.survival_changed_on = sequence
 
     @property
@@ -1334,18 +1338,28 @@ class Schema:
     def danger_override(self, frame):
         return self.danger_status if frame is not None and frame.nearby_subjects is not None else _LEGACY_THREAT
 
+    @staticmethod
+    def _danger_strength(value, imminent):
+        # One strongest band, preserving the relative comparison within it.
+        return round(.9 + .1 * value, 3) if imminent else value
+
     def _assess_danger(self, frame, facts):
         """Shared current appraisal supplies evidence, not action authority."""
         update = self.appraisal.observe(frame, facts)
         self.danger_status, self.danger_subjects = update.danger_status, update.danger_subjects
-        if update.changed and (frame.nearby_subjects is not None or frame.damage is not None):
+        if update.changed and (frame.nearby_subjects is not None or frame.damage is not None
+                               or frame.attack_cue is not None):
             self.appraisal_changed_on = frame.sequence
         if frame.damage is not None:
-            self._survival_goal(THREAT_GOAL, .95, "ダメージを受けた。危険を避けたい", frame.sequence)
-        elif frame.nearby_subjects is not None:
+            self._survival_goal(THREAT_GOAL, self._danger_strength(.95, update.imminent),
+                                "ダメージを受けた。危険を避けたい", frame.sequence, crisis=update.imminent)
+        elif (frame.nearby_subjects is not None or (frame.attack_cue is not None
+                and frame.attack_cue.signal == "INCOMING_OBJECT" and update.changed)):
             if update.danger_status == 1:
-                self._survival_goal(THREAT_GOAL, update.pressure or 0,
-                                    "観測した危険源から距離を取りたい", frame.sequence)
+                self._survival_goal(THREAT_GOAL, self._danger_strength(update.pressure or 0, update.imminent),
+                                    "切迫する危険源から距離を取りたい" if update.imminent else
+                                    "観測した危険源から距離を取りたい", frame.sequence,
+                                    crisis=update.imminent)
             elif update.danger_status == 0:
                 self._survival_goal(THREAT_GOAL, 0, "", frame.sequence)
             elif (previous := self._survival_outputs.get(THREAT_GOAL)) is not None:
@@ -1355,8 +1369,46 @@ class Schema:
                                     advisory=True)
         elif facts and self.danger_status in (0, 1):
             # Legacy Body without typed subject sample keeps the old contract.
-            self._survival_goal(THREAT_GOAL, .95 if self.danger_status else 0,
-                                "危険を避けたい", frame.sequence)
+            self._survival_goal(THREAT_GOAL, self._danger_strength(.95, update.imminent) if self.danger_status else 0,
+                                "危険を避けたい", frame.sequence, crisis=update.imminent)
+        self._update_combat_motive(update, frame, facts)
+
+    def refresh_combat_motive(self, frame):
+        """Reconsider the same current motive after separately verified exchange evidence."""
+        if frame is not None and frame.percepts and frame.body_change != "DIED":
+            self._update_combat_motive(
+                self.appraisal.current_response(), frame,
+                {row.type: row.value for row in frame.percepts if row.subject == "self"},
+            )
+
+    def _update_combat_motive(self, update, frame, facts):
+        # Separate motives, not assessments: a witnessed danger supplies
+        # both possible purposes. Soul remains ordinary L1 context.
+        if self.appraisal.incoming_only():
+            self._survival_goal(COMBAT_GOAL, 0, "", frame.sequence)
+        elif update.danger_status == 1 and (frame.nearby_subjects is not None or frame.damage is not None or facts):
+            pressure = update.pressure or .95
+            rows = tuple(r for r in self.appraisal.view() if r.get("current") == "OBSERVED"
+                         and r.get("danger") in ("OBSERVED_HARM", "KNOWN_DANGER"))
+            health = facts.get("BodyHealth", next((r.get("current_hp") for r in rows
+                                                   if r.get("current_hp") is not None), None))
+            strength = pressure * (.65 + .35 * health / LIMITS["BodyHealth"]) if health is not None else pressure * .8
+            # Relative exchange experience is evidence for competing desire,
+            # never a physical veto; uncertain comparisons stay neutral.
+            evidence = tuple(r["combat_confidence"] * (1 if r["combat"] == "FAVORABLE" else -1)
+                             for r in rows if r.get("combat") in ("FAVORABLE", "UNFAVORABLE")
+                             and r.get("combat_confidence", 0))
+            comparison = min(evidence, default=0)  # a known adverse threat isn't neutralized by an unknown one
+            strength = round(max(.1, min(1., strength * (1 + .12 * comparison))), 2)
+            self._survival_goal(COMBAT_GOAL, self._danger_strength(strength, update.imminent),
+                                "切迫する危険源に対峙し、危険を解消したい" if update.imminent else
+                                "観測した危険源に対峙し、危険を解消したい",
+                                frame.sequence, crisis=update.imminent)
+        elif update.danger_status == 0:
+            self._survival_goal(COMBAT_GOAL, 0, "", frame.sequence)
+        elif update.danger_status is None and (previous := self._survival_outputs.get(COMBAT_GOAL)) is not None:
+            self._survival_goal(COMBAT_GOAL, previous[0], "危険源の現在位置はまだ不明", frame.sequence,
+                                advisory=True)
 
     def _observe_survival(self, frame):
         facts = {row.type: row.value for row in frame.percepts if row.subject == "self"}
@@ -1448,7 +1500,7 @@ class Skill:
         """Result witnesses are independent of the Goal's selection premises."""
         if self.operation in CREATE_GOALS:
             return creation_evidence_fields(self.operation, self.target)
-        if self.operation == "ATTACK" and self.meter == "Mob":
+        if (self.operation, self.meter) in (("ATTACK", "Mob"), ("BRACE", "DefenseAvailable")):
             return ()
         if self.operation in ("DIG", "ACQUIRE", "LOOK", *EQUIPMENT_OPERATIONS, *AGRO_OPERATIONS, *MENU_OPERATIONS):
             return ()
@@ -1481,7 +1533,8 @@ FOOD_NEED = TargetNeed(Schema.rules["BodyHunger"][0], NeedTargetType.FOOD)
 RESERVE_FOOD_NEED = TargetNeed(FOOD_RESERVE_GOAL, NeedTargetType.FOOD, minimum=FOOD_CARRY_RESERVE)
 FOOD_NEEDS = (FOOD_NEED, RESERVE_FOOD_NEED)
 FOOD_NEED_GOALS = frozenset(target.goal_id for target in FOOD_NEEDS)
-BRACE = Skill("BRACE", "BRACE", "Threat", "self")
+BRACE = Skill("BRACE", "BRACE", "Threat", "self")  # Legacy abstract mock Body contract.
+DEFENSE_BRACE = Skill("BRACE", "BRACE", "DefenseAvailable", "self")
 SKILLS = (
     _EAT_TEMPLATE,
     Skill("REST", "REST", "BodyHealth", "self"),
@@ -1556,6 +1609,10 @@ class Candidate:
     motive_refs: tuple[str, ...] = ()  # Other independently eligible motives for the same action.
     effect_reversal: bool = False  # Learned ranking, never an execution restriction.
     local_step: FrontierAttempt | None = None  # Exact current waypoint evidence, not a horizon.
+    move_intent: MoveIntentDirection | None = None
+    move_intent_scope: tuple | None = None
+    move_intent_origin: tuple | None = None
+    move_intent_danger: tuple | None = None  # admission-time danger identity, not a rendered rank
 
     @property
     def hunt_subject(self):
@@ -1584,6 +1641,13 @@ class Candidate:
         return x * dx + z * dz > abs(x * dz - z * dx)
 
     def same_retry_target(self, stale):
+        if self.move_intent is not None or stale.move_intent is not None:
+            # The selected unknown direction is not a certified walking grant.
+            return (self.move_intent is not None and self.move_intent == stale.move_intent
+                    and self.move_intent_scope == stale.move_intent_scope
+                    and self.move_intent_origin == stale.move_intent_origin
+                    and self.move_intent_danger == stale.move_intent_danger
+                    and self.retreat_scope == stale.retreat_scope)
         if self.descent is not None or stale.descent is not None:
             return (self.descent is not None and stale.descent is not None
                     and (self.descent.cell, self.descent.drop_height, self.descent_scope)
@@ -1629,6 +1693,11 @@ class Candidate:
 
     def view(self, *, annotate_low=True, include_assessment=True, include_motives=True):
         result = dict(skill=asdict(self.skill), goal_id=self.goal_id, score=self.score)
+        if self.move_intent is not None:
+            result["exploration_move"] = dict(direction=self.move_intent.control,
+                max_blocks=FRONTIER_DISTANCE, route_ahead="UNKNOWN",
+                first_step="UNCONFIRMED", qualification_reason=self.move_intent.reason,
+                requires_body_probe=True)
         if self.descent is not None:
             result["intentional_descent"] = {"drop_blocks": self.descent.drop_height, "landing": self.descent.cell, "damage": "UNKNOWN"}
         if include_assessment and self.assessment is not None:
@@ -1684,7 +1753,8 @@ def aggregate_candidates(candidates):
             skill, candidate.question_depth, candidate.question_opening,
             candidate.goal_id if skill.operation == "THINK" else None,
             candidate.speech, candidate.inspection, candidate.approach, candidate.missing_target,
-            candidate.frontier, candidate.local_step, candidate.retreat_heading, candidate.retreat_scope,
+            candidate.frontier, candidate.local_step, candidate.move_intent,
+            candidate.move_intent_scope, candidate.move_intent_origin, candidate.retreat_heading, candidate.retreat_scope,
             candidate.retreat_vector, candidate.descent, candidate.descent_scope,
             candidate.hunt_scope, candidate.hunt_subject, candidate.look_direction,
             candidate.interruption_target, candidate.resuming, candidate.experiment,
@@ -1724,6 +1794,9 @@ def active_target(runs, skill, *, exclude_run_id=None):
         and (
             run["operation"] in CREATE_GOALS and skill.operation in CREATE_GOALS
             or run["operation"] in EQUIPMENT_OPERATIONS and skill.operation in EQUIPMENT_OPERATIONS
+            or run["operation"] == skill.operation == "MOVE"
+            and (run["target"].startswith("intent:") or skill.target.startswith("intent:")
+                 or run.get("automatic_escape_scope") is not None)
             or run["operation"] == skill.operation
             and skill.target in (run["target"], run.get("bound_target"))
             or run["operation"] in GATHER_OPERATIONS and skill.operation in GATHER_OPERATIONS
@@ -1738,6 +1811,9 @@ class Capability:
     def __init__(self, perception, memory, *, explore_regions=False, idle_explore_seconds=None, idle_clock=None,
                  frontier_supported=False):
         self.frontier_supported = frontier_supported
+        self.move_intent_supported = False
+        self._intent_episode = None
+        self._attempted_intents = {}
         self.frontier = explore_regions and frontier_supported and idle_explore_seconds is None
         self.perception = perception
         self.memory = memory
@@ -1875,6 +1951,11 @@ class Capability:
                     )
         if "threat" in values and self.danger_override() is not _LEGACY_THREAT:
             values["threat"] = self.danger_override()
+        # During a current danger, the ordinary choice may account for the
+        # observed defensive ability. This is neither permission nor a claim
+        # that an attack has been blocked.
+        if frame is not None and "BRACE" in self.operations and values.get("threat") == 1:
+            values["defense_available"] = frame.defense_available
         if (include_episode and self.exploration is not None
                 and self.exploration.fatigue.opening is not None):
             values["fatigue_opening"] = self.exploration.fatigue.opening
@@ -2518,7 +2599,6 @@ class Capability:
         """Apply current long-goal stimulus to the very same physical work bindings."""
         p, frame = self.perception, self.perception.body_frame
         if (frame is None or self.long_goal_scope() is None or not p.body_available
-                or not self.danger_clear() or self.witnessed_danger() or self.threat_active()
                 or p.get("Sleeping").state.value == 1 or p.get("Resting").state.value == 1):
             return ()
         rows = []
@@ -2529,6 +2609,14 @@ class Capability:
             if goal is None:
                 continue
             item, kind = condition.subject, condition.kind
+            if not self.danger_clear() or self.witnessed_danger() or self.threat_active():
+                # Accept only the ordinary current observations/travel choices,
+                # not multi-step work or an experimental edit in danger.
+                if condition in active:
+                    rows.extend(self._observation_search(goal, focus_cell=condition.cell))
+                    if kind == "inventory":
+                        rows.extend(self._move_intent_offers(goal, motive=SEARCH_REQUIREMENT_MOTIVE))
+                continue
             if condition not in active:
                 # No old target, grant or edit survives an unreadable sample.
                 # A known accepted location/fixture/terrain/plot may be
@@ -2594,6 +2682,8 @@ class Capability:
                 # proof that the accepted purpose is impossible. Share the
                 # same bounded observation/search mechanism as other Needs.
                 rows.extend(self._observation_search(goal, focus_cell=condition.cell))
+                if kind == "inventory":
+                    rows.extend(self._move_intent_offers(goal, motive=SEARCH_REQUIREMENT_MOTIVE))
         return tuple(rows)
 
     def _outcome_probe_candidates(self):
@@ -2946,8 +3036,8 @@ class Capability:
                     and self._interest_closed.get(ROUTE_REVIEW_GOAL, -1) < goal.sequence):
                 opening = self._route_review_opening
                 if opening is not None and opening[0] == goal.sequence:
-                    _, (_, start_local, start_choices) = opening
-                    changed = local_material_changed(start_local, local, route.reason) or bool(
+                    _, (start_key, start_local, start_choices) = opening
+                    changed = start_key != key or local_material_changed(start_local, local, route.reason) or bool(
                         choices and not start_choices)
                 if not changed:
                     return False
@@ -2963,6 +3053,8 @@ class Capability:
         self.replace(Goal(ROUTE_REVIEW_GOAL, 0.15,
             ("観測した空間を生活に適するよう整えたい。何を変更するとよいか考えたい"
              if isinstance(route, ShelterReview) else
+             "移動経路が未確認なので、観測できた地形をどう確かめるか考えたい"
+             if route.reason == "ROUTE_UNKNOWN" else
              "移動経路が見つからない場所で、観測できた地形の変更が役立つか考えたい"),
             p.body_sequence, review=route))
         return True
@@ -3175,7 +3267,6 @@ class Capability:
         p, frame = self.perception, self.perception.body_frame
         need = goal.resource_need
         if (frame is None or goal.resource_parent not in self.goals or self.motive_scope() is None
-                or self.threat_active() or self.witnessed_danger()
                 or p.get("Resting").state.value == 1 or p.get("Sleeping").state.value == 1):
             return ()
         count = self._current_inventory(need.resource)
@@ -3189,7 +3280,6 @@ class Capability:
         if (option is None or frame is None or option.scope != self.motive_scope()
                 or not self._need_current(goal.requirement_parent)
                 or not self._rule_present(frame, option.rule)
-                or self.threat_active() or self.witnessed_danger()
                 or p.get("Resting").state.value == 1 or p.get("Sleeping").state.value == 1):
             return ()
         stock = self._current_inventory(option.item)
@@ -3199,9 +3289,118 @@ class Capability:
 
     def _resource_search(self, goal, item):
         outcomes = list(self._inventory_candidates(item, goal))
+        if self.witnessed_danger() or self.threat_active():
+            outcomes = [c for c in outcomes if c.skill.operation == "ACQUIRE"]
         if outcomes:
             return tuple(outcomes)
-        return self._observation_search(goal)
+        outcomes = self._observation_search(goal)
+        return (*outcomes, *self._move_intent_offers(goal, motive=SEARCH_REQUIREMENT_MOTIVE))
+
+    def _move_intent_episode(self):
+        p, frame = self.perception, self.perception.body_frame
+        if (frame is None or not p.body_available or frame.subject_origin is None
+                or frame.subject_scope is None or self._frame_scopes(frame) - {frame.subject_scope}):
+            return None
+        scope = p.self_id, p.session_id, p.body_epoch, frame.subject_scope
+        return scope, tuple(map(floor, frame.subject_origin))
+
+    def _move_intent_danger(self):
+        rows = self.exploration.danger_subjects if self.exploration is not None else ()
+        return (self.threat_active(), self.witnessed_danger(),
+                frozenset((r.entity_id, r.born_seq, r.kind) for r in rows))
+
+    def _move_intent_suppressed(self, row):
+        """An earlier read-only recheck is a fading judgement, not impossibility."""
+        frame = self.perception.body_frame
+        if frame is None or self._move_intent_episode() != self._intent_episode:
+            return False
+        evidence = self._attempted_intents.get(row.target)
+        if evidence is None:
+            return False
+        weight, observed_at, sequence = evidence
+        # Only a later accepted Body observation can mature an attempt. A
+        # repeated compile, raw clock, or backwards timestamp cannot open it.
+        return (frame.sequence <= sequence or frame.observed_at < observed_at
+                or decayed_weight(weight, frame.observed_at - observed_at,
+                                  half_life_ms=OBSERVED_HALF_LIFE_MS) > .5)
+
+    def _move_intent_offers(self, goal, *, motive=None):
+        """Current speculative directions; weak evidence permits a fresh read, never a grant."""
+        p, frame = self.perception, self.perception.body_frame
+        if (not self.move_intent_supported or not self.frontier or "MOVE" not in self.operations
+                or not p.body_available or frame is None
+                or p.get("Stationary").state.value != 1
+                or p.get("Resting").state.value == 1 or p.get("Sleeping").state.value == 1):
+            return ()
+        episode = self._move_intent_episode()
+        if episode is None:
+            return ()
+        scope, _ = episode
+        # No mutation during candidate enumeration. Only selected read-only
+        # attempts contribute evidence; old Body and cell keys cannot leak.
+        granted_controls = ({view.control for view in frontier_views(frame.walk)}
+                            if walk_grant(p) is not None and frame.walk is not None else set())
+        return tuple(Candidate(Skill("MOVE", "MOVE", "StepOpen", row.target), goal.goal_id,
+                                min(goal.strength, WALK_STRENGTH), action_motive=motive,
+                                move_intent=row, move_intent_scope=scope,
+                                move_intent_origin=tuple(frame.subject_origin),
+                                move_intent_danger=self._move_intent_danger())
+                     for row in frame.move_intent_directions
+                     if row.status == "UNKNOWN" and not self._move_intent_suppressed(row)
+                     and row.control not in granted_controls)
+
+    def admit_move_intent(self, candidate):
+        episode = self._move_intent_episode()
+        if episode is None or not self.current_move_intent(candidate):
+            return False
+        if episode != self._intent_episode:
+            self._intent_episode = episode
+            self._attempted_intents.clear()
+        frame = self.perception.body_frame
+        previous = self._attempted_intents.get(candidate.skill.target)
+        weight = 0. if previous is None else decayed_weight(
+            previous[0], frame.observed_at - previous[1], half_life_ms=OBSERVED_HALF_LIFE_MS)
+        remember_recent(self._attempted_intents, candidate.skill.target,
+                        (min(8., weight + 1.), frame.observed_at, frame.sequence), 64)
+        return True
+
+    def current_move_intent(self, candidate):
+        return any(c.move_intent is not None and c.goal_id == candidate.goal_id
+                   and c.skill == candidate.skill and c.same_retry_target(candidate)
+                   for c in self.candidates(goal_limit=None, all_motives=True))
+
+    def move_intent_current_scope(self, candidate):
+        episode = self._move_intent_episode()
+        p = self.perception
+        return (episode is not None and episode[0] == candidate.move_intent_scope
+                and tuple(p.body_frame.subject_origin) == candidate.move_intent_origin
+                and p.get("Stationary").state.value == 1
+                and p.get("Resting").state.value != 1 and p.get("Sleeping").state.value != 1
+                and self._move_intent_danger() == candidate.move_intent_danger
+                and (candidate.action_motive != RETREAT_MOTIVE or self.retreat_still_current(candidate))
+                and candidate.goal_id in self.goals)
+
+    def finish_move_intent(self, candidate, reason):
+        if self._move_intent_episode() != self._intent_episode:
+            return
+        evidence = self._attempted_intents.get(candidate.skill.target)
+        if evidence is None:
+            return
+        weight, observed_at, sequence = evidence
+        # Transient owner/cancellation refusals are not a physical premise.
+        if reason in {"BUSY", "STOPPING_BEFORE_START"}:
+            # No physical read occurred. Retract this attempt's added
+            # weight, preserving the earlier judgement's remaining mass.
+            if weight <= 1.:
+                self._attempted_intents.pop(candidate.skill.target, None)
+            else:
+                self._attempted_intents[candidate.skill.target] = (weight - 1., observed_at, sequence)
+            return
+        frame = self.perception.body_frame
+        if frame is not None and frame.sequence > sequence and frame.observed_at >= observed_at:
+            # A completed recheck can include later accepted observations.
+            # Count from that observed result, not request wall-clock time.
+            self._attempted_intents[candidate.skill.target] = (weight, frame.observed_at, frame.sequence)
 
     def _local_step_candidates(self, goal, frame, *, motive=None, focus_cell=None):
         if self.area is None or frame is None or "MOVE" not in self.operations:
@@ -4429,13 +4628,13 @@ class Capability:
         p = self.perception
         frame = p.body_frame
         goal = self.goals.get(THREAT_GOAL)
-        if (goal is None or "MOVE" not in self.operations or frame is None or frame.walk is None
+        if (goal is None or "MOVE" not in self.operations or frame is None
                 or p.get("AtShelter").state.value == 1):
             return
         walk = frame.walk
         target = adjacent_target(p)
         if self.danger_override() is _LEGACY_THREAT:
-            if (target is not None and walk.retreat_clearance and p.get("Threat").frame is frame
+            if (walk is not None and target is not None and walk.retreat_clearance and p.get("Threat").frame is frame
                     and p.get("Threat").state.value == 1):
                 yield Candidate(Skill("MOVE", "MOVE", "StepOpen", target), THREAT_GOAL,
                                 goal.strength, action_motive=RETREAT_MOTIVE)
@@ -4443,10 +4642,20 @@ class Capability:
         scope = self.retreat_scope()
         if not self.witnessed_danger() or scope is None:
             return
+        def escape_profile(choice):
+            # Only the scoped observed incarnation may own a continuing
+            # escape. A legacy/reflex step and a deliberate drop stay DIRECT.
+            chosen_scope = choice.retreat_scope
+            if (chosen_scope is not None and chosen_scope[1][1] is not None
+                    and chosen_scope[0][3] is not None and frame.subject_scope == chosen_scope[0][3]
+                    and choice.descent is None and p.get("BodyInWater").state.value != 1):
+                return replace(choice, skill=replace(choice.skill, profile="AUTOMATIC"))
+            return choice
+
         source = walk_grant(p)
         routed = set()
         choices = []
-        if source is not None and self.frontier_supported and walk.frontiers:
+        if source is not None and self.frontier_supported and walk is not None and walk.frontiers:
             attempts = self.area.move_attempts(frame) if self.frontier and self.area is not None else None
             for view in frontier_views(walk):
                 gain = self._retreat_gain(view.direction_xz)
@@ -4463,8 +4672,8 @@ class Capability:
                     THREAT_GOAL, goal.strength, frontier=attempt,
                     action_motive=RETREAT_MOTIVE, retreat_heading=heading, retreat_scope=scope,
                     retreat_vector=view.direction_xz)))
-        gain = self._retreat_gain(walk.direction_xz)
-        if target is not None and walk.retreat_clearance and gain is not None:
+        gain = self._retreat_gain(walk.direction_xz) if walk is not None else None
+        if target is not None and walk is not None and walk.retreat_clearance and gain is not None:
             heading = tuple(round(v * 1000) for v in walk.direction_xz)
             if heading not in routed:
                 choices.append((gain, Candidate(Skill("MOVE", "MOVE", "StepOpen", target), THREAT_GOAL,
@@ -4506,7 +4715,27 @@ class Capability:
                 # Ranking a newly available outward lane cannot revoke the
                 # already chosen tangential intent. Its current Body grant
                 # and non-inward geometry must nevertheless both be positive.
-                yield choice
+                yield escape_profile(choice)
+
+        # A read-only probe may discover a physically qualified escape even
+        # when no walking grant exists. Geometry expresses the chosen desire,
+        # never safety or route authority. Proven candidates precede these.
+        # A physical dispatch recheck cannot treat these offers as grants.
+        # Ordinary escape admission can separately retain a selected
+        # direction via a currently offered read-only intent.
+        if selected is not None:
+            return
+        for intent in self._move_intent_offers(goal, motive=RETREAT_MOTIVE):
+            vector = intent.move_intent.direction_xz
+            gain = self._retreat_gain(vector)
+            if gain is None:
+                continue
+            original_scope = selected.retreat_scope if selected is not None else scope
+            choice = replace(intent, score=intent.score if choices else goal.strength,
+                             retreat_heading=tuple(round(v*1000) for v in vector),
+                             retreat_scope=original_scope, retreat_vector=vector)
+            if self.retreat_still_current(choice):
+                yield escape_profile(choice)
 
     def defensive_attacks(self):
         p = self.perception
@@ -4574,7 +4803,9 @@ class Capability:
         p = self.perception
         key = goal.goal_id
         if key == THREAT_GOAL:
-            return self.retreat_candidate() is not None or bool(self.defensive_attacks())
+            return self.retreat_candidate() is not None
+        if key == COMBAT_GOAL:
+            return bool(self.defensive_attacks())
         if key == SLEEP_GOAL:
             return "SLEEP" in self.operations and (
                 self.current_sleep_review() is not None or sleep_target(p) is not None
@@ -4814,8 +5045,8 @@ class Capability:
                           and frame.walk.route_only and bool(frame.walk.frontiers)
                           and walk_grant(p) is not None)
         if (
-            (ordinary is None and food is None) or frame is None or not p.body_available or self.witnessed_danger()
-            or self.threat_active() or (p.get("Stationary").state.value == 0 and not floating_route)
+            (ordinary is None and food is None) or frame is None or not p.body_available
+            or (p.get("Stationary").state.value == 0 and not floating_route)
             or p.get("Resting").state.value == 1 or p.get("Sleeping").state.value == 1
         ):
             return ()
@@ -4894,6 +5125,7 @@ class Capability:
         for goal in (food, ordinary):
             if goal is not None:
                 options.extend(self._local_step_candidates(goal, frame, motive=motive if goal is food else None))
+                options.extend(self._move_intent_offers(goal, motive=motive if goal is food else None))
         return tuple(options)
 
     def home_candidates(self):
@@ -4902,7 +5134,7 @@ class Capability:
         frame = p.body_frame
         goal = self.goals.get(HOME_GOAL)
         if (goal is None or frame is None or "MOVE" not in self.operations
-                or not p.body_available or self.witnessed_danger() or self.threat_active()
+                or not p.body_available
                 or p.get("Resting").state.value == 1 or p.get("Sleeping").state.value == 1):
             return ()
         home = home_destination(p)
@@ -5009,10 +5241,14 @@ class Capability:
         def priority(goal):
             if goal.goal_id != VERIFY_GOAL or verification is None:
                 strength = discounted.get(goal.goal_id, goal.strength) if goal.goal_id not in normal else goal.strength
-                return -strength, goal.goal_id
+                # Explicit current crisis shares the highest band with an
+                # actual maximum-strength existing bodily emergency. All
+                # still compete on relative strength; no forced action.
+                urgent = goal.crisis or (goal.goal_id in (HUNGER_GOAL, RECOVERY_GOAL) and strength >= 1)
+                return -int(urgent), -strength, goal.goal_id
             # Replacing a duplicate with verification keeps the prior tie basis.
             label = STEP_GOAL if ordinary is not None and ordinary.strength == verification.score else VERIFY_GOAL
-            return -verification.score, label
+            return 0, -verification.score, label
 
         return sorted(goals, key=priority)
 
@@ -5285,7 +5521,7 @@ class Capability:
                     yield replace(
                         candidate, goal_id=AREA_GOAL, score=AREA_STRENGTH, action_motive=motives.get(AREA_GOAL),
                     )
-            elif candidate.goal_id != THREAT_GOAL and motives.get(candidate.goal_id) is not None:
+            elif candidate.goal_id not in (THREAT_GOAL, COMBAT_GOAL) and motives.get(candidate.goal_id) is not None:
                 yield replace(candidate, action_motive=motives[candidate.goal_id])
             else:
                 yield candidate
@@ -5417,31 +5653,12 @@ class Capability:
         if HOME_GOAL in allowed:
             yield from self.home_candidates()
         if THREAT_GOAL in allowed:
-            retreats = tuple(self.retreat_candidates())
-            retreat = retreats[0] if retreats else None
+            yield from self.retreat_candidates()
+        if COMBAT_GOAL in allowed:
             attacks = self.defensive_attacks()
-            attack = None
             if attacks:
-                goal = self.goals[THREAT_GOAL]
-                score = goal.strength
-                health = self.perception.get("BodyHealth")
-                # Both tactics satisfy the same danger-avoidance desire.
-                # Known injury gives a witnessed escape a relative preference;
-                # never make melee impossible merely because it is risky, and
-                # do not reduce the sole executable defense when no escape exists.
-                if (retreat is not None and health.frame is self.perception.body_frame
-                        and health.state.value is not None):
-                    score *= 0.5 + 0.5 * health.state.value / LIMITS["BodyHealth"]
-                attack = Candidate(attacks[0], THREAT_GOAL, score)
-            if retreat is not None and (attack is None or retreat.score > attack.score):
-                yield from retreats
-                if attack is not None:
-                    yield attack
-            else:
-                if attack is not None:
-                    yield attack
-                if retreat is not None:
-                    yield from retreats
+                goal = self.goals[COMBAT_GOAL]
+                yield Candidate(attacks[0], COMBAT_GOAL, goal.strength)
         if GATHER_GOAL in allowed:
             goal = self.goals[GATHER_GOAL]
             frame = self.perception.body_frame
@@ -5642,7 +5859,7 @@ def compact_select(body, max_chars, *, minimum=False):
 
 
 def fit_select_view(body, choices, max_chars, *, ranked=(), subject_move=None, minimum=False,
-                    compare_defense=None):
+                    compare_defense=None, previously_presented=()):
     """Fit the ordinary priority slots using only candidates that can be shown."""
     def fits(view):
         return len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) <= max_chars
@@ -5719,8 +5936,9 @@ def fit_select_view(body, choices, max_chars, *, ranked=(), subject_move=None, m
     # workable alternative. Preserve the ordinary rank, at most two Goals,
     # presentation order, and the same complete Soul/current safety facts.
     priority = {key: rank for rank, key in enumerate(ranked)}
+    shown = set(previously_presented)
     order = sorted(range(len(choices)), key=lambda i: (
-        choices[i].optional_depth, priority[choices[i].goal_id], -choices[i].score, i,
+        choices[i].optional_depth, priority[choices[i].goal_id], i in shown, -choices[i].score, i,
     ))
     if minimum:
         # The actual wire token limit is checked once more by the same
@@ -5755,14 +5973,21 @@ class Context:
         self.capability = capability
         self.active = lambda: ()
         self.blocked = lambda _: False
+        self.block_reason = None  # optional exact owner diagnostic, not an authority source
         self.request_decision = lambda: None
         self._recent_damage = None
         self._recent_look = None
         self._offered_question: Candidate | None = None
         self._last_choices: tuple[Candidate, ...] = ()
+        # An actual L1 response acknowledges which motives were presented;
+        # an opportunity preview, a failed compile or an unissued request does not.
+        self._motive_presentation_scope = None
+        self._motive_presentations = {}
+        self._binding_presentations = {}
         self._deferred_premise = None
         self._deferred_choices = set()
         self._body_opportunity_input = None
+        self._move_intent_screen = None
         self._body_opportunities = frozenset()
         self._presented_intrinsic: dict[str, int] = {}
         self.select_input_limit = lambda: 4096
@@ -5780,6 +6005,11 @@ class Context:
         capability.question_presentable = self.think_input_fits
         capability.ordinary_work = self._has_ordinary_work
         capability.idle_busy = lambda: bool(tuple(self.active()))
+
+    def _blocked_reason(self, operation):
+        reason = self.block_reason(operation) if self.block_reason is not None else None
+        # Legacy Body integrations still use the original Boolean predicate.
+        return reason if reason is not None else "BLOCKED_OPERATION" if self.blocked(operation) else None
 
     @staticmethod
     def body_active(active):
@@ -5822,7 +6052,13 @@ class Context:
             skill = candidate.skill
             goal = cap.goals.get(candidate.goal_id)
             target = skill.target
-            if candidate.descent is not None:
+            if candidate.move_intent is not None:
+                # A declined speculative direction must not consume the
+                # later independent physical grant in that same direction.
+                # Keep its material evidence, not vector/ticket jitter.
+                target = ("move_intent", candidate.move_intent.meaning,
+                          candidate.move_intent_scope, candidate.retreat_scope)
+            elif candidate.descent is not None:
                 target = ("descent", candidate.descent.cell, candidate.descent.drop_height, candidate.descent_scope)
             elif candidate.retreat_heading is not None:
                 target = ("retreat", candidate.retreat_heading)
@@ -5875,7 +6111,7 @@ class Context:
         # samples, or one operation's transient offer. An operation that loses
         # its qualification is tracked separately by the actual eligible set.
         facts = tuple((name, current.get(name)) for name in (
-            "hunger", "health", "bread", "apple", "threat", "daylight",
+            "hunger", "health", "bread", "apple", "threat", "daylight", "defense_available",
         ))
         # For DEFER identity, only a positively established rest/sleep
         # episode is a changed opportunity. UNKNOWN -> 0 without such an
@@ -5905,7 +6141,7 @@ class Context:
         for candidate, key in zip(rows, self.decision_choices(rows), strict=True):
             goal = cap.goals.get(candidate.goal_id)
             purpose = None if goal is None else (
-                goal.description, round(goal.strength, 2), goal.resource_need,
+                goal.description, round(goal.strength, 2), goal.crisis, goal.resource_need,
                 goal.resource_parent, goal.requirement, goal.requirement_parent,
                 # Goal retains its proposed condition, while the observed
                 # quantity may progress in the world before it is achieved.
@@ -5958,6 +6194,66 @@ class Context:
         ):
             return goal  # Capture exact fitted observation, without consuming it.
         return None
+
+    def motive_presentation(self, options):
+        p = self.capability.perception
+        scope = (p.self_id, p.session_id, p.body_epoch, self.capability.motive_scope())
+        goals = tuple(dict.fromkeys(
+            candidate.goal_id for candidate in options.values() if candidate is not None
+        ))
+        bindings = self.decision_choices(options.values())
+        return scope, goals, bindings
+
+    def acknowledge_motive_presentation(self, presentation):
+        scope, goals, bindings = presentation
+        p = self.capability.perception
+        if not p.body_available or scope != self.motive_presentation({})[0] or not goals:
+            return False
+        if scope != self._motive_presentation_scope:
+            self._motive_presentation_scope = scope
+            self._motive_presentations.clear()
+            self._binding_presentations.clear()
+        for goal in goals:
+            # One bounded, volatile last-presentation order, not a Goal veto.
+            remember_recent(self._motive_presentations, goal, None, 256)
+        for binding in bindings:
+            remember_recent(self._binding_presentations, binding, None, 256)
+        return True
+
+    def _previously_presented(self, choices):
+        if self._motive_presentation_scope != self.motive_presentation({})[0]:
+            return ()
+        return tuple(i for i, binding in enumerate(self.decision_choices(choices))
+                     if binding in self._binding_presentations)
+
+    def _presentation_rank(self, ranked):
+        """Ordinary strongest purpose plus a fair opportunity for other motives."""
+        # The strongest crisis motive should face its other tactic in the
+        # same ordinary choice when both are already qualified. Deferred or
+        # physically unavailable candidates never enter ranked.
+        if ranked and ranked[0] in (THREAT_GOAL, COMBAT_GOAL):
+            companion = COMBAT_GOAL if ranked[0] == THREAT_GOAL else THREAT_GOAL
+            if companion in ranked:
+                return (ranked[0], companion, *(g for g in ranked if g not in (ranked[0], companion)))
+        if len(ranked) <= 2 or self._motive_presentation_scope != self.motive_presentation({})[0]:
+            return ranked
+        # Keep the strongest motive, never impose a specific action. The
+        # second ordinary slot gives precedence to a currently qualified
+        # motive which has had less opportunity to be judged by L1.
+        def idle(goal_id):
+            goal = self.capability.goals.get(goal_id)
+            return goal is not None and (goal.idle_landmark is not None or goal.action_motive == IDLE_VIEW)
+
+        # Idle openings deliberately follow ordinary work. Once actual
+        # ordinary options are declined, the existing DEFER page may expose
+        # idle imagination; fairness must not promote it ahead of a duty.
+        ordinary = tuple(goal for goal in ranked if not idle(goal))
+        if len(ordinary) < 2:
+            return ranked
+        order = {goal: i for i, goal in enumerate(self._motive_presentations)}
+        primary = ordinary[0]
+        rank = min(ordinary[1:], key=lambda goal: order.get(goal, -1))
+        return (primary, rank, *(goal for goal in ranked if goal not in (primary, rank)))
 
     def note_question_selected(self, candidate):
         # A selected opening that could not start can be reconsidered after
@@ -6040,15 +6336,46 @@ class Context:
             (row.operation, row.target, row.cell, row.block) for row in cap.terrain_bindings()
             if type(row.obstruction) is RouteObstruction
         )) if type(frame.route_obstruction) is RouteObstruction else None
+        # An owner/active-target gate is independent of terrain and bodily
+        # evidence. Observe only semantic changes in the existing predicates,
+        # never a timer, a run ID, or an invented positive physical grant.
+        gates = tuple((operation, self._blocked_reason(operation))
+                      for operation in sorted(cap.operations | {"THINK", "CHAT"}))
+        occupied = frozenset((row["operation"], row["target"], row.get("bound_target"),
+                              row.get("automatic_escape_scope") is not None)
+                             for row in self.active())
         evidence = (motion, frame.observed_objects, frame.environment_cells or None,
                     frame.environment_features, frame.observed_entity_kinds or None, tuple(sorted(set(renewed))),
-                    authority_held, escape, passage)
+                    authority_held, escape, passage,
+                    tuple((row.meaning, cap._move_intent_suppressed(row) if row.status == "UNKNOWN" else False)
+                          for row in frame.move_intent_directions), gates, occupied)
         source = scope, facts, evidence
         prior = self._body_opportunity_input
         if not refresh and not hinted and source == prior:
             return None
         self._body_opportunity_input = source
         choices = self.presentable(observe_defer=True)
+        if trace.active():
+            # No raw IDs/coordinates; only changes in the visible eligibility
+            # gates and real fitted choices. A missing menu is not itself proof
+            # of the precise exclusion predicate or physical impossibility.
+            directions = frame.move_intent_directions
+            screen = (dict(unknown=sum(row.status == "UNKNOWN" for row in directions),
+                           blocked=sum(row.status == "BLOCKED" for row in directions),
+                           body_available=p.body_available, authority_held=authority_held,
+                           move_supported=cap.move_intent_supported and cap.frontier and "MOVE" in cap.operations,
+                           scoped=cap._move_intent_episode() is not None,
+                           stationary=p.get("Stationary").state.value,
+                           threat_active=cap.threat_active(), witnessed_danger=cap.witnessed_danger(),
+                           resting=p.get("Resting").state.value, sleeping=p.get("Sleeping").state.value,
+                           move_blocked=self._blocked_reason("MOVE") is not None,
+                           move_block_reason=self._blocked_reason("MOVE"),
+                           intent_presentable=sum(c.move_intent is not None for c in choices))
+                      if directions else None)
+            if screen != self._move_intent_screen:
+                if screen is not None:
+                    trace.emit("context.move_intent_screen", compile_seq=p.body_sequence, **screen)
+                self._move_intent_screen = screen
         current = frozenset(choice_keys(choices))
         # Reuse the existing offered-opening screen: an unchanged already
         # presented question remains visible on another genuine wake, but
@@ -6267,7 +6594,7 @@ class Context:
                 and any(
                     goal.sequence == frame.sequence and (
                         goal.goal_id in (REST_GOAL, SLEEP_GOAL)
-                        or goal.goal_id == THREAT_GOAL and self._unoffered_choice())
+                        or goal.goal_id in (THREAT_GOAL, COMBAT_GOAL) and self._unoffered_choice())
                     and cap._survival_can_compete(goal)
                     for goal in cap.goals.values()
                 )
@@ -7646,6 +7973,14 @@ class Context:
             latest_rest() if skill.skill_id == "REST" else
             next((event["payload"] for event in recent if same_skill(event)), None)
         )
+        if (candidate.move_intent is not None and last is not None and last["outcome"] is None
+                and last["reason"].startswith("MOVE_INTENT_")):
+            # The terminal is a failed read-only requalification, not an
+            # issued MOVE. Capability already checked this exact current
+            # UNKNOWN binding's observation-scoped retry judgement. Applying
+            # the generic physical MOVE's unchanged return-margin veto here
+            # would turn weakened uncertainty into an indefinite exclusion.
+            return None
         if (skill.skill_id == "REST" and last is not None
                 and (last["outcome"], last["reason"]) == ("SUCCESS", "RESTED_NO_RECOVERY")):
             # The latest confirmed pause supersedes older physical failures.
@@ -7716,7 +8051,7 @@ class Context:
         recent = self.state.continuity.recent()
         current = None
         for candidate in bound:
-            if self.blocked(candidate.skill.operation) or active_target(active, candidate.skill):
+            if self._blocked_reason(candidate.skill.operation) is not None or active_target(active, candidate.skill):
                 return True  # Pending work is not idle.
             if current is None:
                 current = self.capability.current(include_episode=True)
@@ -7759,18 +8094,34 @@ class Context:
                 exclusions.append({"skill_id": candidate.skill.skill_id, "target": candidate.skill.target,
                                    "goal_id": candidate.goal_id, "reason": reason})
 
+        temporarily_screened = []
+
+        def prepare_interrupt(candidate):
+            if pick is None:
+                target = cap.interruption_target(candidate)
+                if target is not None:
+                    candidate = replace(candidate, interruption_target=target,
+                                        resuming=cap.resume.match(target, cap.perception.body_sequence, True))
+            return candidate
+
         def eligible(candidates):
             for candidate in candidates:
                 extracted.append(candidate.view())
                 skill = candidate.skill
+                gate = self._blocked_reason(skill.operation)
+                occupied = active_target(active, skill)
                 reason = (
-                    "BLOCKED_OPERATION" if self.blocked(skill.operation) else
-                    "ACTIVE_TARGET" if active_target(active, skill) else
+                    gate if gate is not None else
+                    "ACTIVE_TARGET" if occupied else
                     "SAME_RETRY_TARGET" if retry_from is not None
                     and candidate.same_retry_target(retry_from) else None
                 )
                 if reason is not None:
                     reject(candidate, reason)
+                    if gate is not None or occupied:
+                        # A local owner reservation is not an observed loss of
+                        # this binding. Keep its exact previous DEFER if any.
+                        temporarily_screened.append(prepare_interrupt(candidate))
                     continue
                 if (candidate.speech is not None or skill.operation == "THINK") and not (
                     self.think_input_fits(candidate)
@@ -7808,14 +8159,7 @@ class Context:
                 if pick is None and (last := self._excluded_repeat(candidate, current, recent)) is not None:
                     reject(candidate, "REPEAT_" + last["reason"])
                     continue
-                if pick is None:
-                    target = cap.interruption_target(candidate)
-                    if target is not None:
-                        candidate = replace(
-                            candidate, interruption_target=target,
-                            resuming=cap.resume.match(target, cap.perception.body_sequence, True),
-                        )
-                eligible_options.append(candidate)
+                eligible_options.append(prepare_interrupt(candidate))
 
         eligible_options = []
         add(candidates)
@@ -7833,7 +8177,8 @@ class Context:
                     # IDLE_VIEW already owns a separate explicit presentation
                     # preference. Its temporary screening of ordinary work is
                     # not loss of the underlying work's physical qualification.
-                    self._deferred_choices.intersection_update(keys)
+                    screened_keys = self._defer_keys(aggregate_candidates(temporarily_screened))
+                    self._deferred_choices.intersection_update((*keys, *screened_keys))
                 deferred_low = set()
                 retained = []
                 for candidate, key in zip(eligible_options, keys, strict=True):
@@ -7855,11 +8200,14 @@ class Context:
         if pick is None and len(eligible_options) > len(ascii_uppercase) - 1:
             # Bounded finite identifiers; represent each ranked Goal before
             # extra alternatives for a single Goal consume the whole alphabet.
-            ranked = self._ranked_option_goals(eligible_options, basis)
-            first = [next(i for i, row in enumerate(eligible_options) if row.goal_id == goal)
+            ranked = self._presentation_rank(self._ranked_option_goals(eligible_options, basis))
+            shown = set(self._previously_presented(eligible_options))
+            first = [min((i for i, row in enumerate(eligible_options) if row.goal_id == goal),
+                         key=lambda i: (eligible_options[i].optional_depth, i in shown, i))
                      for goal in ranked]
             used = set(first)
-            first.extend(i for i in range(len(eligible_options)) if i not in used)
+            first.extend(sorted((i for i in range(len(eligible_options)) if i not in used),
+                                key=lambda i: (i in shown, i)))
             eligible_options = [eligible_options[i] for i in sorted(first[:len(ascii_uppercase) - 1])]
         options.update(zip(ascii_uppercase[:-1], eligible_options, strict=False))
         return options, extracted
@@ -7878,6 +8226,7 @@ class Context:
         )
         choices = tuple(options.values())
         ranked = self._ranked_option_goals(choices, basis) if basis is not None else ()
+        ranked = self._presentation_rank(ranked) if basis is not None else ranked
         if report and trace.active():
             trace.emit("capability.options", compile_seq=cap.perception.sequence,
                        prefilter=extracted, eligible={k: c.view() for k, c in options.items()},
@@ -7932,7 +8281,8 @@ class Context:
 
         body, options = fit_select_view(body, choices, max_chars, ranked=ranked,
                                         subject_move=subject_move, minimum=minimum,
-                                        compare_defense=self._defense_projection if pick is None else None)
+                                        compare_defense=self._defense_projection if pick is None else None,
+                                        previously_presented=self._previously_presented(choices) if pick is None else ())
         if body is None:
             if report:
                 logging.warning("Required SELECT context exceeds input budget")
@@ -7947,7 +8297,7 @@ class Context:
         entity near the retreat direction. These facts never rank, qualify
         or remove an action. Missing observations remain explicitly unknown.
         """
-        defense = tuple(c for c in choices if c.goal_id == THREAT_GOAL or THREAT_GOAL in c.motive_refs)
+        defense = tuple(c for c in choices if c.goal_id in (THREAT_GOAL, COMBAT_GOAL) or bool({THREAT_GOAL, COMBAT_GOAL}.intersection(c.motive_refs)))
         if not any(c.action_motive == RETREAT_MOTIVE for c in defense):
             return ()
         attack = next((c for c in defense if c.skill.operation == "ATTACK"), None)
@@ -8714,6 +9064,7 @@ class Cognition:
                     novelty_scope = cap.motive_scope() if presented_novelty is not None else None
                     situation = self._decision_situation(options.values()) if pick is None else None
                     deferred_offer = self.context.deferred_offer(options) if pick is None else None
+                    motive_presentation = self.context.motive_presentation(options) if pick is None else None
                     if idle is not None:
                         idle_generation = idle.generation
                         rows = [c for c in options.values() if c is not None]
@@ -8797,6 +9148,8 @@ class Cognition:
                         cap.acknowledge_novelty(presented_novelty)
                     if pick is None:
                         self.context.note_question_selected(options[answer])
+                        if epoch == body.body_epoch and not self.stop.is_set():
+                            self.context.acknowledge_motive_presentation(motive_presentation)
                     view["selected"] = answer
                     view["status"] = "SELECTED" if options[answer] else "DEFER"
                     if view["status"] == "DEFER" and idle is not None:

@@ -53,7 +53,7 @@ def test_place_unknown_cannot_equal_success_and_new_work_is_independent(tmp_path
             return child
         monkeypatch.setattr(MineflayerProcessSession,"launch",launch)
         body=LiveBody(child.started.config,journal=journal,operations=frozenset({"CRAFT","PLACE"}))
-        body.bind_dev_attack_stop(lambda: child.stopped)
+        body.bind_action_stop(lambda: child.stopped)
         await body.connect(ident,"session")
         async def read():
             while True:
@@ -91,7 +91,19 @@ def test_place_unknown_cannot_equal_success_and_new_work_is_independent(tmp_path
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("effect",["equip_item","consume_held","clear_controls","dig_block","menu_open","sleep_at_bed"])
+@pytest.mark.parametrize("effect",["equip_item","consume_held","clear_controls","menu_open","sleep_at_bed"])
 def test_non_audited_effect_never_admits_generic_release(effect):
     with pytest.raises(MineflayerAdapterProtocolError):
         MineflayerEffectResult("native",2,"request:"+effect,effect,"rejected","test",authority_released=True)
+
+
+@pytest.mark.parametrize("reason", ("dig_target_changed", "dig_scope_changed"))
+def test_audited_dig_rejection_may_carry_only_authority_release(reason):
+    # An acknowledged writer retirement is not proof of block removal.
+    ack = MineflayerEffectResult("native", 2,"request:dig_block", "dig_block",
+        "rejected", reason, authority_released=True)
+    assert ack.result == "rejected" and ack.dispatch is None
+    assert ack.authority_released is True
+    with pytest.raises(MineflayerAdapterProtocolError):
+        MineflayerEffectResult("native", 2,"request:dig_block", "dig_block",
+            "rejected", reason, dispatch="NOT_APPLIED", authority_released=True)

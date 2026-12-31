@@ -159,3 +159,79 @@ def test_move_release_timeout_through_runtime(
             assert EffectJournal(journal.path, ref.self_id).ready()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_rejected_frontier_start_resumes_only_after_control_release(tmp_path, monkeypatch, released):
+    """The v19 FRONTIER rejection, distinct from a known successful START."""
+    class RejectedFrontier(ReleaseChild):
+        async def send_set_control(self, key, **fields):
+            self.source = self.site["source_seq"]
+            self.site = None
+            self.pulses.append(key.rsplit(":", 1)[0])
+            self.sent.append("start")
+            self.seq += 1
+            self.inbox.put_nowait(MineflayerEffectResult(
+                self.started.session_id, self.seq, key, "set_control", "rejected",
+                "move_start_SITE_SOURCE_CHANGED", None,
+            ))
+
+        async def send_observe(self, key, *, settled_step=None, destination=None):
+            if settled_step is not None:
+                assert self.journal.ready() and not rows(self.journal.path)
+                self.probes.append(key)
+                self.next_reads.append((key, settled_step, destination))
+                self.site = None
+                # No drive was admitted, so there need not be any Native
+                # arrival or destination result on the linked release read.
+                self.emit("probe", key)
+                return
+            await super().send_observe(key, settled_step=settled_step, destination=destination)
+
+    async def scenario():
+        root = tmp_path / "self"
+        journal = EffectJournal.create(root / "world.sqlite3", create(root, "Explore.", []))
+        child = RejectedFrontier(journal, "matched" if released else "missing", delayed="never")
+        async def launch(*args, **kwargs):
+            return child
+        monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+        monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
+        world = LiveBody(CONFIG_WITH_LOOK, journal=journal, operations=frozenset({"LOOK", "MOVE"}))
+        backend = RecordingBackend()
+        stop, worker, session = await started(root, backend, world)
+        try:
+            action, ref = session.execution.action, session.execution._ref()
+            result = await action.run(Skill("MOVE", "MOVE", "StepOpen", TARGET), ref)
+            assert child.sent == ["start", "stop"] and not child.watch
+            assert result.outcome == "UNKNOWN"
+            if released:
+                assert result.reason == "DESTINATION_UNCONFIRMED"
+                assert result.terminal_observed and result.settled_frame is None
+                assert result.evidence["control_released"] is True
+                assert result.evidence["pose_confirmed"] is False
+                assert journal.ready() and not world.physical_authority_held
+                assert archive(journal)[4]["start_result"] == "rejected"
+                assert len(child.next_reads) == 1
+                assert session.perception.body_frame.frontier_arrival is None
+                # Mere replay is not a new decision opportunity.
+                child.site = child.offer(2)
+                child.emit("move")
+                await session.perception.wait_through(child.seq)
+                assert session.perception.body_frame.walk is None
+                count_before = len(backend.prompts)
+                # New, independently observed different direction.
+                child.site = child.offer(child.seq + 1)
+                child.site.update(dx=-1, dz=0)
+                child.site["walk"]["control"] = "left"
+                child.emit("move")
+                await session.perception.wait_through(child.seq)
+                await until(lambda: len(backend.prompts) > count_before)
+                assert session.perception.body_frame.walk is not None
+                assert child.sent == ["start", "stop"]
+            else:
+                assert result.reason == "HOLD" and world.physical_authority_held
+                assert not journal.ready() and not child.next_reads
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+    asyncio.run(scenario())

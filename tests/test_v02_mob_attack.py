@@ -145,7 +145,7 @@ def test_live_body_same_mob_repeat_waits_before_fresh_witness(tmp_path, monkeypa
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_live, "_ATTACK_REPEAT_SECONDS", interval)
         body = LiveBody(CONFIG, journal=journal, operations=frozenset({"ATTACK"}))
-        body.bind_dev_attack_stop(stop.is_set)
+        body.bind_action_stop(stop.is_set)
         await body.connect("self", "session")
 
         async def reader():

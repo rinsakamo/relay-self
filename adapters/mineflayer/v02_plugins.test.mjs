@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 import { adjacentOnce } from './v02_route.mjs'
-import { attachHealthSynchronizedSpawnListeners, attachRestoreInventoryGate, attachSelfDamage, createControlPulse, entityBinding, observedDamageSubjects } from './bridge_hooks.mjs'
+import { attachHealthSynchronizedSpawnListeners, attachRestoreInventoryGate, attachSelfDamage, attachAttackCue, attachIncomingCue, createControlPulse, entityBinding, observedDamageSubjects } from './bridge_hooks.mjs'
 import { publicChat } from './v02_chat.mjs'
 import { droppedObjects } from './v02_objects.mjs'
 import { snapshotFromBot } from './protocol.mjs'
@@ -861,4 +861,62 @@ test('positive positional recovery of a retained unbound entity never mints a ne
   assert.equal(gate.currentEntity(bot.entities[7]), false)
   assert.equal(gate.positionCurrent(bot.entities[7]), false)
   assert.equal(snapshot().readiness.nearby, false)
+})
+
+test('arm swing only emits a positive published incarnation without implying damage', () => {
+  const bot = new EventEmitter()
+  bot.entity = {id:1, uuid:'own', position:{x:0,y:64,z:0}}
+  const actor = entityBinding(bot.entity,1)
+  const source = {id:7, uuid:'other', position:{x:1,y:64,z:0}}
+  bot.entities = {1:bot.entity, 7:source}
+  let live = true
+  let subjects = new Map()
+  const rows=[]
+  attachAttackCue(bot,()=>live?{actor,subjects}:null,e=>e===source?2:1,e=>rows.push(e))
+  bot.emit('entitySwingArm',source)
+  subjects.set(7,entityBinding(source,2))
+  bot.emit('entitySwingArm',bot.entity)
+  bot.emit('entitySwingArm',{...source})
+  bot.emit('entitySwingArm',source)
+  const expected = {actor:{entity_id:1,spawn_seq:1},source_entity_id:7,source_seen_since:2,signal:'SWING'}
+  assert.deepEqual(rows,[{...expected,toward_self:null}])
+  source.yaw=Math.PI/2
+  bot.emit('entitySwingArm',source)
+  source.yaw=-Math.PI/2
+  bot.emit('entitySwingArm',source)
+  source.yaw=0
+  bot.emit('entitySwingArm',source)
+  assert.deepEqual(rows,[null,true,false,null].map(toward_self=>({...expected,toward_self})))
+  source.position.x=0
+  bot.emit('entitySwingArm',source)
+  assert.equal(rows.at(-1).toward_self,null)
+  source.position.x=17
+  bot.emit('entitySwingArm',source)
+  source.position.x=1
+  live=false
+  bot.emit('entitySwingArm',source)
+  assert.equal(rows.length,5)
+})
+
+test('incoming cues require applied source displacement and exact published actor, not own approach or stationary danger',()=>{
+  const bot=new EventEmitter()
+  bot.entity={id:1,uuid:'own',position:{x:0,y:64,z:0}}
+  const actor=entityBinding(bot.entity,1)
+  const source={id:7,uuid:'s',type:'hostile',position:{x:8,y:64,z:0}}
+  bot.entities={1:bot.entity,7:source}
+  const subjects=new Map([[7,entityBinding(source,2)]])
+  const rows=[]; let scope='one', tick=0,birth=2
+  attachIncomingCue(bot,()=>({actor,subjects,scope}),e=>e===source?birth:1,e=>rows.push(e),()=>tick+=20)
+  const move=(x,z=0)=>{source.position.x=x;source.position.z=z;bot.emit('entityMoved',source)}
+  move(8);bot.entity.position.x=2;move(8);assert.equal(rows.length,0)
+  move(8,1);assert.equal(rows.length,0) // sideways
+  move(7,1);assert.equal(rows[0].signal,'INCOMING_MOTION')
+  move(6,1);assert.equal(rows.length,1) // same episode
+  move(12,1);move(9,1);assert.equal(rows.length,2) // observed withdrawal then new approach
+  scope='two';move(8,1);assert.equal(rows.length,2)
+  birth=3;move(7,1);assert.equal(rows.length,2) // stale published incarnation
+  subjects.set(7,entityBinding(source,3));source.type='projectile'
+  move(6,1);move(5,1);assert.equal(rows.at(-1).signal,'INCOMING_OBJECT')
+  assert.equal(rows.at(-1).source_seen_since,3)
+  bot.emit('death');move(4,1);assert.equal(rows.length,3)
 })

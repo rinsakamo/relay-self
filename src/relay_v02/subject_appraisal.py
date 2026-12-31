@@ -35,6 +35,7 @@ class AppraisalUpdate:
     changed: bool
     uncertain_closing: bool
     damage: bool
+    imminent: bool = False
 
 
 @dataclass
@@ -101,12 +102,14 @@ class SubjectAppraisal:
         self._danger_status = None
         self._danger_subjects = ()
         self._pressure = None
+        self._imminent = False
+        self._incoming = {}  # transient positive incoming-object evidence only
         self._observed_clock = None
         self.revision = getattr(self, "revision", 0) + 1
 
     def _condition_for(self, frame, facts):
         equipment = frame.equipment
-        armor = (tuple(equipment.slots[:4 if equipment.generalized else 1])
+        armor = (equipment.equipped
                  if equipment is not None else None)
         return (facts.get("BodyInWater"), facts.get("BodySubmerged"), armor)
 
@@ -172,27 +175,42 @@ class SubjectAppraisal:
             self._danger_subjects = tuple(s.row for s in self._subjects.values()
                                           if s.present and (s.harm or s.known is True))
             self._pressure = .95
+            self._imminent = True
             self.revision += 1
             self._signature = (self._state_signature(), self._condition, self._health, 1)
-            return AppraisalUpdate(1, self._danger_subjects, .95, True, False, True)
+            return AppraisalUpdate(1, self._danger_subjects, .95, True, False, True, True)
+        cue = frame.attack_cue
+        if (cue is not None and cue.signal == "INCOMING_OBJECT" and cue.toward_self is True
+                and self._scope is not None):
+            subject = self._subjects.get(cue.observed_source)
+            if subject is not None and subject.present and subject.row.projectile:
+                self._incoming[cue.observed_source] = (frame.observed_at, subject.row.distance)
+                self._danger_status = 1
+                self._danger_subjects = tuple(dict.fromkeys((*self._danger_subjects, subject.row)))
+                self._pressure = .95
+                self._imminent = True
+                self.revision += 1
+                return AppraisalUpdate(1, self._danger_subjects, .95, True, False, False, True)
         if rows is None:
             if facts:
                 # A legacy body sample has no reliable individual view.
                 self._subjects.clear()
+                self._incoming.clear()
                 self._pending_damage = None
                 self._condition = None
                 self._health = facts.get("BodyHealth")
                 self._danger_status = facts.get("Threat")
                 self._danger_subjects = ()
                 self._pressure = None
+                self._imminent = self._danger_status == 1
                 signature = ("LEGACY", self._health, self._danger_status)
                 changed = self._signature != signature
                 self._signature = signature
                 if changed:
                     self.revision += 1
-                return AppraisalUpdate(self._danger_status, (), None, changed, False, False)
+                return AppraisalUpdate(self._danger_status, (), None, changed, False, False, self._imminent)
             return AppraisalUpdate(self._danger_status, self._danger_subjects,
-                                   self._pressure, False, False, False)
+                                   self._pressure, False, False, False, self._imminent)
 
         condition = self._condition_for(frame, facts)
         judgement_condition = condition_key(frame, facts)
@@ -295,12 +313,19 @@ class SubjectAppraisal:
                     s.motion = s.closing = "UNKNOWN"
                     s.movement_origin = s.movement_target = None
                     current[ref] = s
+        damage_source = self._pending_damage[0] if self._pending_damage is not None else None
         self._subjects = current
         self._pending_damage = None
         self._condition, self._health = condition, health
+        self._incoming = {ref: stamp for ref, stamp in self._incoming.items()
+                          if ref in current and current[ref].present and current[ref].row.projectile
+                          and 0 <= frame.observed_at - stamp[0] <= self._REOBSERVE_MS
+                          and current[ref].row.distance <= stamp[1] + self._DISTANCE_DELTA}
+        incoming = tuple(current[ref].row for ref in self._incoming)
         danger_rows = tuple(s.row for s in current.values()
                             if s.present and (s.known is True or s.harm))
         danger_rows += tuple(row for row, hint in unidentified if hint is True)
+        danger_rows = tuple(dict.fromkeys((*danger_rows, *incoming)))
         full_clear = (frame.nearby_subjects_complete and all(s.known is False and not s.harm
                                                            for s in current.values())
                       and all(hint is False for _, hint in unidentified))
@@ -316,18 +341,84 @@ class SubjectAppraisal:
         if health is not None and health > 0:
             pressures.extend(min(1., s.harm_amount / health) for s in current.values()
                              if s.present and s.harm_amount is not None and s.harm_condition == condition)
+        if incoming:
+            pressures.append(1.)
         injury = meter_pressure("BodyHealth", health) or 0.
-        pressure = round(.25 + .70 * max(max(pressures), injury), 2) if pressures else None
+        # Positive dangerous capture warrants immediate attention, before damage.
+        # Closing increases urgency; unknown/nonhostile movement alone never does.
+        closing = any(s.present and (s.known is True or s.harm)
+                      and s.closing == "APPROACHING" for s in current.values())
+        pressure = round(min(.95, .58 + .37 * max(max(pressures), injury)
+                             + (.06 if closing else 0)), 2) if pressures else None
+        # Observed imminent risk uses the same range-relative proximity and
+        # accumulated approach evidence, never a species or fixed world distance.
+        # A far known danger remains an ordinary competing concern.
+        imminent = bool(incoming) or any(
+            s.present and (s.known is True or s.harm)
+            and (s.anchor <= horizon / 4 or s.closing == "APPROACHING" and s.anchor <= horizon / 2
+                 or ref == damage_source)
+            for ref, s in current.items()
+        ) or any(hint is True and row.distance <= horizon / 4 for row, hint in unidentified)
         uncertain_closing = any(s.present and s.known is None and not s.harm and
                                 s.closing == "APPROACHING" for s in current.values())
-        signature = (self._state_signature(), condition, health, status,
-                     tuple((r.entity_id, r.kind, h) for r, h in unidentified))
+        signature = (self._state_signature(), condition, health, status, imminent,
+                     tuple((r.entity_id, r.kind, h) for r, h in unidentified), tuple(self._incoming))
         changed = signature != self._signature
         if changed:
             self.revision += 1
         self._signature = signature
         self._danger_status, self._danger_subjects, self._pressure = status, danger_rows, pressure
-        return AppraisalUpdate(status, danger_rows, pressure, changed, uncertain_closing, False)
+        self._imminent = imminent
+        return AppraisalUpdate(status, danger_rows, pressure, changed, uncertain_closing, False, imminent)
+
+    def incoming_only(self):
+        """Incoming inanimate danger supports retreat, not combat desire."""
+        return bool(self._incoming) and bool(self._danger_subjects) and all(
+            subject_ref(row) in self._incoming and row.projectile
+            for row in self._danger_subjects
+        )
+
+    def current_response(self):
+        """Read already accepted current assessment, without replaying observation."""
+        return AppraisalUpdate(self._danger_status, self._danger_subjects,
+                               self._pressure, False, False, False, self._imminent)
+
+    def approaching_dangers(self, frame, *, fresh=False):
+        """Current, positively known danger closing in the existing near crisis band.
+
+        These are accepted relative observations, not a prediction of a strike.
+        Motion evidence also prevents Self's own approach to a stationary target
+        from by itself triggering an automatic evasive reaction.
+        """
+        if (frame is None or frame.sequence != self._sample_sequence
+                or frame.subject_scope is None or frame.subject_scope != self._scope
+                or (frame.self_id, frame.session_id) != self._session
+                or frame.subject_origin is None or not frame.nearby_subjects_range):
+            return ()
+        return tuple(s.row for s in self._subjects.values()
+                     if s.present and (s.known is True or s.harm)
+                     and s.row.distance <= frame.nearby_subjects_range / 4
+                     and s.closing == "APPROACHING" and s.motion in {"SIMILAR", "HIGHER"}
+                     and not self.reflex_counter_ready(subject_ref(s.row))
+                     and (not fresh or s.closing_time == frame.observed_at))
+
+    def approach_rearmed(self, frame):
+        """End an acute approach episode only on a positively observed retreat/clear.
+
+        An incomplete sample, momentary absence or stale motion is not a reset.
+        Reuse the existing wider crisis approach band for distance hysteresis.
+        """
+        if (frame is None or frame.sequence != self._sample_sequence
+                or frame.subject_scope is None or frame.subject_scope != self._scope
+                or (frame.self_id, frame.session_id) != self._session
+                or not frame.nearby_subjects_complete or not frame.nearby_subjects_range):
+            return False
+        if self._danger_status == 0:
+            return True
+        return bool(self._danger_subjects) and all(
+            (s := self._subjects.get(subject_ref(row))) is not None and s.present
+            and s.closing == "RECEDING" and row.distance > frame.nearby_subjects_range / 2
+            for row in self._danger_subjects)
 
     def attempt_context(self, target):
         ref = _target_ref(target)

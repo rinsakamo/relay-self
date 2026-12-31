@@ -272,7 +272,11 @@ export function observedDamageSubjects (bot, snapshot, seq, actor, serverBirth) 
         !Number.isSafeInteger(birth) || birth < actor.since || birth > seq ||
         serverBirth(entity) !== birth || fact.name !== (entity.name ?? null) ||
         fact.type !== (entity.type ?? null)) continue
-    subjects.set(fact.id, entityBinding(entity, birth))
+    const binding=entityBinding(entity,birth)
+    // Only the already published position may seed the first subsequent move.
+    subjects.set(fact.id,validRegistryPosition(fact.position)?Object.freeze({...binding,
+      sampled_position:Object.freeze({x:fact.position.x,y:fact.position.y,z:fact.position.z}),
+      sampled_at:performance.now()}):binding)
   }
   return subjects
 }
@@ -386,6 +390,91 @@ export function attachSelfDamage (bot, current, serverBirth, report) {
         source_seen_since: attributed?.since ?? null
       })
     })
+  })
+}
+
+// A visible arm swing is only an animation occurrence, not an attack verdict.
+export function attachAttackCue (bot, current, serverBirth, report) {
+  bot.on('entitySwingArm', entity => {
+    const live = current()
+    if (!live || !entity || entity.id === live.actor.id) return
+    const { actor, subjects } = live
+    const subject = subjects?.get(entity.id)
+    if (!sameEntity(actor, bot.entity) || bot.entities?.[actor.id] !== bot.entity ||
+        !sameEntity(subject, entity) || bot.entities?.[entity.id] !== entity ||
+        entity.isValid === false || serverBirth(entity) !== subject.since ||
+        subject.since < actor.since || !validRegistryPosition(bot.entity.position) ||
+        !validRegistryPosition(entity.position) || Math.hypot(
+          entity.position.x - bot.entity.position.x,
+          entity.position.y - bot.entity.position.y,
+          entity.position.z - bot.entity.position.z) > MAX_NEARBY_ENTITY_DISTANCE) return
+    // Horizontal bearing only, not the target of the swing. Use the observed
+    // entity's body yaw (Mineflayer forward is -sin(yaw), -cos(yaw)).
+    const dx = bot.entity.position.x - entity.position.x
+    const dz = bot.entity.position.z - entity.position.z
+    const length = Math.hypot(dx, dz)
+    let toward = null
+    if (Number.isFinite(entity.yaw) && length > 1e-8) {
+      const cosine = (-Math.sin(entity.yaw) * dx - Math.cos(entity.yaw) * dz) / length
+      // Same positive cone as nearby focus; a sideways pose does not prove
+      // the swing aimed at us or away.
+      if (cosine >= Math.sqrt(3) / 2 - 1e-9) toward = true
+      else if (cosine < -1e-9) toward = false
+    }
+    report({
+      actor: { entity_id: actor.id, spawn_seq: actor.since },
+      source_entity_id: subject.id, source_seen_since: subject.since, signal: 'SWING',
+      toward_self: toward
+    })
+  })
+}
+
+// Applied position changes from Mineflayer are observations, not predicted
+// trajectories or attack verdicts. Require source displacement toward a
+// fixed Self position, avoiding false cues from Self walking toward a static row.
+export function attachIncomingCue (bot, current, serverBirth, report, now=()=>performance.now()) {
+  let prior=new WeakMap()
+  for(const event of ['death','respawn','end'])bot.on(event,()=>{prior=new WeakMap()})
+  bot.on('entityMoved',entity=>{
+    const live=current()
+    if(!live||!entity||entity.id===live.actor.id)return
+    const {actor,subjects,scope}=live
+    const subject=subjects?.get(entity.id)
+    if(!sameEntity(actor,bot.entity)||bot.entities?.[actor.id]!==bot.entity||
+       !sameEntity(subject,entity)||bot.entities?.[entity.id]!==entity||
+       entity.isValid===false||serverBirth(entity)!==subject.since||
+       subject.since<actor.since||!validRegistryPosition(entity.position)||
+       !validRegistryPosition(bot.entity.position)){
+      prior.delete(entity);return
+    }
+    const position={x:entity.position.x,y:entity.position.y,z:entity.position.z}
+    const origin=bot.entity.position
+    const distance=p=>Math.hypot(p.x-origin.x,p.y-origin.y,p.z-origin.z)
+    let old=prior.get(entity);const stamp=now()
+    if(!Number.isFinite(stamp))return
+    if(!old||old.actor!==actor||old.scope!==scope||old.birth!==subject.since){
+      const qualified=validRegistryPosition(subject.sampled_position)&&
+        Number.isFinite(subject.sampled_at)&&stamp>=subject.sampled_at&&stamp-subject.sampled_at<=1000
+      old={actor,scope,birth:subject.since,position:qualified?subject.sampled_position:position,
+        stamp:qualified?subject.sampled_at:stamp,spent:false}
+      prior.set(entity,old)
+      if(!qualified)return
+    }
+    if(stamp<old.stamp||stamp-old.stamp>1000){
+      old.position=position;old.stamp=stamp;return
+    }
+    const displacement=Math.hypot(position.x-old.position.x,position.y-old.position.y,position.z-old.position.z)
+    // Accumulate small applied deltas rather than reacting to packet jitter.
+    if(displacement<.25)return
+    const closing=distance(old.position)-distance(position)
+    old.position=position;old.stamp=stamp
+    if(closing<-.5||distance(position)>MAX_NEARBY_ENTITY_DISTANCE/2)old.spent=false
+    if(old.spent||distance(position)>MAX_NEARBY_ENTITY_DISTANCE/2||
+       closing<.25||closing/displacement<.7)return
+    old.spent=true
+    report({actor:{entity_id:actor.id,spawn_seq:actor.since},
+      source_entity_id:subject.id,source_seen_since:subject.since,
+      signal:entity.type==='projectile'?'INCOMING_OBJECT':'INCOMING_MOTION',toward_self:true})
   })
 }
 

@@ -47,7 +47,7 @@ function fixture ({ head = null, worn = {}, carried = {}, fault, generic = false
     }
     assert.equal(fields.mode, 0)
     assert.equal(fields.mouseButton, 0)
-    assert.ok((generic ? fields.slot >= 5 && fields.slot <= 8 : fields.slot === 5) || fields.slot >= 9 && fields.slot <= 35)
+    assert.ok((generic ? (fields.slot >= 5 && fields.slot <= 8 || fields.slot === 45) : fields.slot === 5) || fields.slot >= 9 && fields.slot <= 35)
     writes.push(fields.slot)
     if (fault === 'ignore-dest' && writes.length === 2) return
     ;[cursor, inventory[fields.slot]] = [inventory[fields.slot], cursor]
@@ -259,7 +259,7 @@ test('common armor effects honor explicitly selected gear item and slot across a
     await f.provider.perform(c,witness(c,f.provider),()=>true)
     assert.equal(f.provider.read().proof,c.action_id)
   }
-  assert.equal(f.provider.read().slots.length,40)
+  assert.equal(f.provider.read().slots.length,41)
   const old=effect('old','equip_head')
   await assert.rejects(f.provider.perform(old,witness(old,f.provider),()=>true),/unavailable_equipment_transfer/)
   assert.deepEqual(f.writes,[])
@@ -289,4 +289,37 @@ test('generic armor cannot settle from prediction/ACK or hotbar-only equipment',
   const c=effect('r','equip_armor')
   await assert.rejects(hot.provider.perform(c,witness(c,hot.provider),()=>true),/unavailable_equipment/)
   assert.deepEqual(hot.writes,[])
+})
+
+
+test('observed plain shield uses and releases offhand without swapping occupied slots', async () => {
+  const f=fixture({generic:true,carried:{9:'shield'}})
+  const on={...effect('shield-on','equip_armor'),target:'armor:offhand:shield:9'}
+  const off={...effect('shield-off','unequip_armor'),target:'armor:offhand:shield:9'}
+  assert.equal(f.provider.read().slots[4],26)
+  assert.equal(f.provider.read().slots[40],0)
+  await f.provider.perform(on,witness(on,f.provider),()=>true)
+  assert.equal(f.provider.read().slots[40],26)
+  assert.equal(f.provider.read().proof,on.action_id)
+  await f.provider.perform(off,witness(off,f.provider),()=>true)
+  assert.equal(f.provider.read().slots[4],26)
+  assert.deepEqual(f.writes,[9,45,45,9])
+  for (const g of [fixture({generic:true,carried:{36:'shield'}}),fixture({generic:true,worn:{45:'bread'},carried:{9:'shield'}})]) {
+    await assert.rejects(g.provider.perform(on,witness(on,g.provider),()=>true),/unavailable_equipment/)
+    assert.deepEqual(g.writes,[])
+  }
+})
+
+
+test('offhand clicks refuse pinned asynchronous post-dig delay before any write',async()=>{
+  for (const f of [fixture({generic:true,carried:{9:'shield'}}),fixture({generic:true,worn:{45:'shield'}})]) {
+    f.bot.lastDigTime = new Date()
+    const op=f.provider.read().slots[40] ? 'unequip_armor' : 'equip_armor'
+    const c={...effect('recent-dig',op),target:'armor:offhand:shield:9'}
+    await assert.rejects(f.provider.perform(c,witness(c,f.provider),()=>true),/stale_equipment_transfer/)
+    assert.deepEqual(f.writes,[])
+    f.bot.lastDigTime = new Date(Date.now()-1000)
+    await f.provider.perform(c,witness(c,f.provider),()=>true)
+    assert.equal(f.writes.length,2)
+  }
 })

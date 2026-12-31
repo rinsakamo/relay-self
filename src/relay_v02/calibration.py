@@ -171,7 +171,7 @@ def _combat_case():
     )
     p = Perception(_id(500), _id(501))
     cap = Capability(p, food)
-    cap.operations = frozenset(("ATTACK", "MOVE"))
+    cap.operations = frozenset(("ATTACK", "MOVE", "BRACE"))
     schema = cap.exploration = Schema(cap.replace, danger_known=lambda _, hint: hint)
     p.subscribe(schema.rules, schema.observe)
     p.subscribe_frames(schema.observe_surroundings)
@@ -187,7 +187,8 @@ def _combat_case():
             nearby_subjects=(NearbySubject(7, 1, "fixture", (distance, 0., 0.), True),),
             nearby_subjects_complete=True, nearby_subjects_range=16,
             subject_origin=(0., 0., 0.), subject_scope=("minecraft:overworld", 1),
-            equipment=EquipmentView((0,) * 40),
+            equipment=EquipmentView((0,) * 40 + (26,)),
+            defense_available=True,
             walk=WalkView("left", origin_xz=(0., 0.), direction_xz=(-1., 0.), retreat_clearance=True),
             attack_offers=(("fixture", "7:1"),),
         )
@@ -202,8 +203,11 @@ def _combat_case():
     if compiled is None:
         raise ValueError("ordinary combat SELECT calibration context unavailable")
     prompt, options, _ = compiled
-    if {c.skill.operation for c in options.values() if c} != {"ATTACK", "MOVE"}:
-        raise ValueError("ordinary combat SELECT lacks both physical tactics")
+    from .survival import COMBAT_GOAL, THREAT_GOAL
+    if {(c.skill.operation, c.goal_id) for c in options.values() if c} != {
+        ("ATTACK", COMBAT_GOAL), ("MOVE", THREAT_GOAL),
+    }:
+        raise ValueError("ordinary combat SELECT lacks independent fight and flight motives")
     return (prompt, tuple(options)), ()
 
 
@@ -503,3 +507,76 @@ def question_calibration_inputs():
     requests.append(request)
     requests.append(guide_request)
     return tuple(requests)
+
+
+def move_intent_calibration_inputs():
+    """Two appended measured cases: read-only MOVE intent and route review.
+
+    Both samples use the ordinary Context and the same scoped local
+    observation. A direction without a physical grant is intentionally not
+    turned into one for calibration.
+    """
+    from .decision import AREA_GOAL, ROUTE_REVIEW_GOAL
+    from .observations import ObservedBlock, ObservedObjects
+    from .route_construction import RouteObstruction
+    from .walk import MoveIntentDirection
+
+    def empty(*_args, **_kwargs):
+        return ()
+
+    food = SimpleNamespace(
+        classify=INNATE["mock"].get,
+        classified=lambda category: tuple(k for k, v in INNATE["mock"].items() if v == category),
+        recent_experience=empty, retrieve=empty, retrieve_historical=empty,
+        action_verification_candidates=empty, verification_candidates=empty, retrieve_questions=empty,
+    )
+    p = Perception(_id(700), _id(701))
+    cap = Capability(p, food, explore_regions=True, frontier_supported=True)
+    cap.operations = frozenset({"MOVE"})
+    cap.move_intent_supported = True
+    cap.question_enabled = True
+    schema = Schema(cap.replace, frontier=True)
+    cap.exploration = schema
+    p.subscribe(schema.rules, schema.observe)
+    scope = ("minecraft:overworld", 1)
+    directions = (
+        MoveIntentDirection("forward", (0., 1.), "UNKNOWN", "TERRAIN_UNKNOWN", "a"*64),
+        MoveIntentDirection("left", (-1., 0.), "UNKNOWN", "MODEL_UNSUPPORTED", "b"*64),
+        MoveIntentDirection("right", (1., 0.), "UNKNOWN", "PLAN_NO_PROGRESS", "c"*64),
+        MoveIntentDirection("back", (0., -1.), "BLOCKED", "SUPPORT", "d"*64),
+    )
+    route = RouteObstruction(scope, (0, 64, 0), 17, reason="ROUTE_UNKNOWN",
+                             next_walk="UNKNOWN", directions=directions)
+    frame = Frame(
+        p.self_id, p.session_id, 17, 1700000000000,
+        (State("BodyHealth", 20), State("BodyHunger", 20), State("Threat", 0),
+         State("Stationary", 1), State("HandReady", 1), State("NearbyReady", 1),
+         State("PositionX", 0), State("PositionY", 64), State("PositionZ", 0),
+         State("Inventory", 2, "bread"), State("StepOpen", None),
+         State("StepTarget", None), State("AtStep", None)),
+        observed_objects=ObservedObjects(*scope, (ObservedBlock(0, 63, 0, "stone"),), ()),
+        nearby_subjects=(), nearby_subjects_complete=True, nearby_subjects_range=16.,
+        subject_origin=(.5, 64., .5), subject_scope=scope,
+        route_obstruction=route, move_intent_directions=directions,
+    )
+    p.receive(frame)
+    cap.refresh_area()
+    cap.refresh_route_construction()
+    context = Context(SimpleNamespace(
+        soul=Soul("Explore gently. Observe the route before moving."),
+        understanding=_notes(()), continuity=Continuity(),
+    ), cap)
+    compiled = context.compile(4096)
+    if compiled is None:
+        raise ValueError("MOVE intent SELECT calibration context unavailable")
+    prompt, options, _ = compiled
+    offers = [c for c in options.values() if c is not None and c.move_intent is not None]
+    if (not offers or any(c.goal_id != AREA_GOAL or c.move_intent.status != "UNKNOWN" for c in offers)):
+        raise ValueError("MOVE intent SELECT calibration lacks a read-only direction")
+    candidate = cap.curiosity_question(ROUTE_REVIEW_GOAL)
+    if candidate is None:
+        raise ValueError("direction uncertainty QUESTION calibration candidate unavailable")
+    request = context.compile_question(candidate, Ref(p.self_id, p.session_id, _id(702), _id(703)), 4096)
+    if request is None or request.structured_output or request.action_refs:
+        raise ValueError("direction uncertainty QUESTION calibration input unavailable")
+    return (prompt, tuple(options)), request

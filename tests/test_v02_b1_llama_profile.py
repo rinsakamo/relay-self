@@ -89,20 +89,20 @@ def test_startup_measures_then_reuses_across_individuals_and_recalibrates(tmp_pa
     async def all_cases():
         await case(roots[0], profile)
         await case(roots[1], profile)
-        assert len(backend.probes) == 14
+        assert len(backend.probes) == 16
         await case(roots[1], replace(profile, force=True))
-        assert len(backend.probes) == 28
+        assert len(backend.probes) == 32
         await case(
             roots[1], llama_profile_preparation(tmp_path / "profiles", {**RIG, "gpu": "other"})
         )
-        assert len(backend.probes) == 42
+        assert len(backend.probes) == 48
 
     asyncio.run(all_cases())
     assert measured[0] == measured[1]
     assert measured[0].stable_context_tokens == 74
     assert [s.kind for s in measured[0].samples] == (
         ["SELECT"] * 4 + ["THINK"] * 4 + ["QUESTION"] * 3
-        + ["STRUCTURED_QUESTION"] * 2 + ["QUESTION"]
+        + ["STRUCTURED_QUESTION"] * 2 + ["QUESTION", "SELECT", "QUESTION"]
     )
     assert all(s.response_ms > 0 for s in measured[0].samples)
     assert "not in calibration" not in str(backend.probes)
@@ -269,7 +269,7 @@ def test_representative_calibration_uses_real_context_and_the_exact_presented_la
         assert all(key in json.dumps(body["response_format"]) for key in request.presented_ids)
 
 
-@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13, 14, "15-external", "15-structured", 16])
+@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13, 14, "15-external", "15-structured", 16, 17, 18])
 def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revision):
     from hashlib import sha256
 
@@ -285,10 +285,12 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
                    11: "llama-profile-v11-learned-location", 13: "llama-profile-v13-purpose-progress",
                    14: "llama-profile-v14-will", "15-external": "llama-profile-v15-external-knowledge",
                    "15-structured": "llama-profile-v15-structured-question",
-                   16: "llama-profile-v16-structured-question-external-knowledge"}.get(
+                   16: "llama-profile-v16-structured-question-external-knowledge",
+                   17: "llama-profile-v17-structured-question-knowledge-purpose",
+                   18: "llama-profile-v18-move-intent-direction-uncertainty"}.get(
             revision, f"llama-profile-v{revision}"
         )
-        structured = "512:20:" if revision in ("15-structured", 16) else ""
+        structured = "512:20:" if revision in ("15-structured", 16, 17, 18) else ""
         old_key = f"{old_tag}:{THINK_DEV_TOKENS}:{structured}{RIG['settings_sha256']}"
         old = replace(current, settings_sha256=sha256(old_key.encode()).hexdigest())
         stale = Measurements(
@@ -299,8 +301,8 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         profile.store.save(old, stale)
         previous_bytes = profile.store.path(old).read_bytes()
         result = await profile.prepare(backend)
-        assert len(backend.probes) == 14 and await profile.prepare(backend) == result
-        assert len(backend.probes) == 14 and result.select_identifiers == ("A", "B", "C")
+        assert len(backend.probes) == 16 and await profile.prepare(backend) == result
+        assert len(backend.probes) == 16 and result.select_identifiers == ("A", "B", "C", "D", "E")
         assert profile.store.load(old) == stale
         assert profile.store.path(old).read_bytes() == previous_bytes
         assert profile.store.path(old) != profile.store.path(current)
@@ -322,7 +324,7 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
             response = super()._http(path, payload)
             if path == "/v1/chat/completions":
                 # Explicit synthetic counters, never estimates based on characters.
-                counts = (180, 360, 690, 520, 240, 450, 1000, 1340, 300, 1200, 2000, 1000, 1300, 1450)
+                counts = (180, 360, 690, 520, 240, 450, 1000, 1340, 300, 1200, 2000, 1000, 1300, 1450, 800, 500)
                 response["usage"]["prompt_tokens"] = counts[len(self.probes) - 1]
             return response
 
@@ -342,7 +344,7 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
     assert longest.input_tokens + THINK_DEV_TOKENS > measured.stable_context_tokens
     assert targets.resolve(measured).think.max_input_chars == complete.input_chars
     assert targets.resolve(measured).question.max_input_chars == measured.samples[9].input_chars
-    assert targets.resolve(measured).structured_question.max_input_chars == measured.samples[-2].input_chars
+    assert targets.resolve(measured).structured_question.max_input_chars == measured.samples[12].input_chars
     assert targets.resolve(measured).structured_question.max_output_tokens == STRUCTURED_QUESTION_TOKENS
     # Remove the last successful observation. The first long sample's 14
     # generated tokens cannot be promoted into a 256-token reservation.
@@ -423,7 +425,7 @@ def test_incomplete_new_profile_never_reuses_legacy_question_ceiling(tmp_path):
                                    Sample("QUESTION", 26, 18, 1)), 100)
             profile.store.save(current, missing)
             measured = await profile.prepare(backend)
-            assert len(backend.probes) == 14 and measured.question_context_tokens is not None
+            assert len(backend.probes) == 16 and measured.question_context_tokens is not None
             assert profile.store.load(current) == measured
         finally:
             await backend.close()
@@ -492,8 +494,130 @@ def test_will_calibration_reserves_typed_output_without_weakening_length_guard(t
                 assert not list(tmp_path.glob("*.json"))
             else:
                 result = await profile.prepare(backend)
-                assert backend.reservations == [1]*4 + [256]*7 + [STRUCTURED_QUESTION_TOKENS]*2 + [256]
-                assert [s.kind for s in result.samples[-6:]] == ["QUESTION"]*3 + ["STRUCTURED_QUESTION"]*2 + ["QUESTION"]
+                assert backend.reservations == [1]*4 + [256]*7 + [STRUCTURED_QUESTION_TOKENS]*2 + [256, 1, 256]
+                assert [s.kind for s in result.samples[-8:]] == ["QUESTION"]*3 + ["STRUCTURED_QUESTION"]*2 + ["QUESTION", "SELECT", "QUESTION"]
+        finally:
+            await backend.close()
+
+    asyncio.run(case())
+
+
+def test_v21_changes_combat_goal_select_and_keeps_other_v20_wire(tmp_path, monkeypatch):
+    """Only the ordinary combat SELECT among the v20 calibration wires changes."""
+    from hashlib import sha256
+
+    from relay_v02.calibration import move_intent_calibration_inputs
+    from relay_v02.decision import Context
+
+    old = (
+        "3de1e53e54e17e29bca0c072eaa091864909858e880ea23b6547fc0279cc7c26",
+        "63b4ccca126711ecfaf40e52ca51fcd33e4032f50c220e283d1d114382f5213c",
+        "8285e833920f253d55279d96ef200862ec490fdbe1cae39fb4ceeb8488f52f75",
+        "3d6dc72eeec99ab642931bf23f27f2c9b8568d473c0012a44e7f458bd56bb17f",
+        "5e309b47d0ab7eddbe71ee3c18027d65f4cb631935199acf6c1f3797b9714afe",
+        "8924d9609ab7825d8be8fd05da30be62380f93b4b6e26e7f26db1eee42ca306e",
+        "b96feaf4adbfb3069ae0b73c73188a2de3ac5b6eee61373b924082e61ed7953a",
+        "7819148db923b0784313b7b2d232bad0d7f7ceb3047bfa5c88f3c4eaa1d0e3a9",
+        "9ead61ed8d2147874285bbb4e6d9f50fcbf73f3e5ddf478d4187921495621503",
+        "23695c7c478a59aa0312698c17e94f0571cc35caf0264a95ca49192bed344cd6",
+        "d811d4b279c4a5b8f0fb3ebe8bb39266659a0081e9f492f329f14fbbbbf3936f",
+        "4d7bcc14d02502d63f8366ff5691e1d457080693744d5cb2fc2c40b542b0fffb",
+        "0829151c9d2b9e4dce7bce78c7a2057dfab32d362af5a70024b4826ec057d915",
+        "8e6b8c9bb786e8a26f66fe2183139e0c4d70f56838f8aef1e171d072d0febb3a",
+    )
+
+    class Capture(FakeLlama):
+        def __init__(self):
+            super().__init__()
+            self.payloads = []
+
+        def _http(self, path, payload=None):
+            if path == "/v1/chat/completions":
+                self.payloads.append(payload)
+            return super()._http(path, payload)
+
+    selected_cases = []
+    question_cases = []
+    real_select, real_question = Context.compile, Context.compile_question
+
+    def capture_select(self, *args, **kwargs):
+        result = real_select(self, *args, **kwargs)
+        selected_cases.append(result)
+        return result
+
+    def capture_question(self, *args, **kwargs):
+        result = real_question(self, *args, **kwargs)
+        question_cases.append(result)
+        return result
+
+    monkeypatch.setattr(Context, "compile", capture_select)
+    monkeypatch.setattr(Context, "compile_question", capture_question)
+    monkeypatch.setattr("sqlite3.connect", lambda *_a, **_k: pytest.fail("live catalog"))
+    selection, request = move_intent_calibration_inputs()
+    assert selection == (selected_cases[-1][0], tuple(selected_cases[-1][1]))
+    assert request == question_cases[-1]
+    assert move_intent_calibration_inputs() == (selection, request)
+
+    async def case():
+        backend = Capture()
+        await backend.connect()
+        try:
+            measured = await llama_profile_preparation(tmp_path, RIG).prepare(backend)
+            assert len(measured.samples) == len(backend.payloads) == 16
+            return backend.payloads
+        finally:
+            await backend.close()
+    payloads = asyncio.run(case())
+    assert tuple(sha256(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+                 for row in payloads[:14]) == old
+    combat = json.loads(payloads[3]["messages"][1]["content"])
+    assert combat["current"]["defense_available"] is True
+    from relay_v02.survival import COMBAT_GOAL, THREAT_GOAL
+    assert {(row["skill"]["operation"], row["goal_id"])
+            for row in combat["options"].values() if isinstance(row, dict)} == {
+        ("ATTACK", COMBAT_GOAL), ("MOVE", THREAT_GOAL),
+    }
+    retreat = [row for row in combat["options"].values()
+               if isinstance(row, dict) and row.get("action_motive") == "RETREAT"]
+    assert retreat and all(row["skill"]["profile"] == "AUTOMATIC" for row in retreat)
+    select, question = payloads[-2:]
+    assert select["messages"][1]["content"] == selection[0] and select["max_tokens"] == 1
+    assert question["messages"][1]["content"] == request.prompt and question["max_tokens"] == 256
+    select_context = json.loads(selection[0])
+    offered = [row["exploration_move"] for row in select_context["options"].values()
+               if isinstance(row, dict) and row["skill"]["operation"] == "MOVE"]
+    assert {row["direction"] for row in offered} == {"forward", "left", "right"}
+    assert all(row["first_step"] == "UNCONFIRMED" and row["requires_body_probe"] for row in offered)
+    assert {row["qualification_reason"] for row in offered} == {
+        "TERRAIN_UNKNOWN", "MODEL_UNSUPPORTED", "PLAN_NO_PROGRESS",
+    }
+    assert select_context["current"]["step_open"] is None
+    evidence = json.loads(request.prompt)["goal"]["review_evidence"]
+    assert evidence["reason"] == "ROUTE_UNKNOWN" and evidence["next_walk"] == "UNKNOWN"
+    assert {row["qualification"] for row in evidence["directions"]} == {"UNKNOWN", "BLOCKED"}
+    assert not request.action_refs and not request.structured_output
+
+
+@pytest.mark.parametrize("failed_probe", [15, 16])
+def test_v18_partial_append_never_publishes_profile(tmp_path, failed_probe):
+    class InvalidAppend(FakeLlama):
+        def _http(self, path, payload=None):
+            response = super()._http(path, payload)
+            if path == "/v1/chat/completions" and len(self.probes) == failed_probe:
+                response["choices"][0]["message"]["content"] = (
+                    "Z" if failed_probe == 15 else '{"result":{"hypotheses":[]}}'
+                )
+            return response
+
+    async def case():
+        backend = InvalidAppend()
+        await backend.connect()
+        try:
+            profile = llama_profile_preparation(tmp_path, RIG)
+            with pytest.raises(ValueError, match="invalid calibration QUESTION|valid terminal result"):
+                await profile.prepare(backend)
+            assert len(backend.probes) == failed_probe
+            assert not list(tmp_path.glob("*.json"))
         finally:
             await backend.close()
 

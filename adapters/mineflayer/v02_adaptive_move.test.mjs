@@ -1524,6 +1524,140 @@ test('Native qualification distinguishes real known closure from loading gaps an
   assert.ok(motion.steps.qualification().seq>old.source_seq)
 })
 
+
+test('direction intent diagnostics are separate from physical MOVE authority',()=>{
+  const cage=p=>p.y===-1?'grass_block':(p.x!==0||p.z!==0)&&p.y>=0&&p.y<3?'stone':'air'
+  const f=fixture({blockMap:cage})
+  assert.equal(f.project(),null)
+  const q=f.steps.qualification(), rows=q.intents
+  assert.equal(q.reason,'NO_LANE')
+  assert.deepEqual(rows.map(r=>r.control),['forward','left','right','back'])
+  assert.ok(rows.every(r=>r.status==='BLOCKED'&&r.reason==='FOOT_CLEARANCE'&&
+    /^[0-9a-f]{64}$/.test(r.evidence)&&Math.abs(Math.hypot(r.dx,r.dz)-1)<1e-9))
+  // A logical intention and even a forged witness without a current
+  // physical footing must not authorize native START.
+  assert.ok(!f.steps.admit(f.sample(),{id:'try:before',footing:null},{
+    witness:'try:before',action_id:'try:start',step_seq:q.seq,pulse_ms:200,
+    state:true,remaining:1,control:'forward',destination:'frontier:'+q.seq+':forward:16'}))
+  assert.equal(f.writes.length,0)
+  for(let i=0;i<16;i++) {
+    assert.equal(f.project(),null)
+    assert.deepEqual(f.steps.qualification().intents,rows)
+  }
+})
+
+test('one current frontier leaves other unconfirmed directions observable, never actuable',()=>{
+  // Ground and one neighboring direction are loaded, the remaining
+  // columns are not. The safe direction cannot be an unqualified intent.
+  let expanded=false
+  const f=fixture({columns:p=>expanded||(p.x===0&&p.z<=0)})
+  const row=f.project()
+  assert.ok(row)
+  assert.deepEqual(row.walk.frontiers.map(r=>r.control),['forward'])
+  const q=f.steps.qualification()
+  assert.ok(['CANDIDATE','REQUALIFIED'].includes(q.reason))
+  assert.deepEqual(q.intents.map(r=>r.control),['left','right','back'])
+  assert.ok(q.intents.every(r=>r.status==='UNKNOWN'&&r.reason==='TERRAIN_UNKNOWN'))
+  const before={id:'unconfirmed:before',footing:f.project('unconfirmed:before')}
+  assert.deepEqual(f.steps.qualification().intents,q.intents)
+  assert.equal(f.steps.admit(f.sample(),before,{
+    witness:before.id,action_id:'unconfirmed:start',step_seq:row.source_seq,pulse_ms:200,
+    state:true,remaining:1,control:'left',destination:'frontier:'+row.source_seq+':left:16'}),false)
+  assert.equal(f.writes.length,0)
+  // Qualifying new directions still comes from their own current proofs.
+  expanded=true
+  const fresh=f.project('all-loaded')
+  assert.equal(fresh.walk.frontiers.length,4)
+  assert.equal(f.steps.qualification().intents,undefined)
+  assert.equal(f.writes.length,0)
+})
+
+test('unknown route intentions stay stable across ticks, then fresh direction qualifies',()=>{
+  let loaded=false
+  const f=fixture({columns:p=>loaded||p.x===0&&p.z===0})
+  assert.equal(f.project(),null)
+  const rows=f.steps.qualification().intents
+  assert.equal(f.steps.qualification().reason,'ROUTE_UNKNOWN')
+  assert.equal(rows.length,4)
+  assert.ok(rows.every(r=>r.status==='UNKNOWN'&&r.reason==='TERRAIN_UNKNOWN'))
+  // Same 2089-frame duration as the stagnant body trace: material keys
+  // stay stable, no new grants and no control writes are created.
+  for(let i=0;i<2089;i++) {
+    assert.equal(f.project(),null)
+    assert.deepEqual(f.steps.qualification().intents,rows)
+  }
+  assert.equal(f.writes.length,0)
+  loaded=true
+  const fresh=f.project('new-ordinary-proof')
+  assert.equal(fresh.walk.frontiers.length,4)
+  assert.equal(f.steps.qualification().intents,undefined)
+  assert.equal(f.writes.length,0)
+})
+
+for(const material of ['ice','oak_slab','oak_stairs'])test('unsupported walking material is uncertainty, not NO_LANE: '+material,()=>{
+  let support=material
+  const f=fixture({blockMap:p=>p.y===-1?support:'air'})
+  assert.equal(f.project(),null)
+  const q=f.steps.qualification()
+  assert.equal(q.reason,'ROUTE_UNKNOWN')
+  assert.equal(q.intents.length,4)
+  assert.ok(q.intents.every(r=>r.status==='UNKNOWN'&&r.reason==='MODEL_UNSUPPORTED'))
+  support=material==='ice'?'packed_ice':'ice'
+  assert.equal(f.project(),null)
+  assert.ok(f.steps.qualification().intents.every((r,i)=>r.evidence!==q.intents[i].evidence))
+  assert.equal(f.writes.length,0)
+  support='stone'
+  assert.ok(f.project())
+  assert.equal(f.steps.qualification().intents,undefined)
+})
+
+test('a positive grid edge with unconfirmed swept clearance stays an intent, not physical impossibility',()=>{
+  // The actual .30 half-width still fits. The additional conservative
+  // .025 sweep margin reaches the wall at the starting position.
+  const corridor=p=>p.y===-1?'stone':(p.x!==0||p.z>0)&&p.y>=0&&p.y<4?'stone':'air'
+  const f=fixture({initial:new Vec3(.69,0,.5),blockMap:corridor})
+  assert.equal(f.project(),null)
+  const q=f.steps.qualification()
+  assert.equal(q.reason,'ROUTE_UNKNOWN')
+  assert.equal(q.intents.length,4)
+  const forward=q.intents.find(r=>r.control==='forward')
+  assert.equal(forward.status,'UNKNOWN')
+  assert.ok(['FOOT_CLEARANCE','HEAD_CLEARANCE','SUPPORT'].includes(forward.reason),forward.reason)
+  assert.equal(f.writes.length,0)
+})
+
+test('fractional grounded pose is observable but remains outside ordinary movement authority',()=>{
+  const f=fixture({initial:new Vec3(.5,.5,.5),blockMap:p=>p.y===0?'oak_slab':p.y===-1?'stone':'air'})
+  assert.equal(f.project(),null)
+  const q=f.steps.qualification()
+  assert.equal(q.reason,'ROUTE_UNKNOWN')
+  assert.equal(q.intents.length,4)
+  assert.ok(q.intents.every(r=>r.status==='UNKNOWN'&&r.reason==='MODEL_UNSUPPORTED'))
+  // Motion, falling, stale body and invalid own position may not publish
+  // observational directions for this ordinary grounded candidate lane.
+  f.self.velocity.x=.01
+  assert.equal(f.project(),null)
+  assert.equal(f.steps.qualification().intents,undefined)
+  f.self.velocity.x=0;f.self.onGround=false
+  assert.equal(f.project(),null)
+  assert.equal(f.steps.qualification().intents,undefined)
+  assert.equal(f.writes.length,0)
+})
+
+test('a closed/replaced body never inherits previous direction intent material keys',()=>{
+  const cage=p=>p.y===-1?'grass_block':(p.x!==0||p.z!==0)&&p.y>=0&&p.y<3?'stone':'air'
+  const f=fixture({blockMap:cage})
+  assert.equal(f.project(),null)
+  const first=f.steps.qualification().intents
+  f.freshActor()
+  assert.equal(f.project(),null)
+  assert.ok(f.steps.qualification().intents.every((r,i)=>r.evidence!==first[i].evidence))
+  f.steps.close()
+  assert.equal(f.project(),null)
+  assert.equal(f.steps.qualification().intents,undefined)
+  assert.equal(f.writes.length,0)
+})
+
 test('MOVE observes a registry animal outside legacy lists, preserving its exact identity',()=>{
   const f=fixture(), animal=registry.entitiesByName.sniffer
   f.bot.entities[7]={id:7,uuid:'new-animal',name:animal.name,type:animal.type,entityType:animal.id,
@@ -1905,4 +2039,114 @@ for(const change of ['none','no_history','forced','world','wall'])test('actual t
  const r=f.begin('witness-return',false,'home')
  assert.equal(f.follow(r).status,'ARRIVED',JSON.stringify(f.trajectory.slice(-5)))
  assert.equal(f.finish(r).status,'ARRIVED')
+})
+
+test('common entity overlap or missing standing never blacklists a direction; fresh proof restores grants',()=>{
+  let support=false
+  const cases=[
+    [fixture({pig:new Vec3(.5,0,.5)}),'ENTITY_OCCUPIED',f=>{delete f.bot.entities[7]}],
+    [fixture({blockMap:p=>p.y===-1&&(support||p.x!==0||p.z!==0)?'stone':'air'}),'STANCE',()=>{support=true}],
+  ]
+  for(const [f,reason,recover] of cases) {
+    assert.equal(f.project(),null)
+    const q=f.steps.qualification()
+    assert.equal(q.reason,'ROUTE_UNKNOWN')
+    assert.equal(q.intents.length,4)
+    assert.ok(q.intents.every(r=>r.status==='UNKNOWN'&&r.reason===reason),JSON.stringify(q))
+    for(let i=0;i<426;i++){
+      assert.equal(f.project(),null)
+      assert.deepEqual(f.steps.qualification().intents,q.intents)
+    }
+    assert.equal(f.writes.length,0)
+    recover(f)
+    const fresh=f.project()
+    assert.equal(fresh.walk.frontiers.length,4)
+    assert.equal(f.steps.qualification().intents,undefined)
+    assert.equal(f.writes.length,0)
+  }
+})
+
+test('known ordinary deep lip without directional enclosure is an unqualified intention, not BLACKLIST',()=>{
+  const map=p=>p.x===0&&p.z===0&&p.y===-1?'stone':p.y===-18?'stone':'air'
+  const f=fixture({blockMap:map})
+  assert.equal(f.project(),null)
+  const q=f.steps.qualification()
+  assert.equal(q.reason,'ROUTE_UNKNOWN')
+  assert.equal(q.intents.length,4)
+  assert.ok(q.intents.every(r=>r.status==='UNKNOWN'&&r.reason==='PLAN_NO_PROGRESS'),JSON.stringify(q))
+  assert.equal(f.writes.length,0)
+})
+
+
+for(const form of ['frontier','subject','fixed']) test('unissued '+form+' START rejects its old source without owning newer projection',()=>{
+  const f=fixture({pig:new Vec3(.5,0,-9.5),chest:new Vec3(4,0,2)})
+  const footing=f.project('stale:before')
+  assert.ok(footing&&!footing.issued)
+  const witness={id:'stale:before',footing,moveBefore:f.steps.captureMove(footing)}
+  assert.ok(witness.moveBefore)
+  const direction=form==='frontier'?footing.walk.frontiers[0]:null
+  const fixed=form==='fixed'?footing.walk.fixed_destinations?.find(d=>d.kind==='chest'):null
+  const target=form==='frontier'?`frontier:${footing.source_seq}:${direction.control}:16`:
+    form==='subject'?'subject:7:1':key(fixed)
+  const command={witness:witness.id,action_id:'stale:start',step_seq:footing.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:direction?.control??footing.walk.control,destination:target}
+  f.bot._client.emit('entity_velocity',{entityId:f.bot.entity.id})
+  const renewed=f.project()
+  assert.ok(renewed&&renewed.source_seq>footing.source_seq)
+  assert.equal(f.steps.admit(f.sample(),witness,command),false)
+  assert.equal(f.steps.admissionFailure(),'SITE_SOURCE_CHANGED')
+  assert.equal(f.steps.retireUnissued(witness,{...command,witness:'other:before'}),false)
+  assert.equal(f.steps.retireUnissued(witness,{...command,destination:'wrong'}),false)
+  assert.equal(f.steps.retireUnissued(witness,command),true)
+  const fresh=f.project()
+  assert.ok(fresh&&fresh.source_seq>renewed.source_seq)
+  assert.equal(f.steps.admit(f.sample(),witness,command),false)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+
+test('unissued old route cannot certificate replacement body even if no site remains',()=>{
+  const f=fixture()
+  const footing=f.project('old:before'), direction=footing.walk.frontiers[0]
+  const witness={id:'old:before',footing,moveBefore:f.steps.captureMove(footing)}
+  const command={witness:witness.id,action_id:'old:start',step_seq:footing.source_seq,
+    pulse_ms:200,state:true,remaining:1,control:direction.control,
+    destination:`frontier:${footing.source_seq}:${direction.control}:16`}
+  f.bot._client.emit('entity_velocity',{entityId:f.bot.entity.id})
+  f.bot.entity={...f.bot.entity}
+  f.bot.entities[1]=f.bot.entity
+  assert.equal(f.steps.retireUnissued(witness,command),false)
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+for (const mode of ['release','no-release','wrong-actor']) test('rejected old START next read refreshes only unowned same-scope projection '+mode,()=>{
+  const f=fixture()
+  const before=f.project('old:before')
+  f.bot._client.emit('entity_velocity',{entityId:f.bot.entity.id})
+  const renewed=f.project()
+  assert.ok(renewed&&renewed.source_seq>before.source_seq)
+  const dest=`frontier:${before.source_seq}:16`
+  if(mode==='wrong-actor'){
+    // Exact control proof cannot be applied to a different spawn.
+    const snapshot=f.sample()
+    snapshot.actor={...snapshot.actor,spawn_seq:snapshot.actor.spawn_seq+1}
+    assert.equal(f.steps.project(snapshot,renewed.source_seq+1,'old:next',before.source_seq,dest,true),null)
+    f.project() // align fixture sequence with the explicit read
+  } else {
+    assert.equal(f.project('old:next',before.source_seq,dest,mode==='release'),null)
+  }
+  assert.equal(f.steps.destinationStatus(),null)
+  const fresh=f.project()
+  assert.ok(fresh)
+  assert.equal(fresh.source_seq>renewed.source_seq,mode==='release')
+  assert.ok(f.writes.every(w=>!w.v))
+})
+
+test('unrelated old release read cannot withdraw an active destination owner',()=>{
+  const f=fixture()
+  const r=f.begin('current',true)
+  assert.equal(f.project('old:next',r.row.source_seq,r.target,true),null)
+  assert.equal(f.pulse.active(),true)
+  assert.equal(f.follow(r).status,'ARRIVED')
+  assert.equal(f.finish(r).status,'ARRIVED')
 })

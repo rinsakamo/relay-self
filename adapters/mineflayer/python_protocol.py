@@ -42,6 +42,7 @@ from relay_v02.walk import (
     ApproachArrival,
     ApproachSubject,
     FrontierDirection,
+    MoveIntentDirection,
     WalkDestination,
     WalkView,
     destination_anchor,
@@ -51,6 +52,7 @@ from relay_v02.walk import (
     valid_fixed_destinations,
     valid_frontier_target,
     valid_frontiers,
+    valid_move_intent_directions,
     valid_walk_destination,
     valid_walk_view,
 )
@@ -109,7 +111,7 @@ _EFFECTS = frozenset(
         *EQUIPMENT_WIRE_EFFECTS,
         "dig_block", DROP_EFFECT,
         LOOK_EFFECT,
-        "swim_escape",
+        "swim_escape", "brace_item",
         "sleep_at_bed",
         "wake_self",
     }
@@ -419,7 +421,7 @@ class MineflayerEffectRelease:
         base, sep, effect = self.action_id.rpartition(":")
         if (not base or not sep or effect not in {
             *CREATION_EFFECT.values(), *EQUIPMENT_WIRE_EFFECTS, *AGRO_EFFECTS.values(),
-            DROP_EFFECT, "attack_entity", "swim_escape", "dig_block",
+            DROP_EFFECT, "attack_entity", "swim_escape", "dig_block", "brace_item",
             "look_at_observed", "equip_item", "consume_held",
         } or type(self.actor) is not MineflayerActor):
             raise MineflayerAdapterProtocolError("invalid effect release")
@@ -612,8 +614,18 @@ class MineflayerSnapshot:
     water_state: MineflayerWaterState | None = None
     # Optional ordinary observed-step qualification, never a MOVE grant.
     walk_qualification: str | None = None
+    walk_intents: tuple[MoveIntentDirection, ...] = ()
+    defense_supported: bool = False
+    defense_available: bool | None = None
+    defense_active: bool | None = None
+    defense_used: bool | None = None
 
     def __post_init__(self) -> None:
+        if (type(self.defense_supported) is not bool
+                or any(v is not None and type(v) is not bool for v in (
+                    self.defense_available, self.defense_active, self.defense_used))
+                or self.defense_used is True and self.defense_active is not False):
+            raise MineflayerAdapterProtocolError("invalid shield observation")
         if self.walk_qualification is not None and (
             type(self.walk_qualification) is not str or self.walk_qualification not in {
                 "NO_LANE", "STANCE_UNCONFIRMED", "QUIET_UNCONFIRMED", "ROUTE_UNKNOWN",
@@ -622,6 +634,21 @@ class MineflayerSnapshot:
             } or self.walk_qualification == "NO_LANE" and self.footing is not None
         ):
             raise MineflayerAdapterProtocolError("invalid walk qualification")
+        if (not valid_move_intent_directions(self.walk_intents)
+                or self.walk_intents and (
+                    self.actor is None or not self.nearby_ready or self.health <= 0
+                    or (self.footing is None and (
+                        self.walk_qualification not in {"NO_LANE", "ROUTE_UNKNOWN"}
+                        or self.walk_qualification == "NO_LANE"
+                        and any(row.status == "UNKNOWN" for row in self.walk_intents)))
+                    or (self.footing is not None and (
+                        self.footing.issued or self.footing.walk is None
+                        or self.walk_qualification not in {"CANDIDATE", "REQUALIFIED"}
+                        or not self.footing.walk.frontiers_checked
+                        or {row.control for row in self.walk_intents}
+                           & {row.control for row in self.footing.walk.frontiers}))
+                )):
+            raise MineflayerAdapterProtocolError("invalid MOVE intent directions")
         if self.water_state is not None and type(self.water_state) is not MineflayerWaterState:
             raise MineflayerAdapterProtocolError("invalid aquatic view")
         if self.control_release is not None and (
@@ -879,6 +906,11 @@ class MineflayerObservation(MineflayerMessage):
             if (self.kind != "probe" or match is None or int(match[1]) > 127
                     or self.snapshot.health <= 0 or not stop_proof.actor.spawn_seq < self.seq < 2**53):
                 raise MineflayerAdapterProtocolError("MOVE control release outside linked live probe")
+        if self.snapshot.defense_used is not None:
+            if (self.kind != "probe" or self.request_id is None or
+                    not (self.request_id.endswith(":effect_release:brace_item")
+                         or re.search(r":after:[0-9]+$", self.request_id))):
+                raise MineflayerAdapterProtocolError("uncorrelated shield observation")
         effect_release = self.snapshot.effect_release
         if effect_release is not None:
             base, _, effect = effect_release.action_id.rpartition(":")
@@ -1248,6 +1280,27 @@ class MineflayerSelfDamage(MineflayerMessage):
 
 
 @dataclass(frozen=True, slots=True)
+class MineflayerAttackCue(MineflayerMessage):
+    actor: MineflayerActor
+    source_entity_id: int
+    source_seen_since: int
+    signal: str
+    toward_self: bool | None = None
+
+    def __post_init__(self) -> None:
+        MineflayerMessage.__post_init__(self)
+        _require_non_negative_int("cue source entity", self.source_entity_id)
+        _require_seq(self.source_seen_since)
+        if (not isinstance(self.actor, MineflayerActor)
+                or self.actor.entity_id == self.source_entity_id
+                or not self.actor.spawn_seq <= self.source_seen_since < self.seq
+                or self.signal not in ("SWING", "INCOMING_MOTION", "INCOMING_OBJECT")
+                or (self.signal != "SWING" and self.toward_self is not True)
+                or (self.toward_self is not None and type(self.toward_self) is not bool)):
+            raise MineflayerAdapterProtocolError("invalid attack cue")
+
+
+@dataclass(frozen=True, slots=True)
 class MineflayerEffectResult(MineflayerMessage):
     action_id: str
     effect: str
@@ -1281,13 +1334,13 @@ class MineflayerEffectResult(MineflayerMessage):
             self.authority_released is not True or self.dispatch is not None
             or self.effect not in {
                 *CREATION_EFFECT.values(), *EQUIPMENT_WIRE_EFFECTS, *AGRO_EFFECTS.values(),
-                DROP_EFFECT, "attack_entity", "swim_escape", "dig_block",
+                DROP_EFFECT, "attack_entity", "swim_escape", "dig_block", "brace_item",
                 "look_at_observed", "equip_item", "consume_held",
             }
         ):
             raise MineflayerAdapterProtocolError("invalid effect authority release")
         if self.authority_released and self.result != "applied" and self.effect in {
-            "dig_block", "look_at_observed", "equip_item", "consume_held",
+            "look_at_observed", "equip_item", "consume_held",
         }:
             raise MineflayerAdapterProtocolError("non-terminal rejected effect")
         if self.result == "rejected" and self.error is None:
@@ -1337,8 +1390,29 @@ class MineflayerRetiredObserve(MineflayerMessage):
         _require_seq(self.death_seq)
         if (type(self.actor) is not MineflayerActor or not 0 <= self.actor.entity_id < 2**53
                 or not 0 < self.actor.spawn_seq < self.death_seq < self.seq < 2**53
-                or self.capture not in ("BOUND_OLD", "DEAD_UNBOUND")):
+                or self.capture not in ("BOUND_OLD", "DEAD_UNBOUND", "WIRE_BOUND")):
             raise MineflayerAdapterProtocolError("invalid retired observe scope")
+
+
+@dataclass(frozen=True, slots=True)
+class MineflayerRetiredEffect(MineflayerMessage):
+    """Exact body-bound command refused before handler dispatch."""
+    action_id: str
+    effect: str
+    actor: MineflayerActor
+    death_seq: int
+    capture: str
+
+    def __post_init__(self):
+        MineflayerMessage.__post_init__(self)
+        _require_probe_request_id(self.action_id)
+        _require_seq(self.death_seq)
+        if (type(self.effect) is not str or self.effect not in _EFFECTS
+                or type(self.actor) is not MineflayerActor
+                or not 0 <= self.actor.entity_id < 2**53
+                or not 0 < self.actor.spawn_seq < self.death_seq < self.seq < 2**53
+                or self.capture != "WIRE_BOUND"):
+            raise MineflayerAdapterProtocolError("invalid retired effect scope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1351,6 +1425,7 @@ MineflayerDecodedMessage = Union[
     MineflayerObservation,
     MineflayerEntityHurt,
     MineflayerSelfDamage,
+    MineflayerAttackCue,
     MineflayerChatInput,
     IgnoredSpeech,
     MineflayerChatResult,
@@ -1359,6 +1434,7 @@ MineflayerDecodedMessage = Union[
     MineflayerAdapterErrorMessage,
     MineflayerCommandError,
     MineflayerRetiredObserve,
+    MineflayerRetiredEffect,
     MineflayerShutdownAck,
 ]
 
@@ -1617,6 +1693,16 @@ def parse_mineflayer_line(
             session_id, seq, payload["request_id"], payload["input_seq"], payload["status"]
         )
 
+    if message_type == "attack_cue":
+        _require_exact_keys("attack_cue", payload, {
+            "type", "session_id", "seq", "actor", "source_entity_id", "source_seen_since", "signal"
+        } | (payload.keys() & {"toward_self"}))
+        actor = _require_mapping("cue actor", payload["actor"])
+        _require_exact_keys("cue actor", actor, {"entity_id", "spawn_seq"})
+        return MineflayerAttackCue(session_id, seq, MineflayerActor(**actor),
+                                  payload["source_entity_id"], payload["source_seen_since"], payload["signal"],
+                                  payload.get("toward_self"))
+
     if message_type == "self_damage":
         _require_exact_keys(
             "self_damage",
@@ -1756,6 +1842,15 @@ def parse_mineflayer_line(
         _require_exact_keys("retired observe actor", actor, {"entity_id", "spawn_seq"})
         return MineflayerRetiredObserve(session_id, seq, payload["request_id"],
                                        MineflayerActor(**actor), payload["death_seq"], payload["capture"])
+
+    if message_type == "retired_effect":
+        _require_exact_keys("retired_effect", payload, {
+            "type", "session_id", "seq", "action_id", "effect", "actor", "death_seq", "capture"
+        })
+        actor = _require_mapping("retired effect actor", payload["actor"])
+        _require_exact_keys("retired effect actor", actor, {"entity_id", "spawn_seq"})
+        return MineflayerRetiredEffect(session_id, seq, payload["action_id"], payload["effect"],
+                                      MineflayerActor(**actor), payload["death_seq"], payload["capture"])
 
     if message_type == "shutdown_ack":
         _require_exact_keys(
@@ -1978,6 +2073,14 @@ def bind_witness(
     return _encode_command(dict(message, witness=witness))
 
 
+def encode_brace_effect(action_id: str, witness: str) -> str:
+    _require_probe_request_id(action_id)
+    _require_probe_request_id(witness)
+    if not witness.endswith(":before") or action_id != witness[:-7] + ":brace_item":
+        raise MineflayerAdapterProtocolError("invalid witnessed BRACE")
+    return _encode_command(dict(type="effect", action_id=action_id, effect="brace_item", witness=witness))
+
+
 def encode_swim_effect(action_id: str, witness: str, target: str) -> str:
     _require_probe_request_id(action_id)
     _require_probe_request_id(witness)
@@ -2082,7 +2185,7 @@ def encode_creation(action_id: str, effect: str, witness: str, target: str | Non
 
 def encode_observe(
     request_id: str | None = None, *, settled_step: int | None = None, move: str = "off",
-    destination: str | None = None,
+    destination: str | None = None, retreat_direction: tuple[float, float] | None = None,
 ) -> str:
     command: dict[str, object] = {"type": "observe"}
     if request_id is not None:
@@ -2104,6 +2207,16 @@ def encode_observe(
         ):
             raise MineflayerAdapterProtocolError("invalid settled MOVE destination")
         command["destination"] = destination
+    if retreat_direction is not None:
+        if (
+            move != OBSERVED_STEPS or request_id is None or not request_id.endswith(":before")
+            or settled_step is not None or destination is not None
+            or not isinstance(retreat_direction, tuple) or len(retreat_direction) != 2
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in retreat_direction)
+            or not math.isclose(math.hypot(*retreat_direction), 1., abs_tol=1e-8)
+        ):
+            raise MineflayerAdapterProtocolError("invalid directional MOVE before observation")
+        command["retreat_direction"] = list(retreat_direction)
     return _encode_command(command)
 
 
@@ -2188,10 +2301,12 @@ def _decode_snapshot(
         } | (payload.keys() & {
             "readiness", "actor", "environment_features", "environment_cells", "observed_objects",
             "control_release", "effect_release", "retired_body",
+            "defense_available", "defense_active", "defense_used",
         })
         | ({"look_focus"} if look and "look_focus" in payload else set())
         | ({"water_state"} if move == OBSERVED_STEPS and "water_state" in payload else set())
         | ({"walk_qualification"} if move == OBSERVED_STEPS and "walk_qualification" in payload else set())
+        | ({"walk_intents"} if move == OBSERVED_STEPS and "walk_intents" in payload else set())
         | ({"footing"} if move in _MOVE_MODES else set())
         | ({"destination_status"} if move == OBSERVED_STEPS and "destination_status" in payload else set())
         | ({"creation"} if creation != "off" else set())
@@ -2199,6 +2314,16 @@ def _decode_snapshot(
         | ({"release"} if release else set()) | ({"equipment"} if equipment else set())
         | ({"agro"} if agro else set()) | ({"menu"} if menu else set()),
     )
+    raw_intents = payload.get("walk_intents", [])
+    if type(raw_intents) is not list or len(raw_intents) > 4:
+        raise MineflayerAdapterProtocolError("invalid MOVE intent directions")
+    intents = []
+    for entry in raw_intents:
+        entry = _require_mapping("MOVE intent direction", entry)
+        _require_exact_keys("MOVE intent direction", entry,
+                            {"control", "dx", "dz", "status", "reason", "evidence"})
+        intents.append(MoveIntentDirection(entry["control"], (entry["dx"], entry["dz"]),
+                                           entry["status"], entry["reason"], entry["evidence"]))
     footing = None
     if payload.get("footing") is not None:
         step = _require_mapping("footing", payload["footing"])
@@ -2338,8 +2463,12 @@ def _decode_snapshot(
         nearby_entities_coverage=nearby_entities_coverage,
         actor=actor,
         control_release=control_release, effect_release=effect_release, retired_body=retired_body,
+        defense_supported="defense_available" in payload,
+        defense_available=payload.get("defense_available"), defense_active=payload.get("defense_active"),
+        defense_used=payload.get("defense_used"),
         footing=footing,
         walk_qualification=payload.get("walk_qualification"),
+        walk_intents=tuple(intents),
         destination_status=destination_status,
         hand_ready=ready["hand"],
         nearby_ready=ready["nearby"],

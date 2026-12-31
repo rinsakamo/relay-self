@@ -548,3 +548,14 @@ test('never chooses immediate reverse over another unvisited clear direction', (
   put(0, 1, -3, 'stone')
   assert.equal(step.project(snapshot(), 5, 'one:next', 3).walk.control, 'left')
 })
+
+test('directional qualification is read-only, scoped to :before and negotiated observed steps', () => {
+  const req={type:'observe',request_id:'evade:before',retreat_direction:[1,0]}
+  assert.deepEqual(parseCommand(req,'observed_steps'),req)
+  for (const mode of ['off','adjacent_once','home_corridor']) assert.throws(()=>parseCommand(req,mode))
+  for (const d of [[],[1,1],[0,0],[true,0],[null,1],'forward']) {
+    assert.throws(()=>parseCommand({...req,retreat_direction:d},'observed_steps'))
+  }
+  assert.throws(()=>parseCommand({...req,request_id:'evade:next'},'observed_steps'))
+  assert.throws(()=>parseCommand({...req,settled_step:1},'observed_steps'))
+})

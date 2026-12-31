@@ -158,7 +158,8 @@ def test_equipment_normal_select_exact_owner_and_hold(tmp_path, monkeypatch, fau
                 stop.set()
                 await asyncio.wait_for(worker, 2)
                 assert [r["reason"] for r in events(session, "RUN_ENDED")] == ["CANCELLED_AFTER_DISPATCH"]
-                before, = child.probes
+                before, release = child.probes
+                assert release == before.removesuffix(":before") + ":effect_release:unequip_head"
                 assert child.cancelled == [(before.removesuffix(":before") + ":unequip_head", before)]
                 assert records(journal)[-1][2:] == ("PREPARED_UNRESOLVED", None)
                 assert not journal.ready() and not body.restart_safe
@@ -190,30 +191,33 @@ def test_equipment_normal_select_exact_owner_and_hold(tmp_path, monkeypatch, fau
     asyncio.run(run())
 
 
-def test_generic_armor_runtime_exposes_alternatives_and_respects_selected_slot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shield", [False, True])
+def test_generic_armor_runtime_exposes_alternatives_and_respects_selected_slot(tmp_path, monkeypatch, shield):
     root = tmp_path / "self"
     journal = EffectJournal.create(root / "world.sqlite3", create(root, "test", []))
-    selected = "armor:head:leather_helmet:10"
+    selected = "armor:offhand:shield:10" if shield else "armor:head:leather_helmet:10"
+    dest = 40 if shield else 0
+    selected_code = 26 if shield else 1
 
     class Child(EquipmentChild):
         def __init__(self):
             super().__init__(journal, None)
-            self.gear = [0] * 40
-            self.gear[4:6] = [4, 1]  # iron and leather, exact wire IDs
+            self.gear = [0] * (41 if shield else 40)
+            self.gear[4:6] = [4, selected_code]  # exact wire IDs
 
         async def receive(self):
             row = await ScriptedChild.receive(self)
             if not isinstance(row, MineflayerObservation):
                 return row
-            inventory = tuple(MineflayerInventoryItem({1: "leather_helmet", 4: "iron_helmet"}[code], 1, slot)
-                              for slot, code in enumerate(self.gear[4:], 9) if code)
+            inventory = tuple(MineflayerInventoryItem({1: "leather_helmet", 4: "iron_helmet", 26: "shield"}[code], 1, slot)
+                              for slot, code in enumerate(self.gear[4:40], 9) if code)
             return replace(row, snapshot=replace(row.snapshot, inventory=inventory,
                                                    equipment=EquipmentView(tuple(self.gear), self.proof)))
 
         async def send_equipment(self, key, *, witness, effect_name, target=None):
             assert target == selected and effect_name == "equip_armor"
             assert records(self.journal)[-1][2:] == ("PREPARED_UNRESOLVED", None)
-            self.gear[0], self.gear[5] = self.gear[5], 0
+            self.gear[dest], self.gear[5] = self.gear[5], 0
             self.proof = key
             self.sent.append(effect_name)
             self.ack(key, effect_name)
@@ -239,8 +243,39 @@ def test_generic_armor_runtime_exposes_alternatives_and_respects_selected_slot(t
             await until(lambda: bool(events(session, "RUN_ENDED")))
             assert events(session, "RUN_ENDED")[0]["target"] == selected
             assert events(session, "RUN_ENDED")[0]["reason"] == "OBSERVED_EQUIPPED"
-            assert child.sent == ["equip_armor"] and child.gear[0] == 1 and journal.ready()
+            assert child.sent == ["equip_armor"] and child.gear[dest] == selected_code and journal.ready()
         finally:
             stop.set()
             await asyncio.wait_for(worker, 2)
     asyncio.run(run())
+
+
+def test_generic_offhand_view_uses_only_observed_plain_shield_and_exact_slot_receipt():
+    from relay_v02.equipment import equipment_confirmed, equipment_intent, offer_target, offers
+    before = [0] * 41
+    before[4] = 26
+    before[5] = 25
+    view = EquipmentView(tuple(before))
+    target = 'armor:offhand:shield:9'
+    assert [offer_target(p) for p in offers('USE', view)] == [target]
+    assert equipment_intent('USE', view)
+    expected = before.copy()
+    expected[4], expected[40] = 0, 26
+    after = EquipmentView(tuple(expected), 'a:equip_armor')
+    assert equipment_confirmed('USE', target, view, after, 'a:equip_armor')
+    assert not equipment_confirmed('USE', target, view, after, 'foreign:equip_armor')
+    assert not equipment_intent('USE', after)
+    assert [offer_target(p) for p in offers('UNUSE', after)] == [target]
+    assert equipment_confirmed('UNUSE', target, after, EquipmentView(tuple(before), 'a:unequip_armor'), 'a:unequip_armor')
+    occupied = before.copy()
+    occupied[40] = 25
+    assert not offers('USE', EquipmentView(tuple(occupied)))
+    hotbar = [0] * 41
+    hotbar[36 - 5] = 26
+    assert not offers('USE', EquipmentView(tuple(hotbar)))
+    with pytest.raises(ValueError):
+        EquipmentView(tuple(before[:40]))  # Code 26 illegal in historical 40-slot view.
+    with pytest.raises(ValueError):
+        EquipmentView(tuple([26] + [0] * 40))
+    with pytest.raises(ValueError):
+        EquipmentView(tuple([0] * 40 + [1]))

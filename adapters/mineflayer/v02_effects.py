@@ -38,6 +38,7 @@ from .v02_move import (
     StaleBeforeDispatch,
     StoppedBeforeDispatch,
     _ack,
+    _bounded,
     _fenced_io,
     _id,
     _probe,
@@ -136,7 +137,7 @@ def authority_effects(operation, before):
         return (equipment_effect(operation, before.snapshot.equipment),)
     effect = (CREATION_EFFECT | AGRO_EFFECTS | {
         "DROP": DROP_EFFECT, "ATTACK": "attack_entity", "SWIM": "swim_escape",
-        "DIG": "dig_block", "LOOK": LOOK_EFFECT,
+        "DIG": "dig_block", "LOOK": LOOK_EFFECT, "BRACE": "brace_item",
     }).get(operation)
     return (effect,) if effect else ()
 
@@ -188,7 +189,8 @@ def fresh_release_prefix(operation, before, ref, acks, effect, after, issued, re
             and after.snapshot.actor == before.snapshot.actor
             and after.session_id == before.session_id and after.kind == "probe"
             and after.request_id == _id(ref, f"effect_release:{effect}")
-            and after.seq > minimum)
+            and after.seq > minimum
+            and (operation != "BRACE" or after.snapshot.defense_active is False))
 
 
 def _observed_scopes(snapshot):
@@ -233,7 +235,7 @@ class EffectJournal(MoveJournal):
 
     def prepare_effect(self, ref, operation, target, before):
         if ref.self_id != self.self_id or operation not in (
-            "EAT", "ATTACK", "DIG", "SLEEP", "DROP", "LOOK", "SWIM", *CREATION_EFFECT, *EQUIPMENT_EFFECTS,
+            "EAT", "ATTACK", "DIG", "SLEEP", "DROP", "LOOK", "SWIM", "BRACE", *CREATION_EFFECT, *EQUIPMENT_EFFECTS,
             *AGRO_EFFECTS, *MENU_EFFECTS,
         ):
             raise MoveHold("foreign or unsupported native operation")
@@ -280,6 +282,8 @@ class EffectJournal(MoveJournal):
         if actor is None or ref.self_id != self.self_id:
             raise MoveHold("unmatched effect authority release")
         if fresh is None:
+            if operation == "BRACE":
+                raise MoveHold("BRACE requires independently linked release")
             if not released_prefix(operation, before, ref, acks):
                 raise MoveHold("unmatched effect authority release")
             ack = acks[-1]
@@ -290,10 +294,14 @@ class EffectJournal(MoveJournal):
                 raise MoveHold("unmatched fresh effect authority release")
         previous_scope = _observed_scopes(before.snapshot)
         current_scope = _observed_scopes(after.snapshot)
-        if after.snapshot.actor != actor or (
+        # An ordinary ACK + probe still needs the established current-body
+        # readiness witness. An exact independent effect_release already
+        # certifies this old writer; unknown current hand/water facts limit
+        # the next action, not retirement of that demonstrably ended writer.
+        if after.snapshot.actor != actor or (fresh is None and (
             after.snapshot.water_state is None if operation == "SWIM" else
             operation != "LOOK" and not after.snapshot.hand_ready
-        ) or (previous_scope and current_scope and len(previous_scope | current_scope) != 1):
+        )) or (previous_scope and current_scope and len(previous_scope | current_scope) != 1):
             raise MoveHold("effect release lacks current same-body evidence")
         with self._db() as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -332,6 +340,7 @@ class EffectJournal(MoveJournal):
             "DIG": ("dig_block",),
             "LOOK": (LOOK_EFFECT,),
             "SWIM": ("swim_escape",),
+            "BRACE": ("brace_item",),
             "DROP": (DROP_EFFECT,),
             **{kind: (effect,) for kind, effect in (CREATION_EFFECT | EQUIPMENT_EFFECTS | AGRO_EFFECTS | MENU_EFFECTS).items()},
         }[operation]
@@ -343,7 +352,12 @@ class EffectJournal(MoveJournal):
             if operation == "SWIM" and ack.authority_released is not True:
                 raise MoveHold("aquatic controls release unconfirmed")
             seq = ack.seq
-        _probe(after, native, _id(ref, f"after:{index}"), seq)
+        if operation == "BRACE":
+            if not fresh_release_prefix(operation, before, ref, (), "brace_item",
+                                        after, before.seq, acknowledgements[0]):
+                raise MoveHold("BRACE release not independently proven")
+        else:
+            _probe(after, native, _id(ref, f"after:{index}"), seq)
         facts = evidence(operation, target, before, after, hurt, seq)
         if ref.self_id != self.self_id or facts is None:
             raise MoveHold("missing physical evidence")
@@ -382,6 +396,20 @@ class EffectJournal(MoveJournal):
 
 
 def evidence(operation, target, before, after, hurt, ack_seq):
+    if operation == "BRACE":
+        a, b = before.snapshot, after.snapshot
+        proof = b.effect_release
+        if (target == "self" and a.actor is not None and a.actor == b.actor
+                and a.defense_available is True and a.defense_active is False
+                and b.defense_used is True and b.defense_active is False
+                and proof is not None and proof.actor == a.actor
+                and before.request_id is not None and before.request_id.endswith(":before")
+                and proof.action_id == before.request_id[:-7] + ":brace_item"
+                and after.request_id == before.request_id[:-7] + ":effect_release:brace_item"
+                and before.seq < ack_seq < after.seq
+                and len(_observed_scopes(a) | _observed_scopes(b)) <= 1):
+            return dict(shield_activated=True, shield_released=True, witness=after.request_id)
+        return None
     if operation == "SWIM":
         a,b=before.snapshot.water_state,after.snapshot.water_state
         if (a is None or b is None or a.escape != target or before.snapshot.actor != after.snapshot.actor
@@ -479,7 +507,9 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
     child = channel.child
     if not valid(channel.latest):
         await unissued(StaleBeforeDispatch("target changed after reservation"))
-    if operation == "SWIM":
+    if operation == "BRACE":
+        steps = (("brace_item", child.send_brace, {}),)
+    elif operation == "SWIM":
         steps = (("swim_escape",child.send_swim,dict(target=target)),)
     elif operation == "EAT":
         steps = (
@@ -543,12 +573,23 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
     async def retire_released(receipts):
         if not released_prefix(operation, before, ref, receipts):
             raise MoveHold("effect authority release not proven")
-        release = await channel.probe(epoch, _id(ref, "authority_release"))
+        try:
+            release = await _bounded(channel.probe, epoch, _id(ref, "authority_release"))
+        except (TimeoutError, asyncio.CancelledError) as error:
+            return await recover_observation_loss(receipts, error)
         if (
             not channel.live or channel.epoch != epoch or channel._waiting is not None
             or channel.actor != before.snapshot.actor
         ):
             raise MoveHold("effect authority release crossed body")
+        # No ordinary-admission oracle: if this normal read lacks readiness,
+        # only a new explicitly correlated release certificate may retire.
+        if (release.snapshot.water_state is None if operation == "SWIM" else
+                operation != "LOOK" and not release.snapshot.hand_ready):
+            if (before.snapshot.actor != release.snapshot.actor or
+                    len(_observed_scopes(before.snapshot) | _observed_scopes(release.snapshot)) > 1):
+                raise MoveHold("effect release crossed body scope")
+            return await retire_last_fresh(receipts)
         # This is a read-only probe + journal retirement, never a new
         # physical dispatch. A cooperative STOP may finish this proof;
         # loss of the receive owner or actor still fails closed.
@@ -561,28 +602,49 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
                        cancelled=cancelled)
         return Receipt(ref, None, "EFFECT_AUTHORITY_RELEASED")
 
-    async def retire_fresh(effect, ack=None):
+    async def retire_fresh(effect, ack=None, *, prior=None):
+        prefix = tuple(acks if prior is None else prior)
         expected = authority_effects(operation, before)
-        if (len(acks) >= len(expected) or effect != expected[len(acks)]
-                or acks and (not released_prefix(operation, before, ref, acks)
-                             or any(previous.result != "applied" for previous in acks))):
+        if (len(prefix) >= len(expected) or effect != expected[len(prefix)]
+                or prefix and (not released_prefix(operation, before, ref, prefix)
+                               or any(previous.result != "applied" for previous in prefix))):
             raise MoveHold("effect release prefix not proven")
         if (not channel.live or channel.epoch != epoch or channel._waiting is not None
                 or channel.actor != before.snapshot.actor):
             raise MoveHold("effect release probe lacks live owner")
-        release = await channel.probe(epoch, _id(ref, f"effect_release:{effect}"))
+        # This proof can also be requested after a caller's timeout/cancel:
+        # bounded receive only, and never replay the sent writer operation.
+        release = await _bounded(channel.probe, epoch, _id(ref, f"effect_release:{effect}"))
         if (not channel.live or channel.epoch != epoch or channel._waiting is not None
                 or channel.actor != before.snapshot.actor
-                or not fresh_release_prefix(operation, before, ref, acks, effect, release, issued, ack)):
+                or not fresh_release_prefix(operation, before, ref, prefix, effect, release, issued, ack)):
             raise MoveHold("fresh effect authority release not proven")
         retired, cancelled = await _fenced_io(
             joined_io, journal.retire_released_effect, ref, operation, target, before,
-            tuple(acks), release, (effect, issued, ack),
+            prefix, release, (effect, issued, ack),
         )
         if retired is not True:
             raise MoveHold("effect authority release not durable")
         dispatch_phase(ref, operation, "EFFECT_AUTHORITY_RELEASED", seq=release.seq, cancelled=cancelled)
         return Receipt(ref, None, "EFFECT_AUTHORITY_RELEASED")
+
+    async def retire_last_fresh(receipts):
+        # An incomplete observation cannot be used as a success or permission.
+        # The final issued writer must have a separately attributable proof.
+        if not receipts or receipts[-1].dispatch is not None:
+            raise MoveHold("last issued effect release not independently proven")
+        last = receipts[-1]
+        return await retire_fresh(last.effect, last, prior=receipts[:-1])
+
+    async def recover_observation_loss(receipts, error):
+        try:
+            return await retire_last_fresh(receipts)
+        except (MoveHold, TimeoutError) as recovery_error:
+            if isinstance(error, asyncio.CancelledError):
+                # No positive proof: preserve the original cancellation and
+                # the LiveBody's existing genuinely unconfirmed-owner fence.
+                raise error from recovery_error
+            raise
 
     for effect, send, fields in steps:
         if operation == "EAT" and (
@@ -606,7 +668,7 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
         dispatch_phase(ref, operation, "EFFECT_CALLBACK", effect=effect, action_id=key)
         try:
             ack = await channel.exchange(epoch, key, effect, send, witness=before.request_id, **fields)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
             if channel.live and channel.epoch == epoch:
                 cancel = (
                     child.cancel_dig if operation == "DIG" else
@@ -625,6 +687,14 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
                         await asyncio.wait_for(
                             child.send_drop(key, witness=before.request_id, cancel=True), timeout=0.5,
                         )
+            if channel.live and channel.epoch == epoch and effect in authority_effects(operation, before):
+                # Cancellation may join the exact native writer even though
+                # its reply no longer belongs to this caller. Recover only
+                # positive independent release, never a successful effect.
+                try:
+                    return await retire_fresh(effect)
+                except (MoveHold, TimeoutError) as recovery_error:
+                    raise error from recovery_error
             raise
         except TimeoutError:
             # The timed-out call is never re-issued. If the receive owner
@@ -639,6 +709,8 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
             # The loop exits here; later steps have not been sent. Preserve
             # any actual earlier mutation as UNKNOWN, never NOT_APPLIED.
             receipts = [*acks, ack]
+            if operation == "BRACE" and ack.session_id == channel.session and ack.action_id == key and ack.effect == effect:
+                return await retire_fresh(effect, ack)
             if released_prefix(operation, before, ref, receipts):
                 return await retire_released(receipts)
             if (ack.session_id == channel.session and ack.action_id == key and ack.effect == effect
@@ -651,10 +723,42 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
         if operation == "SWIM" and ack.authority_released is not True:
             return await retire_fresh(effect, ack)
         acks.append(ack)
+    if operation == "BRACE":
+        # One bounded input. Only the actor/action-correlated terminal
+        # observation can settle it; a server ACK does not prove release.
+        ack = acks[-1]
+        try:
+            after = await _bounded(channel.probe, epoch, _id(ref, "effect_release:brace_item"))
+        except (TimeoutError, asyncio.CancelledError) as error:
+            return await recover_observation_loss(acks, error)
+        if (not channel.live or channel.epoch != epoch or channel._waiting is not None
+                or channel.actor != before.snapshot.actor
+                or not fresh_release_prefix(operation, before, ref, (), "brace_item", after, issued, ack)):
+            raise MoveHold("BRACE release not independently observed")
+        if evidence(operation, target, before, after, None, ack.seq) is None:
+            retired, cancelled = await _fenced_io(
+                joined_io, journal.retire_released_effect, ref, operation, target, before,
+                (), after, ("brace_item", issued, ack))
+            if retired is not True:
+                raise MoveHold("BRACE release retirement not durable")
+            dispatch_phase(ref, operation, "EFFECT_AUTHORITY_RELEASED", seq=after.seq,
+                           cancelled=cancelled)
+            return Receipt(ref, None, "EFFECT_AUTHORITY_RELEASED")
+        cancelled = await settle_confirmed(
+            joined_io, lambda: journal.confirmed_effect(ref, operation, target, before),
+            journal.settle_effect, ref, operation, target, before, tuple(acks), after, 0, None)
+        dispatch_phase(ref, operation, "SETTLED", seq=after.seq, cancelled=cancelled)
+        return ObservedReceipt(ref, after.seq, "OBSERVED_DEFENSE", operation, target,
+                               channel.session, before.seq, ack.seq, None, "SUCCESS")
     for index in range(1 if operation == "LOOK" else 5):
-        if index:
-            await asyncio.sleep(0.1)
-        after = await channel.probe(epoch, _id(ref, f"after:{index}"))
+        try:
+            if index:
+                await asyncio.sleep(0.1)
+            after = await channel.probe(epoch, _id(ref, f"after:{index}"))
+        except (TimeoutError, asyncio.CancelledError) as error:
+            # The result read and authority are different: a missing read
+            # cannot settle the effect, but can still permit fresh release.
+            return await recover_observation_loss(acks, error)
         if operation == "SWIM" and not channel.unforced_since(epoch,before.seq):
             # The controls are released, but a forced correction cannot be
             # attributed to our movement; retire as UNKNOWN, never success.
@@ -714,9 +818,8 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
     if released_prefix(operation, before, ref, acks):
         return await retire_released(acks)
     if acks and acks[-1].effect in authority_effects(operation, before):
-        ack = acks.pop()
         try:
-            return await retire_fresh(ack.effect, ack)
+            return await retire_last_fresh(acks)
         except MoveHold as error:
             raise MoveHold(f"ACK without independently observed effect; {error}") from error
     raise MoveHold("ACK without independently observed effect")

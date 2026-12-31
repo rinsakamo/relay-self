@@ -5,6 +5,10 @@ const sameCell = (a, b) => a && b && a.x === b.x && a.y === b.y && a.z === b.z
 const sameColumn = (a, b) =>
   Math.floor(a.x / 16) === Math.floor(b.x / 16) && Math.floor(a.z / 16) === Math.floor(b.z / 16)
 const maxDigMs = 6500
+// Pinned 4.39.0 stopDigging synchronously clears its FINISH/swing timers
+// and cancels the exact diggingTask.promise. Bound the join of its original
+// outer async dig call; timeout is lack of proof, never a release.
+const maxDigStopJoinMs = 100
 function exactDroppedItem(bot, entity, item) {
   try { return typeof item === 'string' && !!bot.registry?.itemsByName?.[item] && entity?.getDroppedItem?.()?.name === item } catch { return false }
 }
@@ -24,15 +28,69 @@ const underReach = (bot, at) =>
   at.offset(0.5, 0.5, 0.5).distanceTo(bot.entity.position.offset(0, 1.6, 0)) <= 4
 
 export function gatherObserver (bot, columns, environment, inventory, ready, mode) {
-  let current = null, active = null
+  let current = null, active = null, generation = 0
   const live = mark => ready() && mark !== null && bot.entity === mark.actor &&
     bot.game?.gameMode === 'survival' && bot.entity.onGround === true &&
     mark.level === columns.level() && mark.epoch === columns.epoch()
-  const clean = (mark) => {
-    if (active !== mark) return
-    active = null  // A failed STOP is not authority to write it again.
+  const sameWriterTransport = dig => bot._client === dig.client &&
+    bot._client?.socket === dig.socket && bot._client?.serializer === dig.serializer
+  const sameWriterScope = dig => {
+    try {
+      return bot.entity === dig.actor && bot.world === dig.world &&
+        columns.level() === dig.level && columns.epoch() === dig.epoch &&
+        sameWriterTransport(dig) && bot._client?.state === dig.clientState
+    } catch { return false }
+  }
+  const quitUnconfirmed = reason => {
+    try { bot.quit?.(reason) } catch {} // network failure is not release
+  }
+  const detachChecks = dig => {
+    if (active !== dig || dig.detached) return
+    dig.detached = true
     for (const [source, event, check] of checks) source.removeListener(event, check)
-    if (bot.targetDigBlock?.position.equals(mark.block.position)) bot.stopDigging()
+  }
+  const stopOwned = dig => {
+    if (active !== dig || !dig.started || dig.stopAttempted || bot.targetDigBlock === null) return
+    dig.stopAttempted = true
+    // The pinned plugin installs a closure per dig, capturing its block,
+    // timer and task. Never STOP another closure or a replacement object
+    // at the same coordinates, nor send against another transport. Even
+    // an old-scope exact writer must be stopped on its original client to
+    // prevent a delayed FINISH; that does not release the new scope.
+    if (bot.targetDigBlock !== dig.block || bot.stopDigging !== dig.stop ||
+        typeof dig.stop !== 'function') return
+    if (!sameWriterTransport(dig)) {
+      quitUnconfirmed('gather transport changed before stop')
+      return
+    }
+    try {
+      const retainedScope = sameWriterScope(dig)
+      dig.stop.call(bot)
+      // Successful return alone is insufficient. Verify the closure is
+      // retired and the exact pre-dispatch method was replaced. A generic
+      // rejection, an unjoined task, or a foreign writer is still HOLD.
+      if (retainedScope && sameWriterScope(dig) && dig.stop !== dig.previousStop &&
+          bot.stopDigging !== dig.stop && bot.targetDigBlock === null && bot.targetDigFace === null) {
+        dig.stoppedHandle = bot.stopDigging
+        dig.stopConfirmed = true
+      }
+    } catch {
+      quitUnconfirmed('gather stop failed')
+    }
+  }
+  const clean = dig => {
+    if (active !== dig) return
+    detachChecks(dig)
+    try { stopOwned(dig) }
+    finally { active = null } // never repeat a failed STOP
+  }
+  async function joinStopped(writer) {
+    let timer
+    try {
+      return await Promise.race([writer, new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), maxDigStopJoinMs)
+      })])
+    } finally { clearTimeout(timer) }
   }
   function cancel () {
     current = null
@@ -125,11 +183,12 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
     },
     before (id, snapshot) {
       if (!id?.endsWith(':before')) return
+      generation++
       current = null
       const objects = snapshot.observed_objects
       if (!objects || snapshot.readiness?.hand !== true || snapshot.readiness?.nearby !== true ||
           snapshot.nearby_entities_coverage.truncated) return
-      const mark = { id, actor: bot.entity, level: objects.level, epoch: objects.epoch,
+      const mark = { id, generation, actor: bot.entity, level: objects.level, epoch: objects.epoch,
         blocks: objects.blocks, adjacentWalls: objects.adjacent_walls ?? [],
         drops: new Map(), collected: new Map(), dig: null }
       if (!live(mark)) return
@@ -181,43 +240,74 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
       witness.stage = 'dig_block'
       const dig = mark.dig = {
         actor: mark.actor, level: mark.level, epoch: mark.epoch, block, initialState: block.stateId, wall: !!wall,
-        position: bot.entity.position.clone(), health: bot.health, air: false, completed: false
+        position: bot.entity.position.clone(), health: bot.health, air: false, completed: false,
+        world: bot.world, client: bot._client, socket: bot._client?.socket,
+        serializer: bot._client?.serializer, clientState: bot._client?.state,
+        previousStop: bot.stopDigging, started: false, stop: null, stopAttempted: false,
+        stopConfirmed: false, stoppedHandle: null, abortReason: null, detached: false
       }
       active = dig
       let timer
-      const canceled = new Promise((_resolve, reject) => {
+      const canceled = new Promise(resolve => {
         dig.abort = reason => {
+          if (active !== dig || dig.abortReason !== null) return
+          dig.abortReason = reason
           if (current === mark) current = null
-          try {
-            clean(dig)
-          } catch {
-            bot.quit('gather stop failed')
-          } finally {
-            reject(new Error(reason))
-          }
+          detachChecks(dig)
+          // STOP synchronously *requests* termination; only the original
+          // writer's joined terminal below certifies it. Remain active so
+          // a second DIG cannot cross this pending join.
+          try { stopOwned(dig) }
+          finally { resolve({kind:'canceled'}) }
         }
         timer = setTimeout(() => dig.abort('dig_deadline'), maxDigMs)
       })
+      const bindingCurrent = () => sameWriterScope(dig) && mark.generation === generation &&
+        witness.id === mark.id && witness.stage === 'dig_block' && bot.targetDigBlock === null &&
+        (current === mark || current === null && dig.abortReason !== null)
+      const joinedNormal = result => result?.kind === 'fulfilled' && !dig.stopAttempted &&
+        bot.stopDigging === dig.stop
+      const joinedStop = result => dig.stopConfirmed && result?.kind === 'rejected' &&
+        result.error instanceof Error && result.error.message === 'Digging aborted' &&
+        bot.stopDigging === dig.stoppedHandle && bot.targetDigFace === null
+      let joined
       try {
         for (const [source, event, check] of checks) source.prependListener(event, check)
+        if (dig.abortReason !== null) throw new Error(dig.abortReason)
         // Ignore internal re-aim so there is no await before the plugin sends
-        // its native START; the existing loaded rays just rechecked the cell.
+        // its native START. Capture this invocation's STOP closure BEFORE
+        // joining or accepting any cancellation result.
         markDispatched()
-        await Promise.race([bot.dig(block, 'ignore'), canceled])
-        if (mark !== current || !live(mark) || bot.targetDigBlock !== null) {
-          throw new Error('dig_completion_unconfirmed')
+        let task
+        try { task = bot.dig(block, 'ignore') }
+        finally { dig.started = true; dig.stop = bot.stopDigging }
+        const writer = Promise.resolve(task).then(
+          () => ({kind:'fulfilled'}), error => ({kind:'rejected',error}))
+        if (dig.abortReason !== null) stopOwned(dig)
+        joined = await Promise.race([writer, canceled])
+        if (dig.abortReason !== null) {
+          // Never allow Promise.race's canceled branch to hide a live
+          // writer. The original rejection/fulfillment must actually settle.
+          if (joined.kind === 'canceled') joined = await joinStopped(writer)
+          throw new Error(dig.abortReason)
+        }
+        if (joined.kind !== 'fulfilled') throw joined.error
+        const stillLive = live(mark) // readiness may synchronously cancel
+        if (mark !== current || !stillLive || dig.abortReason !== null || bot.targetDigBlock !== null) {
+          throw new Error(dig.abortReason ?? 'dig_completion_unconfirmed')
         }
         dig.completed = true
       } finally {
         clearTimeout(timer)
         clean(dig)
+        // A fulfilled original call or the pinned exact STOP-and-joined
+        // rejection establishes writer termination only. A cancellation
+        // still rejects, never marks removal; bridge correlates the actor,
+        // request, current transport and fresh independent release read.
+        if (active === null && bindingCurrent() && (joinedNormal(joined) || joinedStop(joined)))
+          markAuthorityReleased()
       }
-      // Pinned Mineflayer's fulfilled dig promise clears its FINISH timer,
-      // swing interval and exact block listener. Cancellation/rejection must
-      // not take this path: the race above may not have joined that writer.
-      // Completion of the local writer is NOT independent removal evidence.
-      if (active === null && dig.completed && current === mark &&
-          bot.targetDigBlock === null && live(mark)) markAuthorityReleased()
+
     }
   }
 }

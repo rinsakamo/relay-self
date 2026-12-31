@@ -168,7 +168,12 @@ def test_unmatched_message_retains_strict_behavior(change):
 class RetiredReadChild(RetiringChild):
     def __init__(self, journal, when, proven):
         self.when, self.proven, self.once = when, proven, False
+        self.body_bound = {}
         super().__init__(journal, "normal")
+
+    async def send_bound(self, actor, send, key, **fields):
+        self.body_bound[key] = actor
+        await send(key, **fields)
 
     async def send_observe(self, key, **fields):
         matches = key.endswith(":before") if self.when == "before" else ":after:" in key
@@ -186,7 +191,8 @@ class RetiredReadChild(RetiringChild):
         self.emit("respawn")
         self.emit("spawn")
         self.fence = None
-        reject(self, key, old, death)
+        assert self.body_bound[key] == old
+        reject(self, key, self.body_bound[key], death, capture="WIRE_BOUND")
         self.new_grant()
 
 
@@ -222,7 +228,7 @@ def test_real_runtime_continues_only_with_existing_authority_contract(
                 if when == "after":
                     assert archived(journal)[0][1:3] == ("UNKNOWN", "BODY_RETIRED")
                 else:
-                    assert not archived(journal)
+                    assert not archived(journal) and child.starts == 1
             else:
                 await until(lambda: world._hold)
                 assert not journal.ready() and not archived(journal)
@@ -316,5 +322,169 @@ def test_dead_unbound_read_refusal_before_respawn_requires_host_tombstone(owned)
             child.emit("spawn")
             channel.accept(await channel.read())
             assert channel.live and channel.epoch == 2 and not channel._retired_probes
+
+    asyncio.run(run())
+
+
+def test_real_process_pipe_bound_actor_and_no_ambient_leak():
+    from types import SimpleNamespace
+
+    class Pipe:
+        def __init__(self):
+            self.rows = []
+
+        def write(self, data):
+            self.rows.append(json.loads(data))
+
+        async def drain(self):
+            await asyncio.sleep(0)
+
+    async def run():
+        pipe = Pipe()
+        session = MineflayerProcessSession(SimpleNamespace(stdin=pipe, stdout=True, returncode=None))
+        actor = MineflayerActor(10, 101)
+        await asyncio.gather(
+            session.send_bound(actor, session.send_observe, "run:before"),
+            session.send_observe("legacy"),
+        )
+        await session.send_bound(actor, session.send_clear_controls, "run:stop", witness="run:before")
+        await session.send_observe("later")
+        assert pipe.rows == [
+            {"type": "observe", "request_id": "run:before", "body_actor": {"entity_id": 10, "spawn_seq": 101}},
+            {"type": "observe", "request_id": "legacy"},
+            {"type": "effect", "effect": "clear_controls", "action_id": "run:stop",
+             "witness": "run:before", "body_actor": {"entity_id": 10, "spawn_seq": 101}},
+            {"type": "observe", "request_id": "later"},
+        ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("after_spawn", [False, True])
+@pytest.mark.parametrize("late", [False, True])
+def test_exact_wire_bound_effect_refusal_drains_old_response_never_settles_current(after_spawn, late):
+    from adapters.mineflayer.python_protocol import MineflayerRetiredEffect
+
+    async def run():
+        child = ScriptedChild(None)
+        channel = NativeChannel(child)
+        channel.accept(await channel.read())
+        old = channel.actor
+        sent = []
+
+        async def send(key, **fields):
+            sent.append(key)
+
+        if late:
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(.001):
+                    await channel.exchange(channel.epoch, "old:start", "set_control", send)
+        else:
+            pending = asyncio.create_task(channel.exchange(channel.epoch, "old:start", "set_control", send))
+            await until(lambda: sent == ["old:start"])
+        child.health = 0
+        child.emit("death")
+        death = child.seq
+        await channel.read()
+        if not late:
+            with pytest.raises(MoveHold):
+                await pending
+        assert channel._retired_effects[("old:start", "set_control")][0] == old
+        child.emit("respawn")
+        await channel.read()
+        if after_spawn:
+            child.health = 20
+            child.emit("spawn")
+            channel.accept(await channel.read())
+            new = asyncio.create_task(channel.probe(channel.epoch, "new:before"))
+            await until(lambda: "new:before" in child.probes)
+            # Delay independently emulated exact current response until after old refusal.
+            row = child.inbox.get_nowait()
+        child.seq += 1
+        refusal = dict(type="retired_effect", session_id="native", seq=child.seq, action_id="old:start",
+                       effect="set_control", actor=dict(entity_id=old.entity_id, spawn_seq=old.spawn_seq),
+                       death_seq=death, capture="WIRE_BOUND")
+        parsed = parse_mineflayer_line(json.dumps(refusal))
+        assert isinstance(parsed, MineflayerRetiredEffect)
+        child.inbox.put_nowait(parsed)
+        if after_spawn:
+            child.seq += 1
+            child.inbox.put_nowait(replace(row, seq=child.seq))
+            observed = await channel.read()
+            channel.accept(observed)
+            assert await new is observed
+        else:
+            child.health = 20
+            child.emit("spawn")
+            channel.accept(await channel.read())
+        assert channel.live and channel.epoch == 2 and not channel._retired_effects
+        assert channel._last_probe is None or channel._last_probe.request_id == "new:before"
+        child.seq += 1
+        child.inbox.put_nowait(replace(parsed, seq=child.seq))
+        with pytest.raises(MoveHold, match="unmatched retired native effect"):
+            await channel.read()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("field,value", [
+    ("capture", "BOUND_OLD"), ("death_seq", 1), ("effect", "probe"), ("effect", []), ("action_id", "bad id"),
+])
+def test_retired_effect_codec_rejects_nonproof_fields(field, value):
+    raw = dict(type="retired_effect", session_id="native", seq=9, action_id="r:start",
+               effect="set_control", actor=dict(entity_id=2, spawn_seq=2), death_seq=5, capture="WIRE_BOUND")
+    raw[field] = value
+    with pytest.raises(MineflayerAdapterProtocolError):
+        parse_mineflayer_line(json.dumps(raw))
+
+
+@pytest.mark.parametrize("change", ["actor", "effect", "request", "death", "session", "not-refusal", "restart"])
+def test_unidentified_old_effect_failure_does_not_become_safe_retirement(change):
+    async def run():
+        child = ScriptedChild(None)
+        channel = NativeChannel(child)
+        channel.accept(await channel.read())
+        old = channel.actor
+
+        async def send(key):
+            pass
+
+        pending = asyncio.create_task(channel.exchange(channel.epoch, "old:start", "set_control", send))
+        await until(lambda: channel._waiting is not None)
+        child.health = 0
+        child.emit("death")
+        death = child.seq
+        await channel.read()
+        with pytest.raises(MoveHold):
+            await pending
+        child.emit("respawn")
+        await channel.read()
+        child.health = 20
+        child.emit("spawn")
+        channel.accept(await channel.read())
+        child.seq += 1
+        raw = dict(type="retired_effect", session_id="native", seq=child.seq, action_id="old:start",
+                   effect="set_control", actor=dict(entity_id=old.entity_id, spawn_seq=old.spawn_seq),
+                   death_seq=death, capture="WIRE_BOUND")
+        if change == "actor":
+            raw["actor"]["entity_id"] = old.entity_id + 1
+        elif change == "effect":
+            raw["effect"] = "clear_controls"
+        elif change == "request":
+            raw["action_id"] = "other:start"
+        elif change == "death":
+            raw["death_seq"] += 1
+        elif change == "session":
+            raw["session_id"] = "other-native"
+        elif change == "not-refusal":
+            raw = dict(type="effect_result", session_id="native", seq=child.seq,
+                       action_id="old:start", effect="set_control", result="applied", error=None)
+        elif change == "restart":
+            # Invalidation/restart never inherits an old tombstone.
+            channel.invalidate()
+        child.inbox.put_nowait(parse_mineflayer_line(json.dumps(raw)))
+        with pytest.raises(MoveHold):
+            await channel.read()
+        assert not channel.live
 
     asyncio.run(run())

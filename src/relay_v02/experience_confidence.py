@@ -35,7 +35,7 @@ def condition_key(frame, facts):
                         for key in ("BodyInWater", "BodySubmerged"))
     equipment = frame.equipment
     armor = (tuple("empty" if code == 0 else equipment.item_name(code)
-                   for code in equipment.slots[:4 if equipment.generalized else 1])
+                   for code in equipment.equipped)
              if equipment is not None else None)
     if water is None and submerged is None and armor is None:
         return None
@@ -48,7 +48,7 @@ def complete_condition(condition):
     import json
     water, submerged, armor = json.loads(condition)
     return water is not None and submerged is not None and (
-        armor is not None and len(armor) == 4 and all(v is not None for v in armor))
+        armor is not None and len(armor) in (4, 5) and all(v is not None for v in armor))
 
 
 def observed_result(operation, outcome, reason):

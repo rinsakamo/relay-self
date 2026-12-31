@@ -157,3 +157,43 @@ test('scope-only replacement, foreign death and old writes never certify a read-
   assert.equal(f.fence.retiredObserve(command),null)
  }
 })
+
+test('wire-bound command decoded after scope transition or new spawn is refused once with exact old provenance',async()=>{
+ const {parseCommand,admitProbeRequestId}=await import('./protocol.mjs')
+ const f=fixture(),seen=new Set(),rows=[],starts=[]
+ const handle=async command=>{
+  if(f.fence.accepts(command,f.actor())){starts.push(command.action_id??command.request_id);return}
+  const key=command.action_id??command.request_id
+  if(!admitProbeRequestId(seen,key)){rows.push(null);return}
+  rows.push(f.fence.retiredCommand(command))
+ }
+ const queue=queueBridgeCommands(line=>f.fence.capture(parseCommand(JSON.parse(line))),handle,()=>true,assert.fail,assert.fail)
+ const source={entity_id:1,spawn_seq:1}
+ const read={type:'observe',request_id:'same:before',body_actor:source}
+ const effect={type:'effect',effect:'clear_controls',action_id:'same:stop',body_actor:source}
+ let resume
+ const wait=new Promise(r=>{resume=r})
+ // Explicitly delayed decode, rather than merely delayed queue execution.
+ const old=f.actor();f.bot.health=0;f.fence.death(old,2,true);f.fence.respawn(true)
+ f.bot.health=20;assert.ok(f.rejoin(3))
+ queue(JSON.stringify(read));queue(JSON.stringify(effect))
+ queue(JSON.stringify(read))
+ queue(JSON.stringify({...read,request_id:'unknown:before',body_actor:{entity_id:2,spawn_seq:1}}))
+ queue(JSON.stringify({...read,request_id:'fresh:before',body_actor:{entity_id:1,spawn_seq:3}}))
+ resume();await wait;await new Promise(r=>setImmediate(r))
+ assert.deepEqual(rows,[{request_id:'same:before',actor:source,death_seq:2,capture:'WIRE_BOUND'},
+ {action_id:'same:stop',effect:'clear_controls',actor:source,death_seq:2,capture:'WIRE_BOUND'},null,null])
+ assert.deepEqual(starts,['fresh:before'])
+})
+
+test('wire-bound preexecution proof requires published death; malformed actor and unbound control rejected',async()=>{
+ const {parseCommand}=await import('./protocol.mjs')
+ for(const actor of [{entity_id:1,spawn_seq:0},{entity_id:1,spawn_seq:true},{entity_id:1,spawn_seq:1,other:1}]){
+   assert.throws(()=>parseCommand({type:'observe',request_id:'r',body_actor:actor}))
+ }
+ assert.throws(()=>parseCommand({type:'observe',body_actor:{entity_id:1,spawn_seq:1}}))
+ const f=fixture(),c=f.fence.capture(parseCommand({type:'observe',request_id:'old',body_actor:{entity_id:1,spawn_seq:1}}))
+ f.rejoin(3)
+ assert.ok(!f.fence.accepts(c,f.actor()))
+ assert.equal(f.fence.retiredCommand(c),null)
+})

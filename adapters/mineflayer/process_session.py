@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 
 from adapters.mineflayer.python_protocol import (
+    MineflayerActor,
     MineflayerAdapterErrorMessage,
     MineflayerAdapterStarted,
     MineflayerCommandError,
@@ -17,6 +19,7 @@ from adapters.mineflayer.python_protocol import (
     bind_witness,
     encode_agro,
     encode_attack_entity,
+    encode_brace_effect,
     encode_cancel_dig,
     encode_cancel_equipment,
     encode_chat_reply,
@@ -67,6 +70,7 @@ class MineflayerProcessSession:
         self._decoder = MineflayerStreamDecoder()
         self._started: MineflayerAdapterStarted | None = None
         self._receiving = self._closing = self._closed_cleanly = False
+        self._body_command = ContextVar("mineflayer_body_command", default=None)
 
     @classmethod
     async def launch(
@@ -247,6 +251,9 @@ class MineflayerProcessSession:
             raise MineflayerProcessIOError("equipment operation not enabled")
         await self._send(encode_cancel_equipment(action_id, witness=witness))
 
+    async def send_brace(self, action_id, *, witness):
+        await self._send(encode_brace_effect(action_id, witness))
+
     async def send_swim(self, action_id, *, witness, target):
         if self.started.config.move != "observed_steps":
             raise MineflayerProcessIOError("aquatic MOVE not enabled")
@@ -305,11 +312,12 @@ class MineflayerProcessSession:
 
     async def send_observe(
         self, request_id: str | None = None, *, settled_step: int | None = None,
-        destination: str | None = None,
+        destination: str | None = None, retreat_direction: tuple[float, float] | None = None,
     ) -> None:
-        mode = self.started.config.move if settled_step is not None else "off"
+        mode = self.started.config.move if settled_step is not None or retreat_direction is not None else "off"
         await self._send(encode_observe(
             request_id, settled_step=settled_step, move=mode, destination=destination,
+            retreat_direction=retreat_direction,
         ))
 
     async def shutdown(self, *, timeout_s: float = 5.0) -> int:
@@ -392,6 +400,14 @@ class MineflayerProcessSession:
         self._closing = True
         return await _terminate_child(self._process)
 
+    async def send_bound(self, actor: MineflayerActor, send, key, **fields):
+        """Bind only the one correlated pipe command in this task."""
+        token = self._body_command.set(actor)
+        try:
+            await send(key, **fields)
+        finally:
+            self._body_command.reset(token)
+
     async def _send(self, line: str, *, terminal: bool = False) -> None:
         if self._closing and not terminal:
             raise MineflayerProcessIOError("Mineflayer shutdown has started")
@@ -402,6 +418,13 @@ class MineflayerProcessSession:
             )
 
         assert self._process.stdin is not None
+        actor = self._body_command.get()
+        if actor is not None:
+            command = json.loads(line)
+            if terminal or command.get("type") not in ("observe", "effect"):
+                raise MineflayerProcessIOError("invalid body-bound command")
+            command["body_actor"] = {"entity_id": actor.entity_id, "spawn_seq": actor.spawn_seq}
+            line = json.dumps(command, separators=(",", ":")) + "\n"
         try:
             self._process.stdin.write(line.encode("utf-8"))
             await self._process.stdin.drain()

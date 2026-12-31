@@ -11,7 +11,7 @@ from uuid import uuid4
 from . import dev_trace as trace
 from .area_exploration import validate_idle_seconds
 from .budget import BudgetTargets
-from .decision import Capability, Cognition, Context, Schema
+from .decision import COMBAT_GOAL, THREAT_GOAL, Capability, Cognition, Context, Schema
 from .execution import Action, Execution
 from .memory import Memory, attributed_scope, memory
 from .perception import Perception
@@ -199,8 +199,10 @@ async def _serve(world, session, stop, on_active, triggers, bind_stop):
         execution.pending.set()
         # TaskGroup owns child exceptions and cancellation. Only wait for completion here.
         await asyncio.wait((worker,))
-        cancelling_reader = not reader.cancelling() and reader.cancel()
+        # A cancelled physical Reflex can still need the independent
+        # terminal readback to release its old writer. Keep its sole reader.
         await session.reflex.close()
+        cancelling_reader = not reader.cancelling() and reader.cancel()
         await asyncio.wait((saver,))
         await db.queue.put(None)
         sent_end = True
@@ -251,8 +253,6 @@ async def start(
     control=None,
     profile_preparation: ProfilePreparation | None = None,
     budget_targets: BudgetTargets | None = None,
-    # Explicit DEV fixture policy only; no launcher default or additional authority.
-    dev_counter_min_health: int | None = None,
     explore_regions: bool = False,
     idle_explore_seconds: float | None = None,
     idle_clock=None,
@@ -313,28 +313,38 @@ async def start(
                 cognition = Cognition(context, backend, stop)
                 action = Action(world, cap)
                 execution = Execution(cap, cognition, action, state.continuity)
-                def can_respond(operation):
-                    # A pending physical Run has already been admitted even
-                    # before action_started becomes true. Never race it.
-                    return (execution.selection_block_reason(operation) is None
-                            and not any(run.detail["operation"] in cap.operations
-                                        and run.detail["operation"] not in ("THINK", "CHAT")
-                                        for run in execution.runs.values()))
+                def can_respond(operation, ref=None):
+                    return execution.reflex_block_reason(operation, ref) is None
 
                 def response_terminal(ref, epoch):
+                    execution.finish_reflex_pause(ref)
                     if ((ref.self_id, ref.session_id, epoch) ==
                             (perception.self_id, perception.session_id, perception.body_epoch)
                             and perception.body_available):
                         execution.notice_observation_opportunity()
                         execution.observe_decision_opportunities()
 
+                def approach_handled(source):
+                    # When an ordinary fight/flight decision already owns
+                    # this danger episode, approaching alone is not a new
+                    # attack cue and must not continually cancel that action.
+                    target = f"{source[0]}:{source[1]}"
+                    return any(not run.cancel_requested and (
+                        (run.detail["goal_id"], run.detail["operation"]) == (THREAT_GOAL, "MOVE")
+                        or (run.detail["goal_id"], run.detail["operation"], run.detail["target"])
+                        == (COMBAT_GOAL, "ATTACK", target)
+                    ) for run in execution.runs.values())
+
                 reflex = Reflex(
                     action, state.continuity, stop,
                     on_terminal=execution.recheck_body_availability,
-                    counter_min_health=dev_counter_min_health,
                     can_respond=can_respond, on_response_terminal=response_terminal,
+                    preempt_response=execution.preempt_for_reflex, approach_handled=approach_handled,
+                    escape_serves_response=execution.escape_serves_response,
+                    response_block_reason=execution.reflex_block_reason,
                 )
                 context.blocked = lambda operation: execution.selection_blocked(operation) or reflex.blocks(operation)
+                context.block_reason = lambda operation: execution.selection_block_reason(operation) or reflex.block_reason(operation)
                 stack.callback(
                     perception.unsubscribe, perception.subscribe(schema.rules, schema.observe)
                 )
@@ -403,13 +413,8 @@ async def start(
                 triggers.callback(
                     perception.unsubscribe, perception.subscribe(("Threat",), reflex.observe)
                 )
-                bind_stop = getattr(world, "bind_dev_attack_stop", None)
-                counter = dev_counter_min_health is not None and "ATTACK" in operations
-                if counter:
-                    if not callable(bind_stop):
-                        raise ValueError("DEV counter requires an ATTACK stop boundary")
-                    triggers.callback(perception.subscribe_frames(reflex.observe_damage))
-                if operations & {"MOVE", "ATTACK"} and not counter:
+                bind_stop = getattr(world, "bind_action_stop", None)
+                if operations & {"MOVE", "ATTACK", "BRACE"}:
                     triggers.callback(perception.subscribe_frames(reflex.observe_damage_response))
                 reflex.observe(perception.get("Threat"))
                 if "SWIM" in operations:

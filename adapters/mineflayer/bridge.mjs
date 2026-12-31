@@ -23,6 +23,7 @@ import { homeCorridor } from './v02_home_corridor.mjs'
 import { paperHome } from './v02_paper_home.mjs'
 import { observedSleep } from './v02_sleep.mjs'
 import { shelterGeometry } from './v02_shelter_geometry.mjs'
+import { BRACE_EFFECT, nativeDefense } from './v02_defense.mjs'
 
 import {
   attachHealthSynchronizedSpawnListeners,
@@ -38,7 +39,7 @@ import {
   sameEntity,
   admitWitnessedEffect,
   scopedHurt,
-  attachSelfDamage,
+  attachSelfDamage, attachAttackCue, attachIncomingCue,
   observedDamageSubjects,
   resolveAttackEntity
 } from './bridge_hooks.mjs'
@@ -110,7 +111,7 @@ function emitAdapterError (error) {
 }
 
 function emitObservation (kind, requestId = undefined, goneId = undefined, atHome = false,
-  settledStep = undefined, destination = undefined, retiredBody = null) {
+  settledStep = undefined, destination = undefined, retiredBody = null, retreatDirection = undefined) {
   if (closing || ended || bodyAborted) return
   try {
     if (spawned && !freshInventory.currentSelf()) return
@@ -118,11 +119,16 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
       /^.+:watch:(?:0|[1-9][0-9]?|1[01][0-9]|12[0-7])$/.test(requestId ?? '')
     const snapshot = snapshotFromBot(bot, goneId, freshInventory)
     if (spawned) snapshot.actor = { entity_id: actor.id, spawn_seq: actor.since }
+    if (defense && spawned && pulseReady) Object.assign(snapshot,defense.read())
     if (spawned && pulseReady && kind==='probe') {
       const released=fence.proof(requestId,actor)
       if(released)snapshot.control_release=released
       const effectReleased=fence.effectProof(requestId,actor)
-      if(effectReleased)snapshot.effect_release=effectReleased
+      if(effectReleased){
+        snapshot.effect_release=effectReleased
+        if (defense && effectReleased.action_id.endsWith(':'+BRACE_EFFECT))
+          snapshot.defense_used=defense.used({action_id:effectReleased.action_id})
+      }
     }
     if (spawned && pulseReady && kind==='spawn' && retiredBody) snapshot.retired_body=retiredBody
     let sight
@@ -153,12 +159,19 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
         : {submerged:null,in_water:null,grounded:null,escape:null,escape_status:"UNKNOWN"}
       snapshot.footing = spawned && pulseReady
         ? step.project(snapshot, seq, requestId, settledStep, destination,
-          !!fence.proof(requestId,actor,true)) : null
+          !!fence.proof(requestId,actor,true), retreatDirection) : null
       if (spawned && pulseReady) {
         const qualification = step.qualification?.()
         // This observation does not authorize a MOVE. In particular, a
         // no-grant/unknown result is not automatically a physical obstacle.
-        if (qualification?.seq === seq) snapshot.walk_qualification = qualification.reason
+        if (qualification?.seq === seq) {
+          snapshot.walk_qualification = qualification.reason
+          // Independent unconfirmed directions may coexist with an ordinary
+          // unissued footing for other directions, but never an owned MOVE.
+          // A directional observation is not part of footing authority.
+          if (!snapshot.footing?.issued && qualification.intents?.length)
+            snapshot.walk_intents = qualification.intents
+        }
         const status = watchingDrive ? step.driveStatus(requestId) :
           settledStep !== undefined && destination !== undefined ? step.destinationStatus?.() : null
         if (status) snapshot.destination_status = status
@@ -180,8 +193,11 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
     if (kind === 'probe' && !watchingDrive) {
       witness = requestId === undefined ? null : captureProbeWitness(bot, requestId, snapshot, currentMobs, actor)
       if ((step || corridor) && witness) witness.footing = snapshot.footing
-      if (step && witness && requestId?.endsWith(':before'))
+      if (defense && witness) witness.defense=defense.read()
+      if (step && witness && requestId?.endsWith(':before')) {
+        witness.moveBefore = step.captureMove(witness.footing)
         witness.directBefore = step.captureDirect(witness.footing)
+      }
       if(step&&witness) witness.waterState=snapshot.water_state
       if(menu&&witness)witness.menu=snapshot.menu
       if (creation && witness) witness.creation = snapshot.creation
@@ -377,6 +393,12 @@ const sleep = config.sleep ? observedSleep(bot, columns, () =>
   freshInventory.currentSelf() ? actor : null,
 freshInventory, () => emitObservation('sleep')) : null
 
+const defense = config.version === '1.21.8' ? nativeDefense(bot, () =>
+  spawned && pulseReady && !closing && !ended && !parentGone && !bodyAborted &&
+  bot.health > 0 && freshInventory.currentSelf() && actor
+    ? {actor,world:bot.world,level:columns.level(),epoch:columns.epoch()} : null,
+  freshInventory.handKnown, () => emitObservation('entities')) : null
+
 const items = droppedObjects(bot, freshInventory.serverIncarnation)
 const release = config.release ? nativeRelease(
   bot, columns, () => snapshotFromBot(bot, undefined, freshInventory),
@@ -396,6 +418,21 @@ if (config.version === '1.21.8') {
     spawned && pulseReady && !closing && !ended && bot.health > 0 &&
     freshInventory.currentSelf() ? { actor, subjects: currentDamageSubjects } : null,
   freshInventory.serverBirth, damage => emit('self_damage', damage))
+  attachAttackCue(bot, () =>
+    spawned && pulseReady && !closing && !ended && !parentGone && bot.health > 0 &&
+    freshInventory.currentSelf() ? { actor, subjects: currentDamageSubjects } : null,
+  freshInventory.serverBirth, cue => emit('attack_cue', cue))
+  attachIncomingCue(bot, () =>
+    spawned && pulseReady && !closing && !ended && !parentGone && bot.health > 0 &&
+    freshInventory.currentSelf() ? { actor, subjects: currentDamageSubjects,
+      scope: `${columns.level()}:${columns.epoch()}` } : null,
+  freshInventory.serverBirth, cue => {
+    // Publish the current source position before the occurrence. A source
+    // which has dropped out of positive coverage is not a bound hazard.
+    if(emitObservation('entities')===undefined)return
+    if(currentDamageSubjects.get(cue.source_entity_id)?.since!==cue.source_seen_since)return
+    emit('attack_cue',cue)
+  })
 }
 
 if (config.life_view === 'paper_home_v1' || homeProbe) {
@@ -439,6 +476,7 @@ attachInventoryUpdateListenerAfterInjection(bot, () => {
 })
 
 function invalidateCheckedEffects (reason = null) {
+  defense?.invalidate()
   placedChest?.invalidate()
   look?.clear()
   agro?.invalidate()
@@ -629,6 +667,7 @@ async function handleEffect (command) {
     bot._client===prepared.client && bot._client.serializer===prepared.serializer &&
     bot._client.socket===prepared.socket && controlsReleased(bot,movePulse) &&
     bot.targetDigBlock===null && bot.usingHeldItem===false &&
+    (command.effect!==BRACE_EFFECT || defense?.releaseCurrent(command)===true) &&
     bot.currentWindow==null && bot.inventory?.selectedItem===null)
     } catch { return false }
   }
@@ -703,6 +742,16 @@ async function handleEffect (command) {
     if (!step && !corridor && command.step_seq !== undefined) throw new Error('adjacent_mode_unavailable')
     if (corridor && !starting && command.effect !== 'clear_controls') {
       throw new Error('home_corridor_allows_only_timed_move_and_stop')
+    }
+    if (command.effect === BRACE_EFFECT) {
+      const bound=witness
+      const current=()=>!!prepared&&witness===bound&&samePreparedBody()&&
+        prepared.world===bot.world&&prepared.level===columns.level()&&prepared.epoch===columns.epoch()&&
+        !bot.currentWindow&&controlsReleased(bot,movePulse)&&bot.targetDigBlock===null
+      if(!defense||!bound||!current()){reject('defense_unavailable');return}
+      await defense.perform(command,bound,current,markDispatched,markAuthorityReleased)
+      applied()
+      return
     }
     if (command.effect === SWIM_EFFECT) {
       const bound=witness
@@ -963,7 +1012,10 @@ async function handleCommand (command) {
   // command must not acquire the new actor after a death/respawn.
   if (['effect','observe','chat_reply'].includes(command.type) && !fence.accepts(command,actor)) {
     if(command.type==='effect'){
+      const first=!seenActionIds.has(command.action_id)
       seenActionIds.add(command.action_id)
+      const old=first?fence.retiredCommand(command):null
+      if(old){emit('retired_effect',old);return}
       emitEffectResult(command,'rejected','retired_body_command')
     } else {
       if(command.type==='observe' && command.request_id!==undefined) {
@@ -995,7 +1047,7 @@ async function handleCommand (command) {
       emit('command_error', { message: 'duplicate_probe_request_id' })
       return
     }
-    emitObservation('probe', command.request_id, undefined, false, command.settled_step, command.destination)
+    emitObservation('probe', command.request_id, undefined, false, command.settled_step, command.destination, null, command.retreat_direction)
   }
 }
 

@@ -15,6 +15,7 @@ from typing import Protocol
 
 from adapters.mineflayer.process_session import MineflayerProcessSession
 from adapters.mineflayer.python_protocol import (
+    MineflayerAttackCue,
     MineflayerEffectResult,
     MineflayerEntityHurt,
     MineflayerObservation,
@@ -140,6 +141,16 @@ def definitely_not_applied(receipt, native, request, effect, sequence):
     )
 
 
+def uncertain_rejected_start(receipt, native, request, sequence):
+    """Exact START rejection; effect/authority may still be unconfirmed."""
+    return (
+        isinstance(receipt, MineflayerEffectResult)
+        and receipt.session_id == native and receipt.action_id == request
+        and receipt.effect == "set_control" and receipt.seq > sequence
+        and receipt.result == "rejected" and receipt.dispatch is None
+    )
+
+
 def dispatch_phase(ref, operation, phase, **detail):
     trace.emit("world.dispatch_phase", ref=ref, operation=operation, phase=phase, **detail)
 
@@ -169,7 +180,7 @@ class ExclusiveMineflayerMoveTransport:
                 item = await self.child.receive()
                 if item.session_id != self.native_session:
                     raise MoveHold("native MOVE attachment changed")
-                if isinstance(item, (MineflayerEntityHurt, MineflayerSelfDamage)):
+                if isinstance(item, (MineflayerEntityHurt, MineflayerSelfDamage, MineflayerAttackCue)):
                     continue
                 if isinstance(item, MineflayerObservation):
                     if item.kind in ("death", "respawn", "spawn"):
@@ -305,7 +316,9 @@ class MoveJournal:
         if ref.self_id != self.self_id or control not in _CONTROLS:
             raise MoveHold("foreign control retirement")
         _probe(before, native_session, _id(ref, "before"), -1)
-        _ack(start, native_session, _id(ref, "start"), "set_control", before.seq)
+        rejected = uncertain_rejected_start(start, native_session, _id(ref, "start"), before.seq)
+        if not rejected:
+            _ack(start, native_session, _id(ref, "start"), "set_control", before.seq)
         _ack(stop, native_session, _id(ref, "stop"), "clear_controls", start.seq)
         request = release_probe.request_id if isinstance(release_probe, MineflayerObservation) else None
         prefix = _id(ref, "after") + ":"
@@ -333,6 +346,8 @@ class MoveJournal:
                 raise MoveHold("control release does not match old reservation")
             proof = dict(before=before.seq, start=start.seq, stop=stop.seq, probe=release_probe.seq,
                          probe_id=request, release=asdict(release))
+            if rejected:
+                proof["start_result"] = "rejected"
             expected = self._archive(db, "moves", row, "CONTROL_RELEASED", proof)
         if not self._retired_readback(expected) or not self.ready():
             raise MoveHold("unknown MOVE retirement not confirmed")
@@ -495,7 +510,13 @@ def _binding(ref, native, control, step):
     _probe(step, native, _id(ref, "before"), -1)
     site = step.snapshot.footing
     if site is None or (control != site.control and not (site.walk and any(
-        d.control == control for d in site.walk.frontiers))) or site.issued or site.source_seq >= step.seq:
+        d.control == control for d in site.walk.frontiers))) or site.issued or site.source_seq > step.seq:
+        raise MoveHold("unbound adjacent MOVE")
+    # A correlated :before probe itself may have established a fresh short
+    # observed walking grant. This never admits a new route, an independent
+    # frontier direction, or a legacy source from the same sequence.
+    if site.source_seq == step.seq and (
+            site.walk is None or site.walk.route_only or control != site.walk.control):
         raise MoveHold("unbound adjacent MOVE")
     return json.dumps(_record(step), allow_nan=False)
 
@@ -693,6 +714,7 @@ async def issue_move_dev(
     control: str,
     release_ms: int = _PULSE_MS,
     wait_for_release=None,
+    interrupt: asyncio.Event | None = None,
 ) -> MoveEvidence:
     if (
         ref.self_id != journal.self_id
@@ -726,6 +748,7 @@ async def issue_move_dev(
     # An exception/cancellation leaves the durable reservation unresolved.
     unissued = False
     watch_error = None
+    interrupted_wait = False
     try:
         try:
             started = await _bounded(transport.pulse, _id(ref, "start"), control, _PULSE_MS)
@@ -753,18 +776,40 @@ async def issue_move_dev(
             await discard_before_dispatch(joined_io, journal.discard_unissued,
                                            ref, native_session, control, **scope)
             raise
-        _ack(started, native_session, _id(ref, "start"), "set_control", before.seq)
-        # START acknowledges admission. A continuous destination has its own
-        # bounded Native watchdog; waiting for its result never substitutes for STOP.
-        if wait_for_release is None:
-            await asyncio.sleep(release_ms / 1000)
+        if uncertain_rejected_start(started, native_session, _id(ref, "start"), before.seq):
+            # An exact rejection is neither an applied START nor proof of
+            # no effect. Stop immediately; only correlated independent
+            # control release can retire its unknown durable reservation.
+            if not callable(getattr(transport, "release_current", None)):
+                raise MoveHold("rejected START lacks current release checker")
+            watch_error = MoveHold("rejected START with uncertain physical effect")
         else:
+            _ack(started, native_session, _id(ref, "start"), "set_control", before.seq)
+            # START acknowledges admission. A continuous destination has its own
+            # bounded Native watchdog; waiting for its result never substitutes for STOP.
             try:
-                await wait_for_release()
+                if wait_for_release is None:
+                    if interrupt is None:
+                        await asyncio.sleep(release_ms / 1000)
+                    else:
+                        try:
+                            async with asyncio.timeout(release_ms / 1000):
+                                await interrupt.wait()
+                        except TimeoutError:
+                            pass
+                else:
+                    await wait_for_release()
+            except asyncio.CancelledError:
+                # Only a positively applied START on a correlated Runtime
+                # transport reaches this boundary. A cancelled wait is not
+                # a cancelled physical owner: drain the same STOP and
+                # independent readback exactly once before returning.
+                if not callable(getattr(transport, "release_current", None)):
+                    raise
+                interrupted_wait = True
             except (TimeoutError, MoveHold) as error:
                 # A drive result is missing, not necessarily the STOP proof.
-                # Continue only through the ordinary exact STOP/readback
-                # path. Transport failure and cancellation still fail closed.
+                # Continue only through the ordinary exact STOP/readback path.
                 watch_error = error
     finally:
         if not unissued:
@@ -802,7 +847,7 @@ async def issue_move_dev(
         dispatch_phase(ref, "MOVE", "CONTROL_RELEASED_POSE_UNKNOWN", seq=probe.seq,
                        reason=str(error)[:200], cancelled=cancelled)
         return MoveEvidence(before, started, stopped, tuple(proofs), tuple(observed_ns),
-                            stop_ack_ns, cancelled_after_settlement=cancelled,
+                            stop_ack_ns, cancelled_after_settlement=cancelled or interrupted_wait,
                             released_without_pose=True)
 
     retirement = None
@@ -847,9 +892,25 @@ async def issue_move_dev(
     # finish/read back independently of that deadline, never be retried.
     if retirement is not None:
         return await retire_unknown(*retirement)
+    def confirm_interrupt_release():
+        if not interrupted_wait and (interrupt is None or not interrupt.is_set()):
+            return
+        # Preemption hands physical authority to a different intention.
+        # A stationary pose under an obstruction is not alone evidence
+        # that old controls are gone. Require the exact independent release.
+        final = proofs[-1]
+        release = final.snapshot.control_release
+        if (release is None or release.action_id != _id(ref, "stop")
+                or release_current is None or not release_current(final)):
+            raise MoveHold("interrupted MOVE control release not independently proven")
+
+    confirm_interrupt_release()
     proof = MoveEvidence(before, started, stopped, tuple(proofs), tuple(observed_ns), stop_ack_ns)
     cancelled = await settle_confirmed(joined_io,
                                        lambda: journal.confirmed_move(ref, native_session, control),
                                        journal.settle, ref, native_session, control, proof)
-    dispatch_phase(ref, "MOVE", "SETTLED", seq=proof.after[-1].seq, cancelled=cancelled)
-    return replace(proof, cancelled_after_settlement=cancelled)
+    # The durable write did not transfer permission to a replacement actor.
+    # Recheck even when an interrupt arrived during that write.
+    confirm_interrupt_release()
+    dispatch_phase(ref, "MOVE", "SETTLED", seq=proof.after[-1].seq, cancelled=cancelled or interrupted_wait)
+    return replace(proof, cancelled_after_settlement=cancelled or interrupted_wait)

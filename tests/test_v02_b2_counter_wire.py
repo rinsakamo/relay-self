@@ -7,9 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from adapters.mineflayer.process_session import MineflayerProcessSession
-from relay_v02.runtime import start
 from test_v02_b1_stop import started
-from test_v02_b2_counter_fixture import NORMAL_FIXTURE_HP, Choices, history
+from test_v02_b2_counter_fixture import Choices, history, setup_counter, train
 from test_v02_b2_live_effects import records, setup
 from test_v02_b2_self_damage import enqueue
 
@@ -17,17 +16,17 @@ from test_v02_b2_self_damage import enqueue
 @pytest.mark.parametrize("stop_edge", ["prepared", "written"])
 def test_reflex_attack_does_not_write_after_stopping(tmp_path, monkeypatch, stop_edge):
     root = tmp_path / "self"
-    body, child = setup(root, monkeypatch, "hit", ["ATTACK"])
+    body, child = setup_counter(root, monkeypatch)
 
     async def run():
-        stop, worker, session = await started(
-            root, Choices(), body, dev_counter_min_health=NORMAL_FIXTURE_HP
-        )
+        backend = Choices()
+        stop, worker, session = await started(root, backend, body, explore_regions=False)
+        await train(session, child, backend)
         writes = []
 
         class Pipe:
             def write(self, payload):
-                assert len(records(body.journal)) == 1
+                assert len(records(body.journal)) == 3
                 assert not body.journal.ready()
                 writes.append((stop.is_set(), json.loads(payload)))
                 if stop_edge == "written":
@@ -62,11 +61,12 @@ def test_reflex_attack_does_not_write_after_stopping(tmp_path, monkeypatch, stop
             # The actual stdin writer was never reached, so there is no
             # physical operation to settle. Release only its exact reservation.
             assert not writes and ended["reason"] == "STOPPING_BEFORE_START"
-            assert ended["outcome"] is None and not records(body.journal)
+            assert ended["outcome"] is None
+            assert [r[2] for r in records(body.journal)] == ["OBSERVED"] * 2
             assert body.journal.ready() and body.restart_safe
         else:
             assert ended["outcome"] == "UNKNOWN"
-            assert [row[2] for row in records(body.journal)] == ["PREPARED_UNRESOLVED"]
+            assert [row[2] for row in records(body.journal)] == ["OBSERVED", "OBSERVED", "PREPARED_UNRESOLVED"]
             assert not body.journal.ready() and not body.restart_safe
             ((stopping, payload),) = writes
             assert not stopping and (payload["type"], payload["effect"]) == ("effect", "attack_entity")
@@ -77,19 +77,6 @@ def test_reflex_attack_does_not_write_after_stopping(tmp_path, monkeypatch, stop
             assert ended["reason"] == "CANCELLED_AFTER_DISPATCH"
 
     asyncio.run(run())
-
-
-def test_missing_boundary_cannot_register_counter(tmp_path, monkeypatch):
-    root = tmp_path / "self"
-    body, child = setup(root, monkeypatch, "hit", ["ATTACK"])
-    body.bind_dev_attack_stop = None
-    with pytest.raises(ValueError, match="ATTACK stop boundary"):
-        asyncio.run(
-            start(root, Choices(), body, asyncio.Event(), pytest.fail,
-                  dev_counter_min_health=NORMAL_FIXTURE_HP)
-        )
-    assert child.process_returncode == 0 and not child.probes
-    assert not child.sent and not records(body.journal)
 
 
 @pytest.mark.parametrize("edge", ["current", "before_probe", "reserved", "target_replaced", "busy", "hold"])

@@ -2,6 +2,8 @@
 import re
 from dataclasses import dataclass, field
 
+from .walk import MoveIntentDirection
+
 MAX_TERRAIN_DIGS = 8  # Adjacent cardinal feet/head, one exact target per cell.
 MAX_TERRAIN_CHOICES = 16  # Preserve DIG and PLACE opportunities.
 PROMPT_TERRAIN_CHOICES = 4  # Existing compact one-step QUESTION alias count.
@@ -17,11 +19,14 @@ class RouteObstruction:
     heading: tuple[int, int] | None = field(default=None, kw_only=True)
     next_walk: str = field(default="NO_LANE", kw_only=True)
     observed_at: int | None = field(default=None, kw_only=True)
+    # A current bounded directional report is not an attempted edge or grant.
+    directions: tuple[MoveIntentDirection, ...] = field(default=(), kw_only=True)
 
     @property
     def meaning(self):
         """An episode identity, never a current physical grant or witness."""
-        return self.scope, self.cell, self.heading, self.reason
+        basis = self.scope, self.cell, self.heading, self.reason
+        return (*basis, tuple(row.meaning for row in self.directions)) if self.directions else basis
 
     def view(self):
         result = dict(reason=self.reason, next_walk=self.next_walk, observed_sequence=self.sequence,
@@ -30,6 +35,11 @@ class RouteObstruction:
             result["heading_xz"] = self.heading
         if self.observed_at is not None:
             result["observed_at"] = self.observed_at
+        if self.directions:
+            result["directions"] = [
+                dict(direction=row.control, qualification=row.status, reason=row.reason)
+                for row in self.directions
+            ]
         return result
 
 

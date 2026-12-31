@@ -29,7 +29,14 @@ _ARMOR = {
     for rank, material in enumerate(_PROFILE["materials"], 1)
     for code in (index * len(_PROFILE["materials"]) + rank,)
 }
-_OTHER = len(_ARMOR) + 1
+_OTHER = len(_ARMOR) + 1  # Preserve existing wire code.
+_MORE_ROLES = tuple((row["slot"], row["role"]) for row in _PROFILE["additional"])
+_ALL_ROLES = _ROLES + _MORE_ROLES
+_ADDITIONAL = [(row["slot"], item, rank)
+               for row in _PROFILE["additional"]
+               for rank, item in enumerate(row["items"], 1)]
+_ARMOR.update({code: item for code, item in enumerate(_ADDITIONAL, _OTHER + 1)})
+_MAX_CODE = _OTHER + len(_ADDITIONAL)
 
 
 @dataclass(frozen=True)
@@ -40,12 +47,13 @@ class EquipmentView:
 
     def __post_init__(self):
         if (
-            type(self.slots) is not tuple or len(self.slots) not in (37, 40)
-            or not all(type(code) is int and 0 <= code <= (_OTHER if self.generalized else 3)
+            type(self.slots) is not tuple or len(self.slots) not in (37, 40, 41)
+            or not all(type(code) is int and 0 <= code <= (_MAX_CODE if len(self.slots) == 41 else _OTHER if self.generalized else 3)
                        for code in self.slots)
             or self.generalized and any(
                 code in _ARMOR and _ARMOR[code][0] != slot
-                for (slot, _), code in zip(_ROLES, self.slots[:4], strict=True)
+                for slot, _ in self.roles
+                for code in (self.slots[slot - 5],)
             )
             or (self.proof is not None and (
                 type(self.proof) is not str or _PROOF.fullmatch(self.proof) is None
@@ -55,11 +63,19 @@ class EquipmentView:
 
     @property
     def generalized(self):
-        return len(self.slots) == 40
+        return len(self.slots) in (40, 41)
+
+    @property
+    def roles(self):
+        return _ALL_ROLES if len(self.slots) == 41 else _ROLES
+
+    @property
+    def equipped(self):
+        return tuple(self.slots[slot - 5] for slot, _ in self.roles) if self.generalized else self.slots[:1]
 
     @property
     def carry(self):
-        return self.slots[4:] if self.generalized else self.slots[1:]
+        return self.slots[4:40] if self.generalized else self.slots[1:]
 
     def item_name(self, code):
         if self.generalized:
@@ -77,7 +93,7 @@ class ArmorPlan:
 def armor_offers(operation, view):
     carry = view.carry[:27]
     plans = []
-    for gear_slot, _ in _ROLES:
+    for gear_slot, _ in view.roles:
         current = view.slots[gear_slot - 5]
         if operation == "USE" and current == 0:
             plans.extend(ArmorPlan(code, gear_slot, i + 9)
@@ -126,6 +142,8 @@ def replacement_basis(view, gear_slot):
     """Observed current gear and distinct alternatives in the same role."""
     if not isinstance(view, EquipmentView) or not view.generalized:
         return None
+    if gear_slot not in dict(view.roles):
+        return None
     current = view.slots[gear_slot - 5]
     if current not in _ARMOR:
         return None
@@ -147,7 +165,7 @@ def confirmed_equipment_basis(target, view):
     parts = target.split(":")
     if len(parts) != 4 or parts[0] != "armor":
         return None
-    slot = next((slot for slot, role in _ROLES if role == parts[1]), None)
+    slot = next((slot for slot, role in view.roles if role == parts[1]), None)
     if slot is None or view.item_name(view.slots[slot - 5]) != parts[2]:
         return None
     return slot, replacement_basis(view, slot)
@@ -173,7 +191,7 @@ def offer_target(binding):
     if binding is None:
         return None
     if isinstance(binding, ArmorPlan):
-        role = dict(_ROLES)[binding.gear_slot]
+        role = dict(_ALL_ROLES)[binding.gear_slot]
         return f"armor:{role}:{_ARMOR[binding.code][1]}:{binding.carry_slot}"
     return f"head:{_NAMES[binding[0]]}:{binding[1]}"
 
@@ -192,7 +210,7 @@ def equipment_confirmed(operation, target, before, after, action_id):
     bound = selected_offer(operation, before, target)
     if (
         bound is None or target != offer_target(bound) or not isinstance(after, EquipmentView)
-        or after.proof != action_id or after.generalized != before.generalized
+        or after.proof != action_id or len(after.slots) != len(before.slots)
     ):
         return False
     expected = list(before.slots)

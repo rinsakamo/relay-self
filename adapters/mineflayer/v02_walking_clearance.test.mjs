@@ -73,7 +73,8 @@ function fixture () {
   }
   return {
     bot, body, snapshot, project, start, stop, steps, commandFor, columns, unavailable,
-    put: (p, value) => cells.set(coord(p), value), forcedStops: () => forcedStops, pulse
+    put: (p, value) => cells.set(coord(p), value), forcedStops: () => forcedStops, pulse,
+    beginTestPulse:()=>{active=true}
   }
 }
 
@@ -239,3 +240,159 @@ for (const [kind, distance] of [['skeleton',15],['creeper',10],['zombie',2]]) {
     assert.equal(row?.walk?.control, 'back')
   })
 }
+
+test('direction-bound short read is not the primary, and ordinary read cannot change it before START', () => {
+  const f = fixture()
+  const primary = f.project()
+  assert.equal(primary.walk.control, 'forward')
+  const read = (...extra) => f.steps.project(f.snapshot(), primary.source_seq + extra[0],
+    extra[1], undefined, undefined, false, extra[2])
+  const row = read(1, 'evade:before', [1,0])
+  assert.ok(row)
+  assert.equal(row.walk.control, 'right')
+  assert.equal(row.dx, 1)
+  assert.equal(row.dz, 0)
+  assert.equal(row.issued, false)
+  const witness = {id:'evade:before',footing:row,directBefore:f.steps.captureDirect(row)}
+  assert.deepEqual(read(2), row)
+  const command = {witness:witness.id,action_id:'evade:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,control:'right',remaining:1}
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),true)
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+})
+
+test('directional read chooses a proven aligned alternative; never substitutes inward or route-only', () => {
+  const f = fixture()
+  const primary = f.project()
+  f.put(upcoming,block('stone'))
+  const row=f.steps.project(f.snapshot(),primary.source_seq+1,'evade:before',
+    undefined,undefined,false,[Math.SQRT1_2,-Math.SQRT1_2])
+  assert.ok(row)
+  assert.equal(row.walk.control,'right')
+  assert.equal(row.walk.route_only,undefined)
+  f.put(feet.offset(1,0,0),block('stone'))
+  assert.equal(f.steps.project(f.snapshot(),primary.source_seq+2,'next:before',
+    undefined,undefined,false,[Math.SQRT1_2,-Math.SQRT1_2]),null)
+})
+
+test('direct read cannot bypass stance, current clearance or active owner', () => {
+  for (const change of ['unsafe-velocity','obstructed','actor','owned','next-probe']) {
+    const f=fixture()
+    const primary=f.project()
+    const seq=primary.source_seq+1
+    if (change==='unsafe-velocity') f.body.velocity.x=.4
+    const row=f.steps.project(f.snapshot(),seq,'evade:before',undefined,undefined,false,[1,0])
+    if(change==='unsafe-velocity'){assert.equal(row,null);continue}
+    assert.ok(row,change)
+    const witness={id:'evade:before',footing:row,directBefore:f.steps.captureDirect(row)}
+    const command={witness:witness.id,action_id:'evade:start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,control:'right',remaining:1}
+    if(change==='obstructed')f.put(feet.offset(1,0,0),block('stone'))
+    if(change==='actor')f.body.uuid='replacement'
+    if(change==='next-probe') f.steps.project(f.snapshot(),seq+1,'other:before')
+    if(change==='owned'){
+      assert.equal(f.steps.admit(f.snapshot(),witness,command),true)
+      assert.equal(f.steps.project(f.snapshot(),seq+1,'other:before',undefined,undefined,false,[0,1]),null)
+    }
+    assert.equal(f.steps.admit(f.snapshot(),witness,command),false,change)
+  }
+})
+
+test('blocked radial retreat can qualify a perpendicular non-inward direct lane', () => {
+  const f=fixture()
+  const initial=f.project()
+  f.put(upcoming,block('stone'))
+  const row=f.steps.project(f.snapshot(),initial.source_seq+1,'evade:before',
+    undefined,undefined,false,[0,-1])
+  assert.ok(row)
+  assert.equal(row.dz,0)
+  assert.equal(Math.abs(row.dx),1)
+  assert.equal(row.walk.route_only,undefined)
+  // With both tangents obstructed, the clear inward/backward direction
+  // must not be used for this read.
+  f.put(feet.offset(1,0,0),block('stone'))
+  f.put(feet.offset(-1,0,0),block('stone'))
+  assert.equal(f.steps.project(f.snapshot(),initial.source_seq+2,'another:before',
+    undefined,undefined,false,[0,-1]),null)
+})
+
+for (const kind of ['coasting','landing']) {
+  test(`reflex ${kind} gets a direct grant without ordinary quiet/stance`, () => {
+    const f=fixture()
+    if(kind==='coasting') f.body.velocity.x=.1
+    else f.body.onGround=false
+    assert.equal(f.project(),null)
+    const row=f.steps.project(f.snapshot(),3,'evade:before',undefined,undefined,false,[1,0])
+    assert.ok(row);assert.equal(row.walk.control,'right')
+    const witness={id:'evade:before',footing:row,directBefore:f.steps.captureDirect(row)}
+    const command={witness:witness.id,action_id:'evade:start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,control:'right',remaining:1}
+    // Re-check current physical sweep; a normal uncorrelated read may retain
+    // the exact direct witness but cannot create a new one.
+    assert.deepEqual(f.steps.project(f.snapshot(),4),row)
+    assert.equal(f.steps.admit(f.snapshot(),witness,command),true)
+    assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+  })
+}
+for (const fault of ['unknown','ledge','wall','jump','fall','held','coast-wall']) {
+  test(`reflex ${fault} remains denied by current physical evidence`,()=>{
+    const f=fixture();f.body.velocity.x=.1
+    if(fault==='jump')f.body.velocity.y=.1
+    if(fault==='fall')f.body.velocity.y=-.4
+    if(fault==='held')f.bot.getControlState=()=>true
+    if(fault==='unknown')f.unavailable.add(coord(floor))
+    if(fault==='ledge')f.put(floor,block('air'))
+    if(fault==='wall'){
+      f.put(feet.offset(1,0,0),block('stone'))
+      f.put(feet.offset(0,0,1),block('stone'))
+      f.put(feet.offset(0,0,-1),block('stone'))
+    }
+    if(fault==='coast-wall'){
+      f.body.velocity.z=.25;f.body.velocity.x=0
+      f.put(feet.offset(0,0,1),block('stone'))
+    }
+    assert.equal(f.steps.project(f.snapshot(),2,'evade:before',undefined,undefined,false,[1,0]),null)
+  })
+}
+
+
+test('short reflex can recede from an existing entity contact, not enter a new one',()=>{
+  const f=fixture()
+  const mob={id:2,type:'mob',position:new Vec3(-.15,0,.5),width:.6,height:1.6}
+  f.bot.entities[2]=mob
+  const row=f.steps.project(f.snapshot(),2,'contact:before',undefined,undefined,false,[1,0])
+  assert.ok(row);assert.equal(row.walk.control,'right')
+  const witness={id:'contact:before',footing:row,directBefore:f.steps.captureDirect(row)}
+  const command={witness:witness.id,action_id:'contact:start',step_seq:row.source_seq,
+    pulse_ms:200,state:true,control:'right',remaining:1}
+  // A new obstruction in the swept destination cannot borrow the contact exception.
+  f.bot.entities[3]={id:3,type:'mob',position:new Vec3(1.5,0,.5),width:.6,height:1.6}
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+  delete f.bot.entities[3]
+  assert.equal(f.steps.admit(f.snapshot(),witness,command),true)
+})
+test('coincident or approaching contact cannot qualify retreat by unknown collision',()=>{
+  for(const fault of ['coincident','approaching','unknown-shape']){
+    const f=fixture()
+    f.bot.entities[2]={id:2,type:'mob',position:new Vec3(fault==='coincident'?.5:-.15,0,.5),
+      width:fault==='unknown-shape'?undefined:.6,height:1.6}
+    if(fault==='approaching')f.body.velocity.x=-.1
+    assert.equal(f.steps.project(f.snapshot(),2,'contact:before',undefined,undefined,false,[1,0]),null)
+  }
+})
+
+
+test('a changing support or intruding entity releases the active reflex input',()=>{
+  for(const kind of ['support','entity']){
+    const f=fixture();f.body.velocity.x=.1
+    const row=f.steps.project(f.snapshot(),2,'evade:before',undefined,undefined,false,[1,0]);assert.ok(row)
+    const witness={id:'evade:before',footing:row,directBefore:f.steps.captureDirect(row)}
+    const command={witness:witness.id,action_id:'evade:start',step_seq:row.source_seq,
+      pulse_ms:200,state:true,control:'right',remaining:1}
+    assert.equal(f.steps.admit(f.snapshot(),witness,command),true);f.beginTestPulse()
+    if(kind==='support')f.put(floor.offset(1,0,0),block('air'))
+    else f.bot.entities[4]={id:4,type:'mob',position:new Vec3(1.4,0,.5),width:.6,height:1.6}
+    f.bot.emit('physicsTick');assert.equal(f.pulse.active(),false);assert.equal(f.forcedStops(),1)
+    assert.equal(f.steps.admit(f.snapshot(),witness,command),false)
+  }
+})

@@ -277,7 +277,8 @@ class AreaExploration:
         move = _move_pose(frame, view)
         cell = _observed_position(frame) if track_location else None
         known_scope = (view.scope if view is not None else
-                       frame.observed_objects.scope if track_location and frame.observed_objects is not None else None)
+                       frame.observed_objects.scope if track_location and frame.observed_objects is not None else
+                       frame.subject_scope if track_location and frame.subject_origin is not None else None)
         if known_scope is not None:
             scope = (*identity, *known_scope)
             if self._scope != scope:

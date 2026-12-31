@@ -3,13 +3,15 @@
 const movement=['forward','left','right','back','jump','sneak','sprint']
 const afterSuffix=/^(?:0|[1-9][0-9]?|1[01][0-9]|12[0-7])$/
 const actorKey=a=>({entity_id:a.id,spawn_seq:a.since})
+const sameActor=(a,key)=>a?.id===key?.entity_id&&a?.since===key?.spawn_seq
+const MAX_DEAD_ACTORS=9
 // Explicit opt-in at pinned audited terminal provider boundaries. Adding a
 // new Skill or effect must not automatically grant writer-release authority.
 export const terminalAuthorityEffects=new Set([
   'craft_oak_planks','place_oak_plank','drop_dirt',
   'equip_head','unequip_head','equip_armor','unequip_armor',
   'prepare_farm_hand','till_soil','sow_wheat','harvest_wheat','attack_entity','swim_escape',
-  'dig_block','look_at_observed','equip_item','consume_held'
+  'dig_block','look_at_observed','equip_item','consume_held','brace_item'
 ])
 
 export function controlsReleased(bot,pulse) {
@@ -21,7 +23,7 @@ export function controlsReleased(bot,pulse) {
 
 export function bodyFence(bot,pulse,scope) {
   let live=null,retired=null,deadRead=null,release=null,effectRelease=null,active=0,aborted=false,writeVersion=0
-  const queued=new WeakMap()
+  const queued=new WeakMap(), deadActors=new Map()
   const matches=a=>live && a===live.actor && a.entity===bot.entity &&
     a.id===bot.entity?.id && a.uuid===bot.entity?.uuid &&
     bot.entities?.[a.id]===bot.entity && a.since>0 &&
@@ -47,6 +49,8 @@ export function bodyFence(bot,pulse,scope) {
       if(old?.actor===actor && old.scope===scope() &&
           Number.isSafeInteger(death_seq) && death_seq>actor.since) {
         old.death_seq=death_seq;deadRead=old
+        deadActors.set(actor.since,old)
+        if(deadActors.size>MAX_DEAD_ACTORS)deadActors.delete(deadActors.keys().next().value)
       }
       live=release=effectRelease=retired=null
       if(old?.actor===actor && Number.isSafeInteger(death_seq) && death_seq>actor.since &&
@@ -57,7 +61,7 @@ export function bodyFence(bot,pulse,scope) {
       if(retired && active===0 && cleared && controlsReleased(bot,pulse)) retired.respawned=true
       else retired=null
     },
-    invalidate() { live=retired=deadRead=release=effectRelease=null },
+    invalidate() { live=retired=deadRead=release=effectRelease=null;deadActors.clear() },
     clearRelease() { release=effectRelease=null; writeVersion++ },
     clearEffectRelease() { effectRelease=null; writeVersion++ },
     capture(command) {
@@ -67,17 +71,32 @@ export function bodyFence(bot,pulse,scope) {
       // A read decoded while dead is never bound to the upcoming body.
       // The Host may correlate its rejection only to its existing old read.
       const unboundDeath=command.type==='observe'&&!live&&deadRead?.scope===scope()?deadRead:null
-      queued.set(command,{live,unboundDeath,writeVersion});return command
+      const explicit=command.body_actor
+      const boundOld=explicit&&deadActors.get(explicit.spawn_seq)
+      queued.set(command,{live:explicit&&!sameActor(live?.actor,explicit)?null:live,
+        unboundDeath,wireOld:boundOld&&sameActor(boundOld.actor,explicit)?boundOld:null,writeVersion})
+      return command
     },
-    accepts(command,actor) { return queued.has(command) && queued.get(command)?.live===live && matches(actor) },
-    retiredObserve(command) {
-      const mark=queued.get(command),old=mark?.live??mark?.unboundDeath
-      if(command.type!=='observe'||typeof command.request_id!=='string'||!old||old===live||
+    accepts(command,actor) { return queued.has(command) && queued.get(command)?.live===live &&
+      (!command.body_actor||sameActor(actor,command.body_actor)) && matches(actor) },
+    retiredCommand(command) {
+      const mark=queued.get(command),explicit=command.body_actor
+      // If the command carried a source, only that exact actor can qualify.
+      // A command received after respawn may refer to the previous incarnation.
+      // The explicit source never creates death evidence by itself.
+      const old=explicit?mark?.live??mark?.wireOld:mark?.live??mark?.unboundDeath
+      if(!old||old===live||explicit&&!sameActor(old.actor,explicit)||
           !Number.isSafeInteger(old.death_seq)||old.death_seq<=old.actor.since)return null
-      // The old queued body, or the same-scope period after its published
-      // death and before new admission. No read or effect was run.
-      return {request_id:command.request_id,actor:actorKey(old.actor),death_seq:old.death_seq,
-        capture:mark.live?'BOUND_OLD':'DEAD_UNBOUND'}
+      const proof={actor:actorKey(old.actor),death_seq:old.death_seq,
+        capture:explicit?'WIRE_BOUND':mark.live?'BOUND_OLD':'DEAD_UNBOUND'}
+      if(command.type==='observe'&&typeof command.request_id==='string')
+        return {...proof,request_id:command.request_id}
+      if(command.type==='effect'&&explicit&&typeof command.action_id==='string'&&
+          typeof command.effect==='string')return {...proof,action_id:command.action_id,effect:command.effect}
+      return null
+    },
+    retiredObserve(command) {
+      return command.type==='observe'?this.retiredCommand(command):null
     },
     terminal(command,actor) {
       return active===1 && queued.has(command) && queued.get(command)?.live===live && matches(actor)
@@ -86,7 +105,7 @@ export function bodyFence(bot,pulse,scope) {
     // authority. Sever this Native session before admitting another body.
     abortIfUnsafe(cleared,terminate) {
       if(active===0 && cleared)return false
-      if(!aborted){aborted=true;live=retired=deadRead=release=effectRelease=null;terminate()}
+      if(!aborted){aborted=true;live=retired=deadRead=release=effectRelease=null;deadActors.clear();terminate()}
       return true
     },
     begin() { active++;release=effectRelease=null },

@@ -170,6 +170,10 @@ def test_move_boundary_and_new_grant(tmp_path, monkeypatch, stage):
             monkeypatch.setattr(child, "send_set_control", reject)
 
         async def stop_only(key, *, witness):
+            # A STOP ACK permits the independent read, not an inferred release.
+            # DestinationChild tracks which requests got a STOP before accepting
+            # :after; it emits no control_release evidence here.
+            child.stops.add(key.rsplit(":", 1)[0])
             child.sent.append("stop")
             child.ack(key, "clear_controls")
 
@@ -190,6 +194,7 @@ def test_move_boundary_and_new_grant(tmp_path, monkeypatch, stage):
             if stage == "MOVE_UNKNOWN":
                 assert r["reason"] == "HOLD" and body._hold
                 assert len(rows(journal.path)) == 1 and child.sent == ["start", "stop"]
+                assert sum(":after:" in key for key in child.probes) == 1
                 return
             assert r["reason"] == "STALE_TARGET" and not body._hold and journal.ready()
             assert not rows(journal.path)
