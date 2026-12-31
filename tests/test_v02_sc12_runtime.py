@@ -69,7 +69,7 @@ def sample(hunger, *, inventory=0, danger=False):
     )
 
 
-def test_the_twelve_sc12_concerns_react_on_the_normal_runtime_without_forcing_action(tmp_path):
+def test_the_sc12_concerns_and_combat_react_on_the_normal_runtime_without_forcing_action(tmp_path):
     root = tmp_path / "self"
     create(root, "私は順番に観察する。", [])
 
@@ -108,7 +108,7 @@ def test_the_twelve_sc12_concerns_react_on_the_normal_runtime_without_forcing_ac
                 for goal_id, goal in seen.items() if goal.strength > 0
             }
             assert families == {
-                "hunger", "recovery", "threat", "fatigue", "destruction", "creation",
+                "hunger", "recovery", "threat", "combat", "fatigue", "destruction", "creation",
                 "acquisition", "reproduction", "social", "communication", "exploration", "causal",
             }
             passive = {key for key, goal in seen.items() if goal.advisory}

@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from relay_v02.decision import THREAT_GOAL
+from relay_v02.decision import COMBAT_GOAL, THREAT_GOAL
 from relay_v02.equipment import EquipmentView
 from relay_v02.observations import ObservedBlock, ObservedObjects
 from relay_v02.perception import DamageEvent, Frame, State
@@ -118,7 +118,7 @@ def defense_menu(prompt):
     return {
         (r["skill"]["operation"], r["skill"]["target"], r.get("action_motive"))
         for r in prompt["options"].values()
-        if r != "DEFER" and r["goal_id"] == THREAT_GOAL
+        if r != "DEFER" and r["goal_id"] in (THREAT_GOAL, COMBAT_GOAL)
     }
 
 
@@ -186,7 +186,7 @@ def run_comparison(tmp_path, history, *, require_combat=True):
             # Context repeat policy may suppress the already-observed *hit*
             # option in the same current context, so inspect Capability also.
             offered = tuple(c for c in cap.candidates(goal_limit=None)
-                            if c.goal_id == THREAT_GOAL)
+                            if c.goal_id in (THREAT_GOAL, COMBAT_GOAL))
             assert {c.skill.operation for c in offered} == {"MOVE", "ATTACK"}
             assert all(c.skill.operation != "ATTACK" or c.skill.target == f"17:{body.skeleton.born_seq}"
                        for c in offered)

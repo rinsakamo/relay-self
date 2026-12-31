@@ -169,8 +169,10 @@ def test_c_wheat_uses_real_goal_selection_and_existing_journal(tmp_path, monkeyp
                 run, = tuple(session.execution.runs)
                 assert session.execution.cancel(run)
                 await until(lambda: len(child.sent) == 2)
-                assert child.sent[-1] == "cancel_agro" and len(child.probes) == 1
-                assert not journal.ready()
+                await until(lambda: bool(events(session, "RUN_ENDED")))
+                assert child.sent[-1] == "cancel_agro" and len(child.probes) == 2
+                assert child.probes[-1].endswith(":effect_release:" + AGRO_EFFECTS[operation])
+                assert not journal.ready() and body._hold
                 return
             await until(lambda: bool(events(session, "RUN_ENDED")))
             result, = events(session, "RUN_ENDED")

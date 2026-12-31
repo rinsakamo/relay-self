@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from relay_v02.calibration import calibration_inputs
 from relay_v02.decision import (
+    COMBAT_GOAL,
     HUNGER_GOAL,
     THREAT_GOAL,
     Candidate,
@@ -84,9 +85,10 @@ def test_comparison_bound_to_actual_attack_opponent_not_nearest_and_no_policy_ve
         tactics = _tactics(options)
         assert set(tactics) == {"MOVE", "ATTACK"}
         assert tactics["MOVE"].action_motive == "RETREAT"
-        assert all(c.goal_id == THREAT_GOAL for c in tactics.values())
+        assert tactics["MOVE"].goal_id == THREAT_GOAL
+        assert tactics["ATTACK"].goal_id == COMBAT_GOAL
         assert tactics["ATTACK"].skill.target == "7:1"
-    assert known_options == unknown_options  # no appraisal-made availability/score change
+    assert _tactics(known_options)["ATTACK"].score < _tactics(unknown_options)["ATTACK"].score
 
     current = known_body["subject_appraisal"][0]
     assert current["subject"] == "7:1"  # 9:1 is nearer but has no attack offer.

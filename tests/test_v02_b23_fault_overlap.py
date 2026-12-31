@@ -5,11 +5,10 @@ import asyncio
 import pytest
 
 from relay_v02.storage import exclusive, restore
-from test_v02_a2 import until
-from test_v02_b1_stop import ControlledBackend, started
-from test_v02_b2_counter_fixture import NORMAL_FIXTURE_HP, history
-from test_v02_b2_counter_runtime import listening
-from test_v02_b2_live_effects import records, setup
+from test_v02_b1_stop import started
+from test_v02_b2_counter_fixture import history, setup_counter, train
+from test_v02_b2_counter_runtime import LaterControlled, listening, pending_inference
+from test_v02_b2_live_effects import records
 from test_v02_b2_self_damage import enqueue
 
 
@@ -18,10 +17,10 @@ def test_reader_binding_fault_closes_live_counter_and_never_finishes_save(
     tmp_path, monkeypatch, gate
 ):
     root = tmp_path / "self"
-    body, child = setup(root, monkeypatch, "hit", ["ATTACK"])
+    body, child = setup_counter(root, monkeypatch)
 
     async def case():
-        backend = ControlledBackend()
+        backend = LaterControlled()
         reached, canceled = asyncio.Event(), asyncio.Event()
         probe, receive = child.send_observe, body.observe
         channel_fault = []
@@ -45,16 +44,16 @@ def test_reader_binding_fault_closes_live_counter_and_never_finishes_save(
                 channel_fault.append((channel.live, channel.actor, channel.latest, channel.mob))
                 raise
 
-        child.send_observe = pause_at_cut
         body.observe = observed
         stop, worker, session = await started(
-            root, backend, body, confirmation=2, dev_counter_min_health=NORMAL_FIXTURE_HP
+            root, backend, body, confirmation=2, explore_regions=False
         )
         ref = None
         try:
-            async with asyncio.timeout(2):
-                await until(lambda: backend.requests)
-                ref, = backend.requests
+            async with asyncio.timeout(8):
+                await train(session, child, backend)
+                ref = await pending_inference(session, child, backend)
+                child.send_observe = pause_at_cut
                 await session.perception.wait_through(enqueue(child).seq)
                 await reached.wait()
                 assert listening(session) and session.reflex.running is not None
@@ -63,6 +62,7 @@ def test_reader_binding_fault_closes_live_counter_and_never_finishes_save(
                 prior_rows = records(body.journal)
                 # Contradictory actor generation on the same transport, not an actual death.
                 child.spawn_seq += 1
+                child.birth = child.spawn_seq  # Structurally valid row, contradictory body identity.
                 child.emit("move")
                 await ref.stop_requested.wait()
                 await canceled.wait()
@@ -76,14 +76,14 @@ def test_reader_binding_fault_closes_live_counter_and_never_finishes_save(
                     flatten_subgroups=True,
                 ):
                     await worker
-            assert child.sent == prior_sent == ([] if gate == ":before" else ["attack"])
+            assert child.sent == prior_sent == (["attack"] * (2 if gate == ":before" else 3))
             assert records(body.journal) == prior_rows
             assert [row[2] for row in prior_rows] == (
-                [] if gate == ":before" else ["PREPARED_UNRESOLVED"]
+                ["OBSERVED", "OBSERVED"] if gate == ":before" else ["OBSERVED", "OBSERVED", "PREPARED_UNRESOLVED"]
             )
             assert len(child.readers) == 1 and len(backend.requests) == 1
             assert body.restart_safe is False and backend.restart_safe
-            assert not history(session.individual.continuity, "SELECTED", "Execution")
+            assert len(history(session.individual.continuity, "SELECTED", "Execution")) == 2
             ends = history(session.individual.continuity, "RUN_ENDED")
             assert [(x["outcome"], x["reason"]) for x in ends] == [
                 (None, "STOPPING_BEFORE_START") if gate == ":before" else

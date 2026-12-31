@@ -14,11 +14,13 @@ from relay_v02.walk import valid_frontier_target
 from .python_protocol import (
     IgnoredSpeech,
     MineflayerAdapterErrorMessage,
+    MineflayerAttackCue,
     MineflayerChatResult,
     MineflayerConnectionEnd,
     MineflayerEffectResult,
     MineflayerEntityHurt,
     MineflayerObservation,
+    MineflayerRetiredEffect,
     MineflayerRetiredObserve,
     MineflayerSelfDamage,
 )
@@ -67,6 +69,7 @@ class NativeChannel:
         # Tombstones are negative read correlation only; never effects or old
         # probe observations. Bound by the existing late-RPC backlog plus one.
         self._retired_probes = {}
+        self._retired_effects = {}
         self._dying_reads = None
 
     @property
@@ -83,6 +86,7 @@ class NativeChannel:
     def invalidate(self, *, preserve_retired=False):
         if not preserve_retired:
             self._retired_probes.clear()
+            self._retired_effects.clear()
             self._dying_reads = None
         self.live = False
         self.actor = None
@@ -116,7 +120,10 @@ class NativeChannel:
             reply = self._waiting
             if reply is not None and reply.effect == "probe" and not reply.future.done():
                 keys.append(reply.key)
-            self._dying_reads = (actor, self.epoch, self._last_world_scope, tuple(keys))
+            effects = [self._late_effect] if self._late_effect is not None else []
+            if reply is not None and reply.effect != "probe" and not reply.future.done():
+                effects.append((reply.key, reply.effect))
+            self._dying_reads = (actor, self.epoch, self._last_world_scope, tuple(keys), tuple(effects))
         if item.kind == "death":
             prior = self._dying_reads
             if (prior is not None and actor == prior[0] and item.snapshot.health == 0
@@ -127,6 +134,10 @@ class NativeChannel:
                     if len(self._retired_probes) >= _MAX_LATE_PROBES + 1:
                         self._retired_probes.pop(next(iter(self._retired_probes)))
                     self._retired_probes[key] = (actor, prior[1], item.seq)
+                for key in prior[4]:
+                    if len(self._retired_effects) >= _MAX_LATE_PROBES + 1:
+                        self._retired_effects.pop(next(iter(self._retired_effects)))
+                    self._retired_effects[key] = (actor, prior[1], item.seq)
             self._dying_reads = None
         elif (item.kind in ("respawn", "spawn") or self._dying_reads is not None
               and (actor != self._dying_reads[0] or (scope is not None
@@ -149,6 +160,23 @@ class NativeChannel:
         if not same:
             raise MoveHold("unmatched retired native observation refusal")
         del self._retired_probes[item.request_id]
+
+    def _retired_effect(self, item):
+        key = (item.action_id, item.effect)
+        old = self._retired_effects.get(key)
+        reply = self._waiting
+        same = (old is not None and item.actor == old[0] and item.death_seq == old[2]
+                and old[1] <= self.epoch and (not self.live or old[1] < self.epoch)
+                and not (reply is not None and not reply.future.done() and key == (reply.key, reply.effect))
+                and self._late_effect != key)
+        trace.emit("world.native_retired_effect", seq=item.seq, action_id=item.action_id,
+                   effect=item.effect, actor=item.actor, death_seq=item.death_seq,
+                   old_epoch=old[1] if old else None, epoch=self.epoch, live=self.live,
+                   decision="MATCHED_REFUSAL" if same else "UNMATCHED")
+        if not same:
+            raise MoveHold("unmatched retired native effect refusal")
+        # This is a transport tombstone, NOT a settlement or authority release.
+        del self._retired_effects[key]
 
     def _deliver(self, key, effect, item, *, validate_only=False):
         reply = self._waiting
@@ -202,6 +230,9 @@ class NativeChannel:
                 if isinstance(item, MineflayerRetiredObserve):
                     self._retired_observation(item)
                     continue
+                if isinstance(item, MineflayerRetiredEffect):
+                    self._retired_effect(item)
+                    continue
                 if isinstance(item, MineflayerEffectResult):
                     self._deliver(item.action_id, item.effect, item)
                     continue
@@ -231,7 +262,7 @@ class NativeChannel:
         finally:
             self._reading = False
 
-    def matches_damage(self, event: MineflayerSelfDamage) -> bool:
+    def matches_damage(self, event: MineflayerSelfDamage | MineflayerAttackCue) -> bool:
         return (
             self.live
             and self.latest is not None
@@ -295,6 +326,8 @@ class NativeChannel:
             raise MoveHold("stale or concurrent native operation")
         if key in self._retired_probes:
             raise MoveHold("native probe ID is still awaiting a retired read refusal")
+        if any(key == retired[0] for retired in self._retired_effects):
+            raise MoveHold("native action ID is still awaiting a retired effect refusal")
         if key in self._late_probes:
             raise MoveHold("native probe ID is still awaiting late evidence")
         if effect == "probe" and len(self._late_probes) >= _MAX_LATE_PROBES:
@@ -304,7 +337,11 @@ class NativeChannel:
         future = asyncio.get_running_loop().create_future()
         self._waiting = _Reply(key, effect, future, expected_destination)
         try:
-            await send(key, **fields)
+            bound = getattr(self.child, "send_bound", None)
+            if self.actor is not None and bound is not None:
+                await bound(self.actor, send, key, **fields)
+            else:
+                await send(key, **fields)
             # Cancelling the caller must not synchronously cancel the reader's
             # correlation slot. The matching START ACK can arrive in this turn,
             # before this coroutine has registered it as a late response.
@@ -330,10 +367,12 @@ class NativeChannel:
             epoch, key, "probe", self.child.send_observe, expected_destination=destination,
         )
 
-    async def probe(self, epoch, key, *, settled_step=None, destination=None):
+    async def probe(self, epoch, key, *, settled_step=None, destination=None, retreat_direction=None):
         fields = {"settled_step": settled_step} if settled_step is not None else {}
         if destination is not None:
             fields["destination"] = destination
+        if retreat_direction is not None:
+            fields["retreat_direction"] = retreat_direction
         return await self.exchange(
             epoch, key, "probe", self.child.send_observe, expected_destination=destination, **fields,
         )
@@ -344,16 +383,33 @@ class BoundMove:
 
     correlated_preflight_reads = True
 
-    def __init__(self, channel, validate, *, destination=None):
+    def __init__(self, channel, validate, *, destination=None, preflight=None):
         self.channel = channel
         self.epoch = channel.epoch
         self.validate = validate
         self.destination = destination
         self.before = None
         self._before_scope = None
+        self._preflight = preflight
 
     async def probe(self, request_id):
-        row = await self.channel.probe(self.epoch, request_id)
+        if self._preflight is not None:
+            # A directional DIRECT response can already own this exact
+            # correlated :before read. Consume it once, without a second
+            # observation gap or treating it as physical authorization.
+            channel, row = self.channel, self._preflight
+            self._preflight = None
+            if (self.before is not None or row.request_id != request_id
+                    or not channel.live or channel.epoch != self.epoch
+                    or row is not channel._last_probe or row.snapshot.actor != channel.actor
+                    or row.session_id != channel.session or channel.latest is None
+                    or channel.latest.seq < row.seq or channel._waiting is not None
+                    or (_world_scope(row) is not None and _world_scope(row) != channel._last_world_scope)
+                    or channel._late_effect is not None or channel._unaccepted is not None
+                    or not channel.unforced_since(self.epoch, row.seq)):
+                raise StaleBeforeDispatch("preflight superseded before reservation")
+        else:
+            row = await self.channel.probe(self.epoch, request_id)
         if self.before is None:
             self.before = row
             self._before_scope = self.channel._last_world_scope

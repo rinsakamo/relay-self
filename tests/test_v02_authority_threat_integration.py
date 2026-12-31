@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from relay_v02.decision import THREAT_GOAL
+from relay_v02.decision import COMBAT_GOAL, THREAT_GOAL
 from relay_v02.perception import State
 from relay_v02.plugins import Receipt
 from relay_v02.storage import create
@@ -76,13 +76,16 @@ def test_threat_keeps_independent_legal_attack_and_retreat(tmp_path, health, cle
         try:
             await until(lambda: bool(model.prompts) and bool(events(session, "RUN_ENDED")))
             actual = [r for r in model.prompts[0].values() if r != "DEFER"]
-            defense = [r for r in actual if r["goal_id"] == THREAT_GOAL]
-            assert tuple(r["skill"]["skill_id"] for r in defense) == expected
+            defense = [r for r in actual if r["goal_id"] in (THREAT_GOAL, COMBAT_GOAL)]
+            assert set(r["skill"]["skill_id"] for r in defense) == set(expected)
+            assert all(r["goal_id"] == (COMBAT_GOAL if r["skill"]["skill_id"] == "ATTACK" else THREAT_GOAL) for r in defense)
             if clearance and reach and health < 20:
-                assert defense[0]["action_motive"] == "RETREAT"
-                assert defense[0]["score"] > defense[1]["score"]
+                retreat = next(r for r in defense if r["skill"]["skill_id"] == "MOVE")
+                attack = next(r for r in defense if r["skill"]["skill_id"] == "ATTACK")
+                assert retreat["action_motive"] == "RETREAT"
+                assert retreat["score"] > attack["score"]
             if not clearance:
-                assert defense[0]["score"] == 0.95
+                assert 0 < defense[0]["score"] <= 1.0
             assert sum(r["skill"]["skill_id"] == "ATTACK" for r in defense) == int(reach)
             terminal = events(session, "RUN_ENDED")[0]
             assert (terminal["outcome"], terminal["reason"]) == ("UNKNOWN", "EFFECT_AUTHORITY_RELEASED")

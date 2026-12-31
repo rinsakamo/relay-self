@@ -112,6 +112,22 @@ function occupied (entity, site, self) {
 
 }
 
+// Contact already exists in the starting safety footprint. A short retreat
+// may only reduce it: find an axis on which every possible swept centre
+// remains on the original side and the requested movement recedes strictly.
+// A newly met entity, coincident centre or unknown shape is not an exception.
+function recedingContact(entity,site) {
+  const p=site.origin,q=entity.position,sweep=site.sweep
+  if(!site.directRead || !sweep || !Number.isFinite(entity.width) || entity.width<=0 ||
+      !Number.isFinite(entity.height) || entity.height<=0)return false
+  const width=entity.width/2+radius
+  const offset=[p.x-q.x,p.z-q.z]
+  if(offset.some(v=>Math.abs(v)>width+1e-9))return false
+  return offset.some((v,j)=>Math.abs(v)>1e-9 &&
+    Math.sign(v)*(j===0?site.dx:site.dz)>1e-9 &&
+    sweep.points.every(point=>Math.sign(v)*(point[j]-(j===0?p.x:p.z))>=-1e-9))
+}
+
 function registryAssessment (bot, site) {
   const all = bot.entities
   if (!all || typeof all !== 'object' || Array.isArray(all) ||
@@ -126,7 +142,7 @@ function registryAssessment (bot, site) {
     // Server-typed item entities have no blocking collision with the player.
     if (entity.name === 'item' && Number.isSafeInteger(bot.registry?.entitiesByName?.item?.id) &&
         entity.entityType === bot.registry.entitiesByName.item.id) continue
-    if (occupied(entity, site, bot.entity)) blocked = true
+    if (occupied(entity, site, bot.entity) && !recedingContact(entity,site)) blocked = true
   }
   return blocked ? 'BLOCKED' : 'CLEAR'
 }
@@ -192,8 +208,9 @@ function intersectsSweep (sweep,l,r,n,b) {
   // separating-axis test against the convex centre sweep. The large
   // enclosing rectangle is just a scan bound, never a clearance claim.
   const {points,axes} = sweep
-  l -= adaptiveRadius; r += adaptiveRadius
-  n -= adaptiveRadius; b += adaptiveRadius
+  const clearance = sweep.radius ?? adaptiveRadius
+  l -= clearance; r += clearance
+  n -= clearance; b += clearance
   return axes.every(([ax,az]) => {
     const values = points.map(([x,z]) => ax*x+az*z)
     const box = [l*ax+n*az,l*ax+b*az,r*ax+n*az,r*ax+b*az]
@@ -220,6 +237,22 @@ function adaptiveLane (p,map,direction,reach,velocity,failed = null) {
   const bounds = [Math.min(...xs)-adaptiveRadius,Math.max(...xs)+adaptiveRadius,
     Math.min(...zs)-adaptiveRadius,Math.max(...zs)+adaptiveRadius]
   return readCells(p,map,bounds,{points,axes},failed)
+}
+
+// A reflex is a single bounded input, not a destination/route. Reserve the
+// entire ordinary short-pulse envelope plus all existing horizontal coast;
+// unlike ordinary route selection, the actor need not already be stationary.
+function reflexLane(p,map,direction,velocity) {
+  const dx=direction.dx*overrun,dz=direction.dz*overrun
+  // The just-landing flag may leave one air-drag tick before normal
+  // ground friction applies. 3.3 exceeds 1 + .91/(1-.546).
+  const vx=3.3*velocity.x,vz=3.3*velocity.z
+  const points=[[p.x,p.z],[p.x+dx,p.z+dz],[p.x+vx,p.z+vz],[p.x+dx+vx,p.z+dz+vz]]
+  const axes=[[1,0],[0,1],[-dz,dx]]
+  if(Math.hypot(vx,vz)>1e-9)axes.push([-vz,vx])
+  const xs=points.map(q=>q[0]),zs=points.map(q=>q[1])
+  return readCells(p,map,[Math.min(...xs)-radius,Math.max(...xs)+radius,
+    Math.min(...zs)-radius,Math.max(...zs)+radius],{points,axes,radius},null)
 }
 
 function readNearby (snapshot, base, bot) {
@@ -269,7 +302,9 @@ export function observedSteps (
   let site = null, retired = null, closed = false, last = 0, focus = null, previous = null
   let drive = null
   let qualification = null
-  const qualify = (seq, reason) => { qualification = Object.freeze({seq, reason}) }
+  const qualify = (seq, reason, intents = []) => {
+    qualification = Object.freeze({seq, reason, ...(intents.length ? {intents:Object.freeze(intents)} : {})})
+  }
   const visits = []
   const landHistory=observedRouteHistory({cellwise:true})
   function observeLand(){
@@ -547,7 +582,7 @@ export function observedSteps (
     }
     if (!run.destination.frontier && state.previousGoal && !grid(state.previousGoal,target)) state.visits.clear()
     state.previousGoal = {...target}
-    let unknown = null, blocked = null
+    let unknown = null, blocked = null, diagnosticUncertain = null
     const proofs = new Map()
     const velocity = bot.entity.velocity
     const moving = Math.hypot(velocity.x,velocity.z)>.018
@@ -573,6 +608,7 @@ export function observedSteps (
         const clearance = registryAssessment(bot,{...verticalBand(a,b),origin:a})
         if (clearance !== 'CLEAR') {
           if (clearance==='UNKNOWN') unknown='ENTITY_UNKNOWN'
+          else diagnosticUncertain ??= 'ENTITY_OCCUPIED'
           return false
         }
         if (grid(a,from)) {
@@ -582,7 +618,14 @@ export function observedSteps (
           const proof = prove(a,b)
           if (proof.status!=='CLEAR') {
             if (proof.status==='UNKNOWN') unknown=proof.cause
-            else blocked ??= proof.cause
+            else {
+              blocked ??= proof.cause
+              // The discrete edge was positively modeled. Refusing a
+              // conservative continuous sweep (including its safety margin)
+              // cannot establish that every actual first step is impossible.
+              // Current occupied space, however, remains a physical veto.
+              diagnosticUncertain ??= proof.cause ?? 'STANCE'
+            }
             return false
           }
           proofs.set(navigationKey(b),proof)
@@ -601,11 +644,13 @@ export function observedSteps (
         }
       }
       if (result.status==='ARRIVED'||result.status==='UNKNOWN'||unknown) return {status:'UNKNOWN',cause:unknown??'TERRAIN_UNKNOWN'}
-      return {status:result.status,cause:result.status==='NO_PROGRESS'?'PLAN_NO_PROGRESS':blocked}
+      return {status:result.status,cause:result.status==='NO_PROGRESS'?'PLAN_NO_PROGRESS':blocked,
+        ...(diagnosticUncertain ? {diagnosticUncertain} : {})}
     }
     const to=result.status==='ARRIVED'?from:result.next, leg=makesLeg(from,to,result.following,p)
     const proof=proofs.get(navigationKey(to)) ?? firstEdge(map,p,from,to)
-    if (proof.status!=='CLEAR') return proof
+    if (proof.status!=='CLEAR') return {...proof,
+      ...(proof.cause!=='ENTITY_OCCUPIED' ? {diagnosticUncertain:proof.cause??'STANCE'} : {})}
     return {status:'STEP',leg,envelope:proof.envelope,brake:proof.brake===true}
   }
 
@@ -1108,18 +1153,18 @@ export function observedSteps (
       if (drive) { advanceDrive(); return }
       if (closed || !site?.move || !pulse.active()) return
       try {
-        if (!scoped(site) || !movingWithin(site)) invalidate()
+        if (!scoped(site,{air:!!site.directRead}) || !movingWithin(site)) invalidate()
         else if (!unchanged(site, terrain(bot, p => columns.has(p), true))) invalidate(true)
       } catch { invalidate() }
     })
   }
 
-  function stance (snapshot, seq) {
+  function stance (snapshot, seq, observing = false, reflex = false) {
     const body = bot.entity, p = body?.position, actor = snapshot?.actor
     const coverage = snapshot?.nearby_entities_coverage
     const level = currentScope(), epoch = columns.epoch()
     if (!body || !position(p) || !equal(p, snapshot.position) || !Number.isFinite(body.yaw) ||
-        (!Number.isSafeInteger(p.y) && !(body.isInWater===true && swimWire(bot,columns)?.submerged===false)) || Math.abs(p.y) > 2048 ||
+        (!observing && !Number.isSafeInteger(p.y) && !(body.isInWater===true && swimWire(bot,columns)?.submerged===false)) || Math.abs(p.y) > 2048 ||
         Math.max(Math.abs(p.x), Math.abs(p.z)) > 29999980 || !bot.world || !bot.game?.dimension ||
         typeof level !== 'string' || !level || !Number.isSafeInteger(epoch) || epoch < 1 ||
         body.type !== 'player' || !Number.isSafeInteger(actor?.spawn_seq) ||
@@ -1133,13 +1178,34 @@ export function observedSteps (
       spawn: actor.spawn_seq, world: bot.world, dimension: bot.game.dimension, level, epoch,
       aquatic: body.isInWater===true && swimWire(bot,columns)?.submerged===false
     }
-    return scoped(value,{aquatic:value.aquatic}) ? value : null
+    return scoped(value,{aquatic:value.aquatic,air:reflex}) ? value : null
   }
 
   function quiet () {
     const v = bot.entity.velocity
     return position(v) && v.x === 0 && v.z === 0 && (bot.entity.isInWater ? Math.abs(v.y)<=.18 : v.y >= -0.09 && v.y <= 0) &&
       !bot.jumpQueued && movement.every(control => bot.getControlState(control) === false)
+  }
+
+  // Native motion is not an owner. An exact grounded height, finite normal
+  // coast and verified support still must exist, including a just-landing
+  // actor whose onGround flag has not yet synchronized. No airborne jump,
+  // falling, swimming, special motion, or held controls are authorized.
+  function reflexStance(snapshot,seq) {
+    const s=stance(snapshot,seq,false,true),v=bot.entity?.velocity
+    if (!s || s.aquatic || !Number.isSafeInteger(s.origin.y) || !position(v) ||
+        v.y < -.09 || v.y > 0 || Math.hypot(v.x,v.z) > .25 ||
+        bot.jumpQueued || movement.some(control=>bot.getControlState(control)!==false)) return null
+    return s
+  }
+
+  function reflexClearance(base,direction) {
+    const map=terrain(bot,p=>columns.has(p),true)
+    // A clear destination cell without positively verified support at the
+    // actual starting height is never an excuse to jump or fall.
+    if(!map.standing(base.origin.floored()))return null
+    const lane=reflexLane(base.origin,map,direction,bot.entity.velocity)
+    return lane && registryClear(bot,{...base,...lane,dx:direction.dx,dz:direction.dz,directRead:true}) ? lane : null
   }
 
   const sameBody = (a, b) => a.body === b.body && a.id === b.id && a.uuid === b.uuid &&
@@ -1394,7 +1460,69 @@ export function observedSteps (
 
   // These independent initial-route proofs are only opportunities. The
   // ordinary primary (fixed site, subject, or retreat) remains unchanged.
-  function frontierOffers (snapshot,s,selectedControl=null,onUncertain=null) {
+  // Directional intent evidence describes this bounded physical attempt,
+  // not a permit to move. In particular the ordinary walking model does
+  // not describe all actual Minecraft movement modes and collision shapes.
+  // Keep the stable material key private (hash), scoped, and independent of
+  // observation tick or an unrelated entity's movement.
+  const intentReasons = new Set(['MODEL_UNSUPPORTED','TERRAIN_UNKNOWN','PLAN_NO_PROGRESS',
+    'NO_ROUTE','ENTITY_UNKNOWN','ENTITY_OCCUPIED','SUPPORT','FOOT_CLEARANCE','HEAD_CLEARANCE',
+    'STANCE','JUMP_CLEARANCE','JUMP_ALIGNMENT','DESCENT_ALIGNMENT'])
+  function directionIntent(base,direction,first,map) {
+    // A search failure is not evidence of directional impossibility. The
+    // same start or entity intersection can reject every queried heading.
+    // Only a positively observed local enclosure proves every immediate
+    // ordinary horizontal exit closed. Do not invent a wall from a model
+    // refusal, missing support or the planner's bounded search.
+    let confirmedEnclosure=false, startStanding=true
+    try {
+      const from=base.origin.floored()
+      startStanding=!!map.standing(from)
+      if(first.status==='BLOCKED'&&!first.diagnosticUncertain&&startStanding)
+        confirmedEnclosure=[[1,0],[-1,0],[0,1],[0,-1]].every(([dx,dz])=>
+          [0,1,2].every(dy=>map.fullCube(from.offset(dx,dy,dz))))
+    } catch { startStanding=false }
+    const {unsupported,material}=map.diagnosis()
+    let reason=first.diagnosticUncertain ?? first.cause
+    if(first.status==='BLOCKED'&&!first.diagnosticUncertain) {
+      reason=confirmedEnclosure?'FOOT_CLEARANCE':!startStanding?'STANCE':
+        intentReasons.has(reason)&&reason!=='NO_ROUTE'?reason:'PLAN_NO_PROGRESS'
+    }
+    if(!intentReasons.has(reason))reason='TERRAIN_UNKNOWN'
+    // A positive endpoint/edge grant is still produced only by the original
+    // admission path; these rows must never enter the native grant maps.
+    if(map.incomplete())reason='TERRAIN_UNKNOWN'
+    else if(unsupported)reason='MODEL_UNSUPPORTED'
+    const status=confirmedEnclosure&&reason==='FOOT_CLEARANCE'?'BLOCKED':'UNKNOWN'
+    const {x,y,z}=base.origin
+    const evidence=createHash('sha256').update(JSON.stringify([
+      base.level,base.epoch,base.dimension,base.id,base.spawn,
+      [x,y,z].map(v=>Math.round(v*20)),
+      [direction.dx,direction.dz].map(v=>Math.round(v*1000)),
+      status,reason,material,
+    ])).digest('hex')
+    return Object.freeze({...direction,status,reason,evidence})
+  }
+
+  // A grounded fractionally positioned body (e.g. on a partial block)
+  // can have a synchronized observation but not an ordinary walking-model
+  // stance. Its intentions are read-only diagnostics, no projected footing.
+  function unsupportedStanceIntents(s) {
+    if(!s||s.aquatic||!destinations||typeof pulse?.steer!=='function'||
+        typeof bot.look!=='function'||!quiet())return []
+    const from=s.origin.floored()
+    return directions(s.yaw).map(direction=>{
+      const map=terrain(bot,p=>columns.has(p),true,true)
+      // Observe the occupied column and the first adjacent column(s) of
+      // the presented direction. Do not infer safe full-height support.
+      const dx=Math.round(direction.dx), dz=Math.round(direction.dz)
+      for(const [x,z] of [[0,0],[dx,dz]])for(let dy=-1;dy<=2;dy++)
+        map.cell(from.offset(x,dy,z))
+      return directionIntent(s,direction,{status:'UNKNOWN',cause:'MODEL_UNSUPPORTED'},map)
+    })
+  }
+
+  function frontierOffers (snapshot,s,selectedControl=null,onUncertain=null,observed=null) {
     const result = new Map()
     if (!destinations || typeof pulse?.steer !== 'function' ||
         typeof bot.look !== 'function' || !quiet()) return result
@@ -1410,8 +1538,15 @@ export function observedSteps (
       // Each independent opportunity gets its normal bounded local map;
       // exhausting one direction's read budget cannot erase the others.
       let first
-      try { first = initialRoute(grant,terrain(bot,p=>columns.has(p),true),dest) }
-      catch { onUncertain?.(true); continue }
+      const map=terrain(bot,p=>columns.has(p),true,!!observed&&!s.aquatic)
+      try { first = initialRoute(grant,map,dest) }
+      catch { first={status:'UNKNOWN',cause:'TERRAIN_UNKNOWN'} }
+      if(first.status!=='STEP'&&observed&&!s.aquatic) {
+        // Reuse this direction's original proof reads; no second search.
+        const row=directionIntent(s,direction,first,map)
+        observed.push(row)
+        if(row.status==='UNKNOWN')onUncertain?.(true)
+      }
       if (first.status === 'UNKNOWN'||first.status==='NO_PROGRESS') onUncertain?.(true)
       if (first.status !== 'STEP') continue
       result.set(control,{direction,grant,first})
@@ -1422,12 +1557,12 @@ export function observedSteps (
   // Primary preference must not turn a bounded read failure into a physical
   // no-route claim. Each alternate uses an independent map budget and its
   // own live first-edge proof, exactly as the ordinary candidate projection.
-  function freshChoice (snapshot,s,map,onUncertain=null,fixedProofs=null) {
+  function freshChoice (snapshot,s,map,onUncertain=null,fixedProofs=null,observed=null) {
     let primary=null
     try { if(!s.aquatic) primary=choose(snapshot,s,map,null,null,onUncertain,fixedProofs) }
     catch { onUncertain?.(true) }
     if (primary) return primary
-    const alt=frontierOffers(snapshot,s,null,onUncertain).values().next().value
+    const alt=frontierOffers(snapshot,s,null,onUncertain,observed).values().next().value
     if(alt) return {...alt.grant,...alt.first.envelope,
       firstLeg:alt.first.leg,walk:{...alt.grant.walk,route_only:true}}
     // A physically qualified independent target must not disappear merely
@@ -1554,12 +1689,20 @@ export function observedSteps (
   }
 
   function checked (snapshot, seq, fast = false) {
-    const s = stance(snapshot, seq)
+    const s = stance(snapshot, seq, false, !!site?.directRead && !!site.move)
     const map = terrain(bot, p => columns.has(p), true)
     if (!s || (site && (!sameBody(site, s)||site.aquatic!==s.aquatic))) {
       if (site || retired) invalidate()
       if (closed || !s || fast) {
-        if (!fast) qualify(seq, closed ? 'CLOSED' : 'STANCE_UNCONFIRMED')
+        if (!fast) {
+          // The observation-side pose check does not confer a walking grant.
+          // Only a present synchronized grounded pose unsupported by the
+          // ordinary height model can disclose directions here.
+          const observed=!closed&&!retired&&!site&&!s&&
+              !Number.isSafeInteger(bot.entity?.position?.y) ? stance(snapshot,seq,true) : null
+          const intents=unsupportedStanceIntents(observed)
+          qualify(seq, closed ? 'CLOSED' : intents.length?'ROUTE_UNKNOWN':'STANCE_UNCONFIRMED',intents)
+        }
         return null
       }
     } else if (site && !unchanged(site, map) &&
@@ -1606,6 +1749,7 @@ export function observedSteps (
     // A changed first edge is rebuilt from the current observation, with a
     // new source; a lost subject cannot veto unrelated current directions.
     let uncertain=false
+    const intents=[]
     let next
     if(pin && site.walk.destination.kind!=='home') next=site
     else if(pinnedFirst?.status==='STEP' && site?.walk.destination?.subject) {
@@ -1616,7 +1760,7 @@ export function observedSteps (
         ...(direct?{}:{firstLeg:pinnedFirst.leg}),approachRef:site.approachRef,move:null,
         walk:{control,observed:site.walk.observed,...(direct?{}:{route_only:true}),
           destination:{...site.walk.destination,route_key:pinnedFirst.route_key}}}
-    } else next=freshChoice(snapshot,s,map,value=>{uncertain ||= value},fixedProofs)
+    } else next=freshChoice(snapshot,s,map,value=>{uncertain ||= value},fixedProofs,intents)
     if (!site || !next || !currentOrigin(site,s.origin) ||
         site.dx !== next.dx || site.dz !== next.dz || !sameWalk(site.walk,next.walk) ||
         (site.walk.route_only && !sameLeg(site.firstLeg,next.firstLeg))) {
@@ -1626,23 +1770,55 @@ export function observedSteps (
     if(site) {
       if(site.aquatic)site.origin=s.origin  // current qualified pose, unchanged horizontal authority
       site.approaches=site.aquatic?new Map():observedApproaches(snapshot,s)
+      // A confirmed lane doesn't make a different unconfirmed heading
+      // impossible or remove its intention. Reuse the four ordinary
+      // frontier probes, collecting only those without an independent grant.
+      const unconfirmed=[]
       site.frontiers=destinations && typeof pulse?.steer==='function' &&
-        typeof bot.look==='function' ? frontierOffers(snapshot,site) : undefined
+        typeof bot.look==='function' ? frontierOffers(snapshot,site,null,null,unconfirmed) : undefined
       if(!site.aquatic && !site.frontiers?.size)site.local_steps=true
       site.fixed=site.aquatic?new Map():fixedOffers(snapshot,site,fixedProofs)
-      qualify(seq,renewed?'REQUALIFIED':'CANDIDATE')
+      qualify(seq,renewed?'REQUALIFIED':'CANDIDATE',unconfirmed)
     } else {
       // Positive no-route is narrower than absent footing: do not report
       // physical closure for unsupported providers, an unproven map, or
       // any independently feasible fixed/subject opportunity.
       const adaptive=destinations&&typeof pulse?.steer==='function'&&typeof bot.look==='function'
       const other=adaptive&&!s.aquatic&&(observedApproaches(snapshot,s).size||fixedOffers(snapshot,s,fixedProofs).size)
-      qualify(seq,!adaptive||uncertain||other?'ROUTE_UNKNOWN':'NO_LANE')
+      qualify(seq,!adaptive||uncertain||other?'ROUTE_UNKNOWN':'NO_LANE',intents)
     }
     return site
   }
 
-  function project (snapshot, seq, request, settled, destinationId = undefined, released = false) {
+  // A correlated direct read is an independent, unowned one-step
+  // qualification. It never inherits the ordinary exploration primary,
+  // an adaptive route, or an earlier body's permission.
+  function directedStep(snapshot, seq, request, direction) {
+    if (retired || site?.move || pulse?.active()) return null
+    site = null
+    const base = reflexStance(snapshot, seq)
+    if (!base) { qualify(seq, 'STANCE_UNCONFIRMED'); return null }
+    // Non-inward alignment alone is not permission. A perpendicular
+    // lane can increase distance when the straight-away lane is blocked.
+    // Only independently checked direct lanes may be offered here.
+    const ranked = directions(base.yaw).map(d => ({
+      ...d, alignment: d.dx * direction[0] + d.dz * direction[1]
+    })).filter(d => d.alignment >= -1e-8).sort((a,b) => b.alignment - a.alignment)
+    for (const d of ranked) {
+      const lane = reflexClearance(base,d)
+      if (!lane) continue
+      const next = {...base, ...lane, dx:d.dx, dz:d.dz,
+        walk:{control:d.control, observed:null}, move:null, directRead:request}
+      site=next
+      qualify(seq, 'CANDIDATE')
+      return site
+    }
+    qualify(seq, 'ROUTE_UNKNOWN')
+    return null
+  }
+
+  function project (snapshot, seq, request, settled, destinationId = undefined, released = false,
+    retreatDirection = undefined) {
     status = null
     if (!Number.isSafeInteger(seq) || seq <= last) return null
     last = seq
@@ -1701,7 +1877,7 @@ export function observedSteps (
             focus = null
             let uncertain = false
             const ready=s && quiet()
-            nextWalk = ready && freshChoice(snapshot,s,map,value => { uncertain ||= value }) ? 'CANDIDATE' :
+            nextWalk = ready && freshChoice(snapshot,s,map,value => { uncertain ||= value },null,[]) ? 'CANDIDATE' :
               ready && !uncertain ? 'NO_LANE' : 'UNKNOWN'
           } catch { nextWalk = 'UNKNOWN' }
         }
@@ -1740,8 +1916,41 @@ export function observedSteps (
               seq, 'look') } : null
       }
       if (settled === undefined) {
+        if (retreatDirection !== undefined) {
+          // The protocol permits this only on one correlated :before read.
+          if (typeof request !== 'string' || !request.endsWith(':before') ||
+              !Array.isArray(retreatDirection) || retreatDirection.length !== 2 ||
+              !retreatDirection.every(Number.isFinite) || Math.abs(Math.hypot(...retreatDirection)-1)>1e-8)
+            return null
+          const result = directedStep(snapshot, seq, request, retreatDirection)
+          return result ? projection(result) : null
+        }
+        if (site?.directRead && !site.move) {
+          const current = reflexStance(snapshot, seq)
+          // Unsolicited observations between this read and START retain the
+          // identical source only while its full independent proof holds.
+          // A different correlated read (or changed pose/geometry) withdraws
+          // the proposal; nothing reserves or issues this grant yet.
+          if (request === undefined && current && sameBody(site, current) &&
+              currentOrigin(site, current.origin) && reflexClearance(current,site)) {
+            qualify(seq,'CANDIDATE')
+            return projection(site)
+          }
+          site=null
+        }
         const result = checked(snapshot, seq)
         return result ? projection(result) : null
+      }
+      // A correlated STOP release can follow an uncertain rejected START
+      // that never admitted a drive. In that case the retained site is
+      // only an unowned proposal, not the old writer. Withdraw it at the
+      // exact linked release read so a later ordinary observation can
+      // publish a fresh source; never certify motion or co-publish a grant.
+      if (site && !site.move && !retired && Number.isSafeInteger(settled) && settled > 0 &&
+          settled <= site.source && typeof request === 'string' && request.endsWith(':next') &&
+          releasedScope(site,snapshot,released)) {
+        site = null
+        return null
       }
       const old = site ?? retired
       if (!old?.move?.stopped || old.move.nextRead || settled !== old.source ||
@@ -1807,12 +2016,16 @@ export function observedSteps (
   // Keep only the identity/pose of the direct lane in the exact :before
   // witness, never the cached clearance or an independently usable grant.
   // A later native event can withdraw site before the WAL-backed START.
-  function captureDirect (footing) {
-    if (!site || site.move || site.aquatic || site.walk.route_only || !footing || footing.issued ||
+  function captureMove (footing) {
+    if (!site || site.move || !footing || footing.issued ||
         footing.source_seq !== site.source || footing.dx !== site.dx || footing.dz !== site.dz ||
         !sameWalk(footing.walk, site.walk)) return null
-    const {source,origin,yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz} = site
-    return Object.freeze({source,origin:origin.offset(0,0,0),yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz})
+    const {source,origin,yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz,aquatic,directRead} = site
+    return Object.freeze({source,origin:origin.offset(0,0,0),yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz,aquatic,...(directRead?{directRead}:{})})
+  }
+
+  function captureDirect (footing) {
+    return !site || site.aquatic || site.walk.route_only ? null : captureMove(footing)
   }
 
   // Reaffirm the original direct intention, at its exact WAL origin, using
@@ -1823,19 +2036,20 @@ export function observedSteps (
     if (command.destination !== undefined || !prior || !footing.walk || footing.walk.route_only ||
         prior.source !== footing.source_seq || prior.dx !== footing.dx || prior.dz !== footing.dz ||
         command.control !== footing.walk.control) return {reason:'SITE_WITHDRAWN'}
-    const s = stance(snapshot,last)
-    if (!s || s.aquatic || !sameBody(prior,s) || !equal(prior.origin,s.origin) || !quiet())
+    const reflex=prior.directRead===witness.id
+    const s = reflex ? reflexStance(snapshot,last) : stance(snapshot,last)
+    if (!s || s.aquatic || !sameBody(prior,s) || !equal(prior.origin,s.origin) || (!reflex&&!quiet()))
       return {reason:'DIRECT_STANCE_CHANGED'}
     const direction = directions(s.yaw).find(row=>row.control===command.control)
     if (!direction || direction.dx!==prior.dx || direction.dz!==prior.dz)
       return {reason:'DIRECT_DIRECTION_CHANGED'}
-    const lane = readLane(s.origin,terrain(bot,p=>columns.has(p),true),direction)
-    if (!lane || !registryClear(bot,{...s,...lane})) return {reason:'DIRECT_CLEARANCE_CHANGED'}
+    const lane = reflex ? reflexClearance(s,direction) : readLane(s.origin,terrain(bot,p=>columns.has(p),true),direction)
+    if (!lane || (!reflex&&!registryClear(bot,{...s,...lane}))) return {reason:'DIRECT_CLEARANCE_CHANGED'}
     // Offer lists and old subject approach authority are not movement
     // permissions for this direct command. Preserve only the issued primary
     // projection's identity/metadata for exactly correlated STOP/readback.
     return {grant:{...s,...lane,source:prior.source,dx:direction.dx,dz:direction.dz,
-      walk:{control:footing.walk.control,observed:footing.walk.observed,
+      ...(reflex?{directRead:witness.id}:{}),walk:{control:footing.walk.control,observed:footing.walk.observed,
         ...(footing.walk.destination ? {destination:footing.walk.destination} : {})},
       move:null}}
   }
@@ -1854,7 +2068,9 @@ export function observedSteps (
       if (command.pulse_ms !== 200 || command.state !== true || !Number.isFinite(command.remaining) ||
           Math.abs(command.remaining - 1) > 1e-8) return reject("DIRECT_COMMAND_MISMATCH")
       let reaffirmed = false
-      if (!site) {
+      if (!site || site.directRead) {
+        if(site && site.source!==command.step_seq)return reject("SITE_SOURCE_CHANGED")
+        if(site && witness.directBefore?.directRead!==site.directRead)return reject("WITNESS_MISMATCH")
         const result = reaffirmDirect(snapshot,witness,command)
         if (!result.grant) return reject(result.reason)
         site = result.grant
@@ -1962,23 +2178,39 @@ export function observedSteps (
         !footing || footing.issued!==false || witness.id!==command.witness ||
         command.action_id!==witness.id.slice(0,-7)+':start' ||
         footing.source_seq!==command.step_seq) return false
+    const prior = witness.moveBefore ?? witness.directBefore
+    // Absence of a site isn't proof that an old body/world was released.
+    // Production :before captures this identity even for route-only offers.
+    if(prior && (prior.source!==footing.source_seq || prior.body!==bot.entity ||
+        prior.id!==bot.entity.id || prior.uuid!==bot.entity.uuid ||
+        bot.entities?.[prior.id]!==bot.entity || prior.world!==bot.world ||
+        prior.dimension!==bot.game?.dimension || prior.level!==currentScope() ||
+        prior.epoch!==columns.epoch())) return false
     if(site && (site.source!==command.step_seq || site.dx!==footing.dx || site.dz!==footing.dz ||
           !sameWalk(site.walk,footing.walk))) {
-      // A proven unissued direct START can lose its original offer to a
-      // newer, still unowned projection during the WAL wait. Certify only
-      // the old command's absence, never a different/owned body's release.
-      // Withdraw the transient projection so the host can observe a newly
-      // qualified source after disposing the old speculative reservation.
-      const prior = witness.directBefore
-      if(command.destination!==undefined || !prior || prior.source!==footing.source_seq ||
-          prior.dx!==footing.dx || prior.dz!==footing.dz || !footing.walk || footing.walk.route_only ||
-          command.control!==footing.walk.control || site.source<=prior.source || site.aquatic ||
-          !sameBody(prior,site) || !scoped(site) || !currentOrigin(site,bot.entity.position) ||
-          !quiet()) return false
+      // A proven unissued START can lose its original offer to a newer
+      // unowned projection during the WAL wait. The exact old command is
+      // refused; this does not certify another body's or writer's release.
+      const walk = footing.walk
+      if(!prior || prior.source!==footing.source_seq || prior.dx!==footing.dx ||
+          prior.dz!==footing.dz || !walk || site.source<=prior.source ||
+          !sameBody(prior,site) || !scoped(site, {aquatic:!!site.aquatic}) ||
+          !currentOrigin(site,bot.entity.position) || !quiet()) return false
+      const dest = command.destination
+      const independent = typeof dest==='string' && dest===frontierKey(prior.source,command.control) &&
+        walk.frontiers?.some(d=>d.control===command.control)
+      const primary = command.control===walk.control && (dest===undefined ? !walk.route_only :
+        dest===frontierKey(prior.source) ||
+        [walk.destination,...(walk.fixed_destinations??[]),...(walk.approaches??[])]
+          .some(d=>d && (d.subject ? subjectKey(d) : destinationKey(d))===dest))
+      if(!independent && !primary) return false
+      // Withdraw only this same-body unowned projection. The ordinary
+      // next observation must independently generate a genuinely new source;
+      // keep neither the old token nor another writer's authority.
     }
     site=null
     return true
   }
 
-  return { project, admit, close, rearm, noteStop, driveStatus, retireUnissued, captureDirect, qualification: () => qualification, admissionFailure: () => admissionFailure, destinationStatus: () => status }
+  return { project, admit, close, rearm, noteStop, driveStatus, retireUnissued, captureDirect, captureMove, qualification: () => qualification, admissionFailure: () => admissionFailure, destinationStatus: () => status }
 }

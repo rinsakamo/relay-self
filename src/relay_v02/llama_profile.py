@@ -7,7 +7,11 @@ from hashlib import sha256
 from pathlib import Path
 
 from .budget import STRUCTURED_QUESTION_SECONDS, STRUCTURED_QUESTION_TOKENS, THINK_DEV_TOKENS
-from .calibration import calibration_inputs, question_calibration_inputs
+from .calibration import (
+    calibration_inputs,
+    move_intent_calibration_inputs,
+    question_calibration_inputs,
+)
 from .llama_backend import BUILD, CONTEXT
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
 from .think import parse_question, parse_reply
@@ -47,7 +51,8 @@ async def measure_llama_profile(backend, configuration):
             raise ValueError("invalid calibration THINK result")
         record("THINK", request.prompt, usage)
 
-    for request in question_calibration_inputs():
+    async def question_sample(request):
+        nonlocal question_span
         tokens, _ = request.depth.output_limits(structured=request.structured_output)
         raw, usage = await _sample(backend.begin_question(request, max_tokens=tokens))
         if (parse_question(request, raw) is None or
@@ -56,6 +61,20 @@ async def measure_llama_profile(backend, configuration):
         kind = "STRUCTURED_QUESTION" if request.structured_output else "QUESTION"
         samples.append(Sample(kind, len(request.prompt), usage.input_tokens, usage.response_ms))
         question_span = max(question_span, usage.input_tokens + usage.output_tokens)
+
+    for request in question_calibration_inputs():
+        await question_sample(request)
+
+    # Keep the full v17 wire sequence in its original order. The new typed
+    # contexts are measured only after that sequence has fully qualified.
+    move_selection, route_question = move_intent_calibration_inputs()
+    prompt, labels = move_selection
+    raw, usage = await _sample(backend.begin_select(prompt, labels))
+    if raw not in labels:
+        raise ValueError("invalid calibration label")
+    record("SELECT", prompt, usage)
+    await question_sample(route_question)
+    selections = (*selections, move_selection)
 
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
@@ -91,7 +110,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v17-structured-question-knowledge-purpose:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v21-brace-crisis:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     configuration = replace(configuration, settings_sha256=sha256(signature.encode()).hexdigest())

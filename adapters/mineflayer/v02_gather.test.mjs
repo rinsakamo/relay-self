@@ -390,6 +390,157 @@ test('pinned Mineflayer DIG FINISH and local prediction join without certifying 
   assert.deepEqual(s.gather.proof('native:after:4').removed,[0,2,2])
 })
 
+// Run the actual pinned plugin: this exercises its per-dig STOP closure,
+// exact listener, FINISH/swing timers and task cancellation, not a mocked
+// promise that simply resolves when told to stop.
+function pinnedScene(waitTime=30) {
+  const s=scene(), require=createRequire(import.meta.url)
+  assert.equal(require('mineflayer/package.json').version,'4.39.0')
+  require('mineflayer/lib/plugins/digging')(s.bot)
+  const writes=[], swings=[]
+  s.bot._client.write=(name,row)=>writes.push([name,row.status])
+  s.bot.swingArm=()=>swings.push(true)
+  s.bot.digTime=()=>waitTime
+  s.bot.canDigBlock=()=>true
+  const base=s.bot.blockAt,air={position:s.at,name:'air',stateId:0,type:0}
+  s.bot._updateBlockState=(at,state)=>{
+    assert.equal(state,0)
+    const old=base(at)
+    s.bot.blockAt=p=>p.equals(at)?air:base(p)
+    s.bot.emit(`blockUpdate:${at}`,old,air)
+  }
+  return {...s,writes,swings}
+}
+
+test('pinned DIG own STOP and joined rejection release the writer, not the effect',async()=>{
+  const cases=[
+    ['dig_target_changed',s=>s.bot._client.emit('block_change',{location:s.at,type:39})],
+    ['dig_scope_changed',s=>{s.bot.health--;s.bot.emit('health')}],
+    ['dig_scope_changed',s=>{s.bot.entity.position=s.bot.entity.position.offset(.09,0,0);s.bot.emit('physicsTick')}],
+    ['dig_scope_changed',s=>s.bot.emit('forcedMove')],
+    ['dig_column_unloaded',s=>{s.unload();s.bot.emit('chunkColumnUnload',new Point(0,0,0))}],
+    ['dig_canceled',s=>s.gather.cancelRequest(s.command)],
+  ]
+  const scenes=[]
+  for (const [reason,abort] of cases) {
+    const s=pinnedScene(); scenes.push(s); let dispatched=0,released=0
+    const task=s.gather.dig(s.command,{id:'native:before',stage:'ready'},false,()=>dispatched++,()=>released++)
+    const stop=s.bot.stopDigging
+    assert.equal(s.bot.listenerCount(`blockUpdate:${s.at}`),1)
+    assert.deepEqual([dispatched,released],[1,0])
+    abort(s)
+    assert.equal(released,0,'STOP must not certify before joining its task')
+    await assert.rejects(task,new RegExp(reason))
+    assert.equal(released,1,reason)
+    assert.equal(s.bot.targetDigBlock,null)
+    assert.equal(s.bot.targetDigFace,null)
+    assert.notEqual(s.bot.stopDigging,stop)
+    assert.equal(s.bot.listenerCount(`blockUpdate:${s.at}`),0)
+    assert.deepEqual(s.writes,[['block_dig',0],['block_dig',1]])
+    s.gather.cancelRequest(s.command) // duplicate; never another STOP
+    s.bot._client.emit('block_change',{location:s.at,type:0})
+    assert.equal(s.gather.proof('native:after:0'),null)
+  }
+  // Beyond both stock FINISH and swing interval. No delayed write/animation
+  // from an original writer can survive its admitted terminal proof.
+  await new Promise(resolve=>setTimeout(resolve,380))
+  for(const s of scenes) {
+    assert.deepEqual(s.writes,[['block_dig',0],['block_dig',1]])
+    assert.equal(s.swings.length,1)
+  }
+})
+
+test('pinned DIG changed actor/epoch/witness STOP does not confer new-scope authority',async()=>{
+  for(const mutation of ['actor','epoch','witness','configuration']) {
+    const s=pinnedScene();let released=0
+    const task=s.gather.dig(s.command,{id:'native:before',stage:'ready'},false,()=>{},()=>released++)
+    if(mutation==='actor')s.bot.entity={...s.bot.entity}
+    if(mutation==='epoch')s.renew()
+    if(mutation==='configuration')s.bot._client.state='configuration'
+    if(mutation==='witness')s.gather.before('newer:before',s.row)
+    s.gather.cancel()
+    await assert.rejects(task,/dig_body_unavailable/)
+    assert.deepEqual(s.writes,[['block_dig',0],['block_dig',1]])
+    assert.equal(released,0,mutation)
+  }
+})
+
+test('pinned DIG externally stopped or unexpectedly rejected writer is not an owned cancellation proof',async()=>{
+  for(const mode of ['foreign-stop','unexpected-rejection']) {
+    const s=pinnedScene();let released=0
+    if(mode==='unexpected-rejection') {
+      const dig=s.bot.dig
+      s.bot.dig=(...args)=>dig(...args).catch(()=>{throw new Error('unexpected')})
+    }
+    const task=s.gather.dig(s.command,{id:'native:before',stage:'ready'},false,()=>{},()=>released++)
+    if(mode==='foreign-stop')s.bot.stopDigging()
+    else s.gather.cancelRequest(s.command)
+    await assert.rejects(task)
+    assert.deepEqual(s.writes,[['block_dig',0],['block_dig',1]])
+    assert.equal(released,0,mode)
+  }
+})
+
+test('pinned DIG failed STOP and late original writer cannot manufacture terminal authority',async()=>{
+  for(const mode of ['failed-stop','late-writer']) {
+    const s=pinnedScene();let released=0,quits=0,attempts=0,unblock
+    s.bot.quit=()=>quits++
+    if(mode==='failed-stop') {
+      const write=s.bot._client.write
+      s.bot._client.write=(name,row)=>{
+        if(row.status===1){attempts++;throw Error('lost transport')}
+        write(name,row)
+      }
+    } else {
+      const dig=s.bot.dig, gate=new Promise(resolve=>{unblock=resolve})
+      s.bot.dig=(...args)=>dig(...args).catch(async error=>{await gate;throw error})
+    }
+    const task=s.gather.dig(s.command,{id:'native:before',stage:'ready'},false,()=>{},()=>released++)
+    s.gather.cancelRequest(s.command)
+    await assert.rejects(task,/dig_canceled/)
+    assert.equal(released,0,mode)
+    if(mode==='failed-stop') {
+      assert.deepEqual([attempts,quits],[1,1])
+      assert.deepEqual(s.writes,[['block_dig',0]])
+      assert.equal(s.bot.listenerCount(`blockUpdate:${s.at}`),0)
+      // The actual failed packet never reset the target; no fake release.
+      assert.notEqual(s.bot.targetDigBlock,null)
+    } else {
+      assert.deepEqual(s.writes,[['block_dig',0],['block_dig',1]])
+      unblock()
+      await new Promise(resolve=>setImmediate(resolve))
+      assert.equal(released,0,'late completion cannot mark old request')
+    }
+  }
+})
+
+test('pinned DIG changed transport or replaced STOP closure is not touched',async()=>{
+  for (const mode of ['transport','closure']) {
+    const s=pinnedScene(1000);let released=0,foreignWrites=0,quits=0
+    s.bot.quit=()=>quits++
+    const task=s.gather.dig(s.command,{id:'native:before',stage:'ready'},false,()=>{},()=>released++)
+    const originalClient=s.bot._client, originalStop=s.bot.stopDigging
+    if(mode==='transport') {
+      s.bot._client=new EventEmitter()
+      s.bot._client.write=()=>foreignWrites++
+    } else s.bot.stopDigging=()=>foreignWrites++
+    try {
+      s.gather.cancelRequest(s.command)
+      await assert.rejects(task,/dig_canceled/)
+      assert.equal(released,0)
+      assert.equal(foreignWrites,0)
+      assert.deepEqual(s.writes,[['block_dig',0]])
+      assert.equal(quits,mode==='transport'?1:0)
+    } finally {
+      // Fixture-only teardown: restore the original owner and join its
+      // pending stock task before timers fire. Production never swaps clients.
+      s.bot._client=originalClient
+      s.bot.stopDigging=originalStop
+      if(s.bot.targetDigBlock)originalStop()
+    }
+  }
+})
+
 test('unlisted actual registry items share the independent pickup witness', () => {
   for (const item of ['wooden_pickaxe', 'iron_sword', 'iron_ingot', 'coal', 'torch']) {
     const s = scene('acquire', item)

@@ -33,3 +33,16 @@ or evidence of a live Backend run.
 
 Run `python -m pytest tests/test_v02_b1_profile.py` for deterministic
 configuration-variation, corruption, failed publication and Runtime startup tests.
+
+### v18: direction-uncertainty MOVE
+
+The v18 llama.cpp calibration key preserves the previous 14 formal wire
+inputs in their original order and appends two ordinary Context-generated
+probes: an unresolved-direction MOVE SELECT (no physical first-step grant),
+then its bounded direction-uncertainty QUESTION. Both use synthetic current
+observations through Capability and Context; the blocked direction is not
+offered as a MOVE. A selected intention is not measured or represented as a
+successful traversal. The one-token SELECT and existing ordinary
+256-token / 12-second and structured 512-token / 20-second QUESTION limits
+are unchanged. Earlier profile revisions are still readable but cannot
+activate v18; no actual GPU calibration is claimed by the CPU fixture.

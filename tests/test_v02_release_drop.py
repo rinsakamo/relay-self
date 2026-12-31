@@ -147,7 +147,11 @@ def test_cancel_of_pending_drop_cannot_retry_or_settle(tmp_path, monkeypatch):
             assert session.execution.cancel(run)
             await until(lambda: "cancel_drop" in child.sent)
             assert child.sent == ["drop_dirt", "cancel_drop"]
-            assert len(child.probes) == 1 and not journal.ready()
+            await until(lambda: bool(events(session, "RUN_ENDED")))
+            # The cancellation may query the ended old writer once, but
+            # absent its independent proof it may neither retry nor settle.
+            assert len(child.probes) == 2 and child.probes[-1].endswith(":effect_release:drop_dirt")
+            assert not journal.ready() and body._hold
         finally:
             stop.set()
             await asyncio.wait_for(worker, 2)

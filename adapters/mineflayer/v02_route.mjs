@@ -100,10 +100,18 @@ function walkingCell (bot, block) {
   return 'blocked'
 }
 
-export function terrain (bot, loaded = () => true, walking = false) {
+const nameOfCell = block => block.name + ':' + block.stateId
+
+export function terrain (bot, loaded = () => true, walking = false, diagnostics = false) {
   // Fresh cache for one synchronous read. Unknown and special motion/fluids
   // never authorize walking. No scaffold, even with a full inventory.
   const cache = new Map()
+  // Material identity is retained only for a requested bounded, non-actuating
+  // assessment. A special motion profile or partial collision shape is not
+  // a certificate of impassability in the actual game.
+  const material = diagnostics ? new Map() : null
+  const fullCubes = diagnostics ? new Set() : null
+  let unsupported = false
   let unknown = false
   function at (p) {
     const id = key(p)
@@ -127,6 +135,14 @@ export function terrain (bot, loaded = () => true, walking = false) {
         }
       }
     } else unknown = true
+    if (material) {
+      // Registry-qualified state identities are stable across observation
+      // sequence changes. Missing or dubious evidence stays unknown.
+      material.set(id, cell === null ? '?' : nameOfCell(b))
+      if (cell && cell !== 'blocked' && cell !== 'air' &&
+          b.shapes.some(box => [0,0,0,1,1,1].every((v, i) => box[i] === v))) fullCubes.add(id)
+      unsupported ||= cell === 'blocked' && walking
+    }
     cache.set(id, cell)
     return cell
   }
@@ -145,7 +161,11 @@ export function terrain (bot, loaded = () => true, walking = false) {
     if (standing(low) && air(level, 1)) return low
     return null
   }
-  return { standing, edge, cell: at, incomplete: () => unknown }
+  return { standing, edge, cell: at, incomplete: () => unknown,
+    ...(material ? { fullCube: p => { at(p); return fullCubes.has(key(p)) }, diagnosis: () => ({
+      unsupported,
+      material: [...material].sort(([a], [b]) => a.localeCompare(b)),
+    }) } : {}) }
 }
 
 function search (map, start, goal) {

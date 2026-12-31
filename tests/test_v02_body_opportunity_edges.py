@@ -79,13 +79,18 @@ def test_new_retreat_clearance_is_a_decision_edge_at_the_same_threat(tmp_path, m
             # for this retreat-only liveness fixture. Do not invent a zero.
             assert body.channel.mob == (99 if distance <= 3 else None)
             assert p.get("HostileInReach").state.value is None
-            assert not p.body_frame.walk.retreat_clearance and not context.presentable()
-            assert not model.prompts and not child.sent
+            assert not p.body_frame.walk.retreat_clearance
+            assert not any(c.action_motive == "RETREAT" for c in context.presentable())
+            # The current walking grant remains an ordinary option under risk.
+            await until(lambda: session.execution.defers == 1)
+            assert any(row != "DEFER" and row["skill"]["operation"] == "MOVE"
+                       and row.get("action_motive") != "RETREAT" for row in model.prompts[0].values())
+            assert not child.sent
 
             child.side = -1
             await observation()
             assert p.body_frame.percepts == before and p.body_frame.walk.retreat_clearance
-            await until(lambda: session.execution.defers == 1)
+            await until(lambda: session.execution.defers == 2)
             first = model.prompts[-1]
             assert first["A"]["skill"]["target"] == "step:2" and first["A"]["action_motive"] == "RETREAT"
 
@@ -93,19 +98,21 @@ def test_new_retreat_clearance_is_a_decision_edge_at_the_same_threat(tmp_path, m
             child.site = offer(child.seq + 1)
             for _ in range(20):
                 await observation()
-            assert len(model.prompts) == 1 and not child.sent
+            assert len(model.prompts) == 2 and not child.sent
 
-            # Genuine loss sleeps; a materially regained escape can be seen.
+            # Genuine escape loss cannot fabricate a retreat; a materially
+            # regained escape can be seen even with ordinary movement retained.
             child.side = 1
             await observation()
-            assert not context.presentable() and len(model.prompts) == 1
+            assert not any(c.action_motive == "RETREAT" for c in context.presentable())
+            assert len(model.prompts) == 2
             child.side = -1
             await observation()
-            await until(lambda: session.execution.defers == 2)
-            assert len(model.prompts) == 2 and not child.sent
+            await until(lambda: session.execution.defers == 3)
+            assert len(model.prompts) == 3 and not child.sent
             for _ in range(20):
                 await observation()
-            assert len(model.prompts) == 2
+            assert len(model.prompts) == 3
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)

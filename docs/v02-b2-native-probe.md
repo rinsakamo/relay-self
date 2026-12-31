@@ -30,3 +30,18 @@ The bounded DEV issuer uses a single explicitly provisioned ledger only
 for an isolated fresh owner (see [MOVE](v02-b2-move-transaction.md)). Never
 open it alongside an existing owner or migrate an unresolved physical
 journal. A fresh probe alone never clears an unresolved effect.
+
+The v0.2 NativeChannel stamps correlated reads and effects with the exact
+admitted `body_actor` (entity ID and spawn sequence). Legacy unbound local
+commands do not acquire authority from that new optional field. An explicitly
+bound old command can be decoded after its observed death, including after a
+scope change or a freshly admitted respawn. It still cannot enter the new
+body's command handler. The Node queue retains bounded, positive death records
+and returns `retired_observe` or `retired_effect` with exact old incarnation,
+death sequence and request/action identity (`WIRE_BOUND`). The host consumes
+a refusal only against a pending or late command tombstoned at that body's
+observed death, once. This is negative transport correlation only: an effect
+refusal does not settle an unresolved journal, certify STOP, or authorize a
+new body; the existing retirement/authority evidence remains necessary.
+Unknown deaths, scope-only transitions, duplicate IDs, ordinary effect replies
+and uncorrelated command errors retain the fail-closed behavior.

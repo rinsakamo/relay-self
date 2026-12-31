@@ -45,6 +45,7 @@ from .route_construction import (
 from .state import nonempty, require
 from .walk import (
     ApproachArrival,
+    MoveIntentDirection,
     WalkView,
     subject_target,
     valid_approaches,
@@ -52,6 +53,7 @@ from .walk import (
     valid_fixed_destinations,
     valid_frontier_position,
     valid_frontier_target,
+    valid_move_intent_directions,
     valid_walk_view,
 )
 
@@ -88,6 +90,20 @@ class DamageEvent:
 
 
 @dataclass(frozen=True)
+class AttackCue:
+    """One witnessed animation occurrence, not an attack or a target verdict."""
+    source_entity_id: int
+    source_seen_since: int
+    signal: str = "SWING"
+    # Horizontal forward-cone inference, never an attack-target statement.
+    toward_self: bool | None = None
+
+    @property
+    def observed_source(self):
+        return f"{self.source_entity_id}:{self.source_seen_since}"
+
+
+@dataclass(frozen=True)
 class NearbySubject:
     """One received current-body relative observation, not a Target or risk verdict."""
 
@@ -96,6 +112,7 @@ class NearbySubject:
     kind: str | None
     relative_position: tuple[float, float, float]
     danger_hint: bool | None
+    projectile: bool = False  # positively observed WorldBody entity category
 
     @property
     def distance(self):
@@ -158,6 +175,7 @@ def _valid_nearby_subjects(frame, body_since):
                 for x in row.relative_position)
         and row.distance <= radius + 1e-8
         and (row.danger_hint is None or type(row.danger_hint) is bool)
+        and type(row.projectile) is bool
         for row in rows
     ) and len({row.entity_id for row in rows}) == len(rows)
 
@@ -219,6 +237,13 @@ class Frame:
     # Both None on historical or unreadable observations. No movement authority.
     subject_origin: tuple[float, float, float] | None = None
     subject_scope: tuple[str, int] | None = None
+    # Physically unresolved current directions, never grants or movement promises.
+    move_intent_directions: tuple[MoveIntentDirection, ...] = ()
+    attack_cue: AttackCue | None = None
+    # Generic current Body defensive ability, not a grant or assumed effect.
+    defense_available: bool | None = None
+    # Independent linked post-operation defense observation only.
+    defense_used: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -362,6 +387,17 @@ class Perception:
             and all(isinstance(item, Speech) for item in frame.speech)
         )
         require(_valid_nearby_subjects(frame, self.body_since), "invalid scoped nearby subjects")
+        require(all(value is None or type(value) is bool
+                    for value in (frame.defense_available, frame.defense_used))
+                and (frame.defense_available is None or (
+                    frame.percepts and not frame.speech and frame.damage is None
+                    and frame.attack_cue is None and frame.body_change != "DIED"))
+                and (frame.defense_used is None or (
+                    frame.percepts and not frame.speech and frame.damage is None
+                    and frame.attack_cue is None and frame.body_change is None
+                    and isinstance(frame.native_probe, str)
+                    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}:effect_release:brace_item", frame.native_probe))),
+                "invalid current defense observation")
         # Most ordinary physical frames carry no production knowledge.
         if type(frame.production_rules) is not tuple or frame.production_rules:
             require(
@@ -375,6 +411,17 @@ class Perception:
                     and (frame.carried_stock is None or type(frame.carried_stock) is CarriedStock)
                     and frame.percepts and not frame.speech and frame.damage is None
                     and frame.body_change != "DIED", "invalid current production catalog/stock")
+        require(valid_move_intent_directions(frame.move_intent_directions)
+                and (not frame.move_intent_directions or (
+                    frame.subject_origin is not None and frame.subject_scope is not None
+                    and (frame.walk is None or (frame.walk.frontiers_checked
+                        and not ({row.control for row in frame.move_intent_directions}
+                                 & {row.control for row in frame.walk.frontiers})))
+                    and frame.percepts
+                    and not frame.speech and frame.damage is None and frame.body_change is None
+                    and State("Stationary", 1) in frame.percepts
+                    and State("NearbyReady", 1) in frame.percepts
+                )), "invalid MOVE intent directions")
         obstruction = frame.route_obstruction
         require(obstruction is None or (type(obstruction) is RouteObstruction
                 and type(obstruction.scope) is tuple and len(obstruction.scope) == 2
@@ -383,9 +430,18 @@ class Perception:
                 and all(type(v) is int for v in obstruction.cell)
                 and type(obstruction.sequence) is int and 0 <= obstruction.sequence <= frame.sequence
                 and frame.percepts and not frame.speech and frame.body_change is None and frame.damage is None
-                and obstruction.reason in {"NO_ROUTE", "FOOT_CLEARANCE", "SUPPORT", "HEAD_CLEARANCE",
+                and obstruction.reason in {"NO_ROUTE", "ROUTE_UNKNOWN", "FOOT_CLEARANCE", "SUPPORT", "HEAD_CLEARANCE",
                                            "JUMP_ALIGNMENT", "DESCENT_ALIGNMENT"}
                 and obstruction.next_walk in {"NO_LANE", "CANDIDATE", "UNKNOWN"}
+                and valid_move_intent_directions(obstruction.directions)
+                and (not obstruction.directions or (
+                    obstruction.directions == frame.move_intent_directions
+                    and obstruction.heading is None
+                    and ((obstruction.reason, obstruction.next_walk) == ("ROUTE_UNKNOWN", "UNKNOWN")
+                         if any(row.status == "UNKNOWN" for row in obstruction.directions)
+                         else (obstruction.reason, obstruction.next_walk) == ("NO_ROUTE", "NO_LANE"))
+                ))
+                and (obstruction.reason != "ROUTE_UNKNOWN" or bool(obstruction.directions))
                 and (obstruction.observed_at is None or type(obstruction.observed_at) is int
                      and 0 <= obstruction.observed_at <= frame.observed_at)
                 and (obstruction.heading is None or type(obstruction.heading) is tuple
@@ -590,6 +646,24 @@ class Perception:
             )
         if not self.body_available and frame.body_change is None:
             return False  # No life, target or message can leak across the resync gap.
+        cue = frame.attack_cue
+        if cue is not None:
+            require(
+                type(cue) is AttackCue and type(cue.source_entity_id) is int
+                and 0 <= cue.source_entity_id < 2**53 and type(cue.source_seen_since) is int
+                and max(1, self.body_since) <= cue.source_seen_since <= self.body_sequence
+                and cue.signal in ("SWING", "INCOMING_MOTION", "INCOMING_OBJECT")
+                and (cue.signal == "SWING" or cue.toward_self is True)
+                and (cue.toward_self is None or type(cue.toward_self) is bool)
+                and replace(frame, attack_cue=None) == Frame(
+                    frame.self_id, frame.session_id, frame.sequence, frame.observed_at, ())
+                and self.body_frame is not None and self.body_frame.nearby_subjects is not None
+                and any((row.entity_id, row.born_seq) == (cue.source_entity_id, cue.source_seen_since)
+                        and (cue.signal != "INCOMING_OBJECT" or row.projectile)
+                        and (cue.signal == "SWING" or self.body_frame.subject_scope is not None)
+                        for row in self.body_frame.nearby_subjects),
+                "invalid attack cue occurrence",
+            )
         damage = frame.damage
         if damage is not None:
             require(

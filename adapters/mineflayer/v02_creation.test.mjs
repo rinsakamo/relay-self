@@ -528,7 +528,7 @@ function bridgeCreation(f,command=place,provider=f.provider){
     nativeErrorVersion:0,spawned:true,pulseReady:true,closing:false,ended:false,parentGone:false,bodyAborted:false,
     freshInventory:{currentSelf:()=>true,handKnown:()=>true},step:null,corridor:null,sleep:null,homeProbe:null,
     config:{menu:false},menuEffects:new Set(),equipmentEffects:new Set(),agroEffects:new Set(),DROP_EFFECT:'drop_dirt',
-    SWIM_EFFECT:'swim_escape',LOOK_EFFECT:'look_at_observed',seenActionIds:new Set(),movePulse,
+    BRACE_EFFECT:'brace_item',defense:null,SWIM_EFFECT:'swim_escape',LOOK_EFFECT:'look_at_observed',seenActionIds:new Set(),movePulse,
     columns:{level:()=> 'minecraft:overworld',epoch:()=>epoch},sameEntity,admitWitnessedEffect,currentMobs:new Map(),
     emit:(type,row)=>{assert.equal(type,'effect_result');receipts.push(row)}}
   const run=new Function(...Object.keys(env),bridgeEntry+'\nreturn handleEffect;')(...Object.values(env))

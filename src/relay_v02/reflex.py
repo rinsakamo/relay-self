@@ -2,43 +2,37 @@
 
 import asyncio
 import logging
+import math
+from dataclasses import replace
 from uuid import uuid4
 
-from .decision import BRACE, Skill, adjacent_target, attack_skill, hostile_target
-from .observations import LIMITS, WATER_ESCAPE_STATUS
+from . import dev_trace as trace
+from .decision import BRACE, DEFENSE_BRACE, Skill, adjacent_target, attack_skill
+from .observations import WATER_ESCAPE_STATUS
 from .perception import attack_available
 from .plugins import Ref
 from .walk import retreat_gain
 
 
-def _normal_health(perception, minimum):
-    health = perception.get("BodyHealth")
-    if (
-        health.frame is not None
-        and perception.body_since <= health.frame.sequence == perception.body_sequence
-        and health.state.value is not None and health.state.value >= minimum
-    ):
-        return health
-    return None
-
-
 class Reflex:
-    def __init__(self, action, continuity, stop, *, on_terminal=None, counter_min_health=None,
-                 can_respond=None, on_response_terminal=None):
-        if counter_min_health is not None and (
-            type(counter_min_health) is not int or not 1 <= counter_min_health <= LIMITS["BodyHealth"]
-        ):
-            raise ValueError("counter-attack requires an explicit normal-health floor")
+    def __init__(self, action, continuity, stop, *, on_terminal=None,
+                 can_respond=None, on_response_terminal=None, preempt_response=None,
+                 approach_handled=None, escape_serves_response=None, response_block_reason=None):
         self._stop = stop
-        self._counter_min_health = counter_min_health
         self.action = action
         self.continuity = continuity
         self._on_terminal = on_terminal
         self._can_respond = can_respond
+        self._preempt_response = preempt_response
         self._on_response_terminal = on_response_terminal
         self._runs = {}
         self._water_attempt = None
         self._damage_seen = None
+        self._approach_scope = None
+        self._approach_spent = False
+        self._approach_handled = approach_handled
+        self._escape_serves_response = escape_serves_response
+        self._response_block_reason = response_block_reason
 
     @property
     def running(self):
@@ -51,13 +45,18 @@ class Reflex:
         # competing body write.
         return (operation in self.action.capability.operations
                 and operation not in {"THINK", "CHAT"}
-                and any(pattern in ("EVADE", "COUNTER_RESPONSE") and not task.done()
+                and any((pattern in ("EVADE", "COUNTER") or pattern == "BRACE"
+                         and callable(getattr(self.action.world, "operate_brace", None))) and not task.done()
                         for (pattern, _), task in self._runs.items()))
+
+    def block_reason(self, operation):
+        return "REFLEX_PRIORITY_RESERVED" if self.blocks(operation) else None
 
     def observe(self, observation):
         state = observation.state
         if (
             state.subject == "self" and state.value == 1
+            and not callable(getattr(self.action.world, "operate_brace", None))
             and "BRACE" in self.action.capability.operations and not self.blocks("BRACE")
         ):
             self._offer("BRACE", BRACE)
@@ -110,54 +109,71 @@ class Reflex:
         self._water_attempt = key
         self._offer("WATER_ESCAPE",Skill("MOVE","SWIM","WaterEscape",target))
 
-    def observe_damage(self, frame):
-        """Consume an accepted occurrence once, never a cached or replayed stimulus."""
-        minimum_health = self._counter_min_health
-        if minimum_health is None or frame.damage is None:
-            return
-        cap = self.action.capability
-        p = cap.perception
-        if (
-            not p.body_available or "ATTACK" not in cap.operations
-            or (frame.self_id, frame.session_id, frame.sequence) != (p.self_id, p.session_id, p.sequence)
-        ):
-            return
-        source = frame.damage.observed_source
-        if source is None or source != hostile_target(p):
-            return
-
-        # Use the accepted body meter available at the stimulus, never a
-        # damage amount or a claim that health was measured after this hit.
-        health = _normal_health(p, minimum_health)
-        if health is None or health.frame.sequence >= frame.sequence:
-            return
-        self._offer(
-            "COUNTER_ATTACK", attack_skill(source), minimum_health,
-            stimulus_sequence=frame.sequence,
-            observed_health=health.state.value,
-            health_sequence=health.frame.sequence,
-        )
-
     def observe_damage_response(self, frame):
         """Only one DIRECT response to an accepted, source-bound occurrence.
 
-        Prefer a corroborated favorable counter if still admissible; otherwise
-        one short, positively qualified land step. No speculative opponent,
-        persistent flight policy, retry, or second response to the same hit.
+        A current corroborated approach can precede a swing; a relevant
+        observed swing and then actual damage remain independent events.
+        A directional land intention is not a physical grant. Prefer the
+        existing independently corroborated counter on actual damage only.
+        No speculative target, persistent flight policy, or duplicate response.
         """
         cap, p = self.action.capability, self.action.capability.perception
         body = p.body_frame
         occurrence = frame.self_id, frame.session_id, frame.sequence
-        if (frame.damage is None or occurrence != (p.self_id, p.session_id, p.sequence)
-                or occurrence == self._damage_seen):
-            return
-        self._damage_seen = occurrence
+        event = frame.attack_cue or frame.damage
+        cue = frame.attack_cue is not None
+        signal = getattr(event, "signal", "SWING") if cue else None
+        approach = False
+        if event is None:
+            # Anticipatory response requires a Body that accepts a direction
+            # intention independently from its ordinary positive primary.
+            # Legacy exact-step adapters retain their existing cue/damage reflex.
+            if (frame is not body or not p.body_available or body.subject_scope is None
+                    or not callable(getattr(self.action.world, "operate_reflex_retreat", None))
+                    or not cap.threat_active() and not cap.danger_clear()):
+                return
+            appraisal = cap.exploration.appraisal
+            episode = (p.self_id, p.session_id, p.body_epoch, body.subject_scope)
+            if episode != self._approach_scope or appraisal.approach_rearmed(body):
+                self._approach_scope, self._approach_spent = episode, False
+            if (self._approach_spent or self.running is not None or self._stop.is_set()
+                    or any(state.subject == "self" and state.value == 1
+                           and state.type in ("BodyInWater", "BodySubmerged") for state in body.percepts)):
+                return
+            row = min(appraisal.approaching_dangers(body, fresh=True),
+                      key=lambda r: (r.distance, r.entity_id), default=None)
+            if row is None:
+                return
+            source = row.entity_id, row.born_seq
+            if callable(self._approach_handled) and self._approach_handled(source):
+                return
+            # Once per independently observed danger episode, not every frame.
+            self._approach_spent = True
+            approach = True
+            stimulus_kind = "APPROACHING_DANGER"
+        else:
+            if (occurrence != (p.self_id, p.session_id, p.sequence)
+                    or occurrence == self._damage_seen):
+                return
+            self._damage_seen = occurrence
+            source = event.source_entity_id, event.source_seen_since
+            stimulus_kind = ("ANIMATION_CUE" if signal == "SWING" else signal) if cue else "DAMAGE"
+
+        def disposition(reason):
+            # First relevant gate for a genuine occurrence; not a claim about
+            # damage amount, attack intention, or physical effect.
+            trace.emit("reflex.stimulus", sequence=frame.sequence,
+                       stimulus=stimulus_kind, reason=reason)
+
         if (self._stop.is_set() or self.running is not None or not p.body_available
                 or body is None or body.subject_scope is None or body.subject_origin is None
-                or body.sequence >= frame.sequence or body.observed_at > frame.observed_at):
+                or (not approach and body.sequence >= frame.sequence)
+                or body.observed_at > frame.observed_at):
+            disposition("REFLEX_ACTIVE" if self.running is not None else "BODY_NOT_CURRENT")
             return
-        source = frame.damage.source_entity_id, frame.damage.source_seen_since
         if None in source:
+            disposition("SOURCE_UNBOUND")
             return
         scope, epoch = body.subject_scope, p.body_epoch
 
@@ -171,10 +187,42 @@ class Reflex:
                            for state in current.percepts)):
                 # A land response never displaces the existing SWIM reflex.
                 return None
-            return next((r for r in current.nearby_subjects or ()
-                         if (r.entity_id, r.born_seq) == source), None)
+            row = next((r for r in current.nearby_subjects or ()
+                        if (r.entity_id, r.born_seq) == source), None)
+            # Recheck the cue's own source after a delayed owner handoff and
+            # the Body's actual read, not merely any still-present danger.
+            if approach and (row is None or row not in cap.exploration.appraisal.approaching_dangers(current)):
+                return None
+            cue_range = (4.5 if signal == "SWING" else
+                         (current.nearby_subjects_range or 0.) / 2)
+            if cue and (row is None or row.distance > cue_range or not any(
+                    (r.entity_id, r.born_seq) == source
+                    for r in cap.exploration.danger_subjects)):
+                return None
+            if cue and current.observed_at - frame.observed_at > 1000:
+                # A transient cue is bounded by the same observed-time
+                # freshness as its Body source pair. Never replay a past cue.
+                return None
+            if signal == "INCOMING_MOTION" and any(
+                assessment.get("closing") == "RECEDING"
+                for assessment in cap.exploration.appraisal.view(f"{source[0]}:{source[1]}")
+            ):
+                return None
+            return row
 
-        if current_source() is None:
+        observed = current_source()
+        if observed is None:
+            disposition("SOURCE_OR_DANGER_NOT_CURRENT")
+            return
+        # Swing alone cannot identify a victim. Require a current observed
+        # nearby danger and the observed horizontal facing inference. An
+        # unrelated or ambiguous swing is not an attack on this Self.
+        if cue and event.toward_self is not True:
+            disposition("SWING_NOT_CORROBORATED" if signal == "SWING" else "INCOMING_NOT_CORROBORATED")
+            return
+        if (not cue and not approach and callable(self._escape_serves_response)
+                and self._escape_serves_response(source)):
+            disposition("CURRENT_ESCAPE_GAINS_DISTANCE")
             return
         available = getattr(self.action.world, "confirmed_available", None)
 
@@ -185,8 +233,23 @@ class Reflex:
                     and callable(getattr(self.action.world, hook, None)))
 
         stimulus = dict(stimulus_sequence=frame.sequence, source_entity_id=source[0],
-                        source_seen_since=source[1], observation_sequence=body.sequence)
-        attack_target = frame.damage.observed_source
+                        source_seen_since=source[1], observation_sequence=body.sequence,
+                        stimulus_kind=stimulus_kind)
+        # A single current defense intention takes priority over movement for
+        # an observed incoming cue. The Body must corroborate current
+        # equipment/use/release, not invent a block of damage.
+        if cue and "BRACE" in cap.operations and body.defense_available is True and callable(
+                getattr(self.action.world, "operate_brace", None)):
+            def brace_current():
+                current = p.body_frame
+                return (current_source() is not None and current is not None
+                        and current.defense_available is True)
+
+            if brace_current():
+                disposition("BRACE_INTENTION")
+                self._offer("BRACE", DEFENSE_BRACE, guard=brace_current, **stimulus)
+                return  # No second response to the same occurrence, even after refusal.
+        attack_target = event.observed_source if event is not None else None
         health = p.get("BodyHealth")
 
         def counter_current():
@@ -200,39 +263,84 @@ class Reflex:
                     and now.state.value >= health.state.value
                     and cap.exploration.appraisal.reflex_counter_ready(attack_target))
 
-        if (may_operate("ATTACK", "operate_counterattack") and counter_current()):
-            self._offer("COUNTER_RESPONSE", attack_skill(attack_target, mob=True),
+        if (not cue and not approach and may_operate("ATTACK", "operate_counterattack") and counter_current()):
+            disposition("COUNTER_INTENTION")
+            self._offer("COUNTER", attack_skill(attack_target, mob=True),
                         guard=counter_current, **stimulus)
             return  # An aborted counter is not permission to issue a second response.
 
         walk = body.walk
         target = adjacent_target(p)
-        if (walk is None or walk.route_only or walk.direction_xz is None or not walk.retreat_clearance
-                or walk.origin_xz != (body.subject_origin[0], body.subject_origin[2])
-                or target is None or not may_operate("MOVE", "operate_retreat")):
-            return
-        direction = walk.direction_xz
+        native_directional = callable(getattr(self.action.world, "operate_reflex_retreat", None))
+        if native_directional:
+            if "MOVE" not in cap.operations:
+                disposition("MOVE_UNSUPPORTED")
+                return
+            x, _, z = observed.relative_position
+            length = math.hypot(x, z)
+            if length == 0:
+                disposition("DANGER_DIRECTION_UNCONFIRMED")
+                return
+            # Directional intent is distinct from a physical walking grant.
+            directions = [r.direction_xz for r in body.move_intent_directions]
+            if walk is not None and walk.direction_xz is not None:
+                directions.insert(0, walk.direction_xz)
+            valid = [d for d in directions if retreat_gain((x, z), d) is not None
+                     and cap._retreat_gain(d) is not None]
+            direction = max(valid, key=lambda d: retreat_gain((x, z), d)) if valid else (-x/length, -z/length)
+            target = target or "step:intent"
+        else:
+            if (walk is None or walk.route_only or walk.direction_xz is None or not walk.retreat_clearance
+                    or walk.origin_xz != (body.subject_origin[0], body.subject_origin[2])
+                    or target is None or not may_operate("MOVE", "operate_retreat")):
+                disposition("LEGACY_BODY_STEP_UNAVAILABLE")
+                return
+            direction = walk.direction_xz
 
-        def evade_current():
+        def evade_current(chosen_direction=None):
             row = current_source()
             if row is None:
                 return False
             x, _, z = row.relative_position
             # No horizontal bearing exactly overhead/underfoot. Don't step
             # towards the attacker or the nearest current observed danger.
-            if ((x, z) == (0, 0) or retreat_gain((x, z), direction) is None
-                    or cap._retreat_gain(direction) is None):
+            selected_direction = direction if chosen_direction is None else chosen_direction
+            if ((x, z) == (0, 0) or retreat_gain((x, z), selected_direction) is None
+                    or cap._retreat_gain(selected_direction) is None):
                 return False
             # The private probe may hide the public menu. The physical owner
             # still validates the exact selected step before and at START.
             current = p.body_frame
-            return (current.walk is None or current.walk.direction_xz == direction)
+            return native_directional or current.walk is None or current.walk.direction_xz == selected_direction
+
+        def current_step():
+            # A newer positive Body grant can replace the invitation that
+            # triggered this same one-shot response. Never refresh direction,
+            # source or scope, and never borrow an adaptive frontier grant.
+            current = p.body_frame
+            if current is None or current_source() is None:
+                return None, "SOURCE_OR_SCOPE_UNCONFIRMED"
+            if not evade_current():
+                return None, "DIRECTION_CHANGED"
+            step, origin = current.walk, current.subject_origin
+            if (step is None or origin is None or step.route_only
+                    or not step.retreat_clearance or step.direction_xz != direction
+                    or step.origin_xz != (origin[0], origin[2])):
+                return None, "SHORT_STEP_UNCONFIRMED"
+            if not may_operate("MOVE", "operate_retreat"):
+                return None, "OWNER_UNAVAILABLE"
+            target = adjacent_target(p)
+            return target, None if target is not None else "GRANT_UNCONFIRMED"
 
         if evade_current():
+            disposition("EVADE_INTENTION")
             self._offer("EVADE", Skill("MOVE", "MOVE", "StepOpen", target),
-                        guard=evade_current, observed_direction=direction, **stimulus)
+                        guard=evade_current, rebind=current_step,
+                        observed_direction=direction, **stimulus)
+        else:
+            disposition("DANGER_DIRECTION_UNCONFIRMED")
 
-    def _offer(self, pattern, skill, minimum_health=None, *, guard=None, **stimulus):
+    def _offer(self, pattern, skill, *, guard=None, rebind=None, **stimulus):
         key = (pattern, skill.target)
         existing = self._runs.get(key)
         if self._stop.is_set() or (existing is not None and not existing.done()):
@@ -240,30 +348,63 @@ class Reflex:
         p = self.action.capability.perception
         ref = Ref(p.self_id, p.session_id, str(uuid4()), str(uuid4()))
         task = asyncio.create_task(
-            self._run(pattern, skill, ref, p.body_epoch, minimum_health, stimulus, guard)
+            self._run(pattern, skill, ref, p.body_epoch, stimulus, guard, rebind)
         )
         self._runs[key] = task
 
         def forget(done):
             if self._runs.get(key) is done:
                 del self._runs[key]
-            if pattern in ("EVADE", "COUNTER_RESPONSE") and self._on_response_terminal is not None:
+            if (pattern in ("EVADE", "COUNTER") or pattern == "BRACE" and guard is not None) and self._on_response_terminal is not None:
                 self._on_response_terminal(ref, epoch)
 
         epoch = p.body_epoch
         task.add_done_callback(forget)
 
-    async def _run(self, pattern, skill, ref, epoch, minimum_health, stimulus, guard):
+    async def _run(self, pattern, skill, ref, epoch, stimulus, guard, rebind=None):
         cap = self.action.capability
         p = cap.perception
         if (
             self._stop.is_set() or not p.body_available or p.body_epoch != epoch
             or (ref.self_id, ref.session_id) != (p.self_id, p.session_id)
             or skill.operation not in cap.operations
-            or (minimum_health is not None and _normal_health(p, minimum_health) is None)
-            or (guard is not None and not guard())
+            or (guard is not None and rebind is None and not guard())
         ):
+            if rebind is not None:
+                trace.emit("reflex.move_denial", ref=ref, reason="RUN_SCOPE_UNAVAILABLE",
+                           seq=p.body_sequence)
             return
+        directional_retreat = (rebind is not None
+                               and callable(getattr(self.action.world, "operate_reflex_retreat", None)))
+        native_brace = pattern == "BRACE" and guard is not None
+        if rebind is not None or native_brace:
+            operation = skill.operation
+            denial_event = "reflex.brace_denial" if native_brace else "reflex.move_denial"
+            # The priority intent must join the old actual writer before
+            # using the shared physical resource. True HOLD is never cleared.
+            if ((directional_retreat or native_brace) and callable(self._preempt_response)
+                    and callable(self._can_respond) and not self._can_respond(operation, ref)):
+                if guard is not None and guard():
+                    await self._preempt_response(operation, ref)
+            if not callable(self._can_respond) or not self._can_respond(operation, ref):
+                gate = self._response_block_reason(operation, ref) if callable(self._response_block_reason) else None
+                trace.emit(denial_event, ref=ref, reason="OWNER_UNAVAILABLE", owner_gate=gate, seq=p.body_sequence)
+                return
+            if guard is not None and not guard():
+                trace.emit(denial_event, ref=ref, reason="SOURCE_OR_DIRECTION_CHANGED", seq=p.body_sequence)
+                return
+            if rebind is not None and not directional_retreat:
+                # Compatibility for bodies exposing only the old exact step
+                # contract. A native directional owner binds its own current
+                # grant once, on the ordinary correlated :before read.
+                target, reason = rebind()
+                if target is None:
+                    trace.emit(denial_event, ref=ref, reason=reason, seq=p.body_sequence)
+                    return
+                if target != skill.target:
+                    stimulus = dict(stimulus, offered_target=skill.target,
+                                    rebound_sequence=p.body_sequence)
+                    skill = replace(skill, target=target)
         detail = dict(
             run_id=ref.run_id,
             request_id=ref.request_id,
@@ -280,7 +421,6 @@ class Reflex:
         if stimulus:
             detail.update(
                 pattern_id=pattern, operation=skill.operation, body_epoch=epoch,
-                counter_min_health=minimum_health,
             )
         self.continuity.record(ref.session_id, "RUN_STARTED", "Reflex", detail.copy())
         outcome, reason = "UNKNOWN", "ACTION_ERROR"
@@ -291,11 +431,18 @@ class Reflex:
             # Shared Action revalidates ATTACK's exact live target/readiness;
             # any native contention, admission or WAL remains WorldBody-owned.
             result = await self.action.run(skill, ref, **(
-                {"counter_current": guard} if pattern == "COUNTER_RESPONSE" else
-                {"inspection_current": guard, "retreat": True} if guard is not None else {}))
+                {"counter_current": guard} if pattern == "COUNTER" else
+                {"brace_current": guard} if native_brace else
+                {"inspection_current": guard, "retreat": True,
+                 **({"retreat_direction": stimulus["observed_direction"]} if directional_retreat else {})}
+                if guard is not None else {}))
             outcome, reason = result.outcome, result.reason
             if result.evidence is not None:
                 detail["native_evidence"] = result.evidence
+                if directional_retreat and "bound_target" in result.evidence:
+                    detail["offered_target"] = result.evidence["offered_target"]
+                    detail["target"] = result.evidence["bound_target"]
+                    detail["rebound_sequence"] = result.evidence["binding_sequence"]
         except asyncio.CancelledError:
             reason = "CANCELLED_AFTER_DISPATCH"
         except Exception:

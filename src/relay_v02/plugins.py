@@ -74,6 +74,9 @@ class FrontierMoveReceipt(DestinationMoveReceipt):
     forward: float
     horizontal_distance: float
     pose_confirmed: bool = True  # False: raw displacement, not credited MOVE progress.
+    # Only the physical adapter's independently correlated release path can
+    # establish this when the terminal pose/effect itself is unconfirmed.
+    control_released: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,7 @@ class ObservedReceipt(Receipt):
             ("REST", "FAILED", "REST_INTERRUPTED"),
             ("EAT", "SUCCESS", "OBSERVED_CONSUMPTION"),
             ("ATTACK", "SUCCESS", "OBSERVED_HIT"),
+            ("BRACE", "SUCCESS", "OBSERVED_DEFENSE"),
             ("DIG", "SUCCESS", "OBSERVED_BLOCK_REMOVAL"),
             ("ACQUIRE", "SUCCESS", "OBSERVED_PICKUP"),
             ("SLEEP", "SUCCESS", "OBSERVED_SLEEP"),
@@ -148,9 +152,12 @@ class ObservedReceipt(Receipt):
                 and (self.stop_sequence is None or type(self.stop_sequence) is int
                      and witness < self.stop_sequence < self.sequence)
             )
-        return self.operation in ("EAT", "ATTACK", "DIG", "DROP", "LOOK", "SWIM") and self.stop_sequence is None
+        return self.operation in ("EAT", "ATTACK", "DIG", "DROP", "LOOK", "SWIM", "BRACE") and self.stop_sequence is None
 
     def corroborated(self, skill, before, after, observed=None):
+        if self.operation == "BRACE":
+            return (skill.meter == "DefenseAvailable" and before == (True, None)
+                    and after is not None and len(after) == 2 and after[1] is True)
         if self.operation == "SWIM":
             return (before is not None and after is not None and after[0] == 0 and (
                 self.target == "surface" and before[0] == before[1] == before[3] == 1

@@ -5,8 +5,11 @@ const profile = JSON.parse(readFileSync(new URL(
 ), 'utf8'))
 const armor = profile.slots.flatMap(({slot,suffix}) =>
   profile.materials.map(material=>({slot,name:material+'_'+suffix})))
-const armorCode = new Map(armor.map((item,index)=>[item.name,index+1]))
 const otherArmor = armor.length+1
+const additional = profile.additional.flatMap(({slot,items}) => items.map(name=>({slot,name})))
+const gearItems = [...armor, null, ...additional]
+const roles = [...profile.slots, ...profile.additional]
+const armorCode = new Map(gearItems.flatMap((item,index)=>item ? [[item.name,index+1]] : []))
 const HEAD = 5
 const names = ['leather_helmet', 'iron_helmet']
 export const equipmentEffects = new Set(['equip_head', 'unequip_head', 'equip_armor', 'unequip_armor'])
@@ -43,7 +46,7 @@ function kind (item, generic, registry) {
 }
 
 const slots = (window, generic, registry) => (
-  generic ? window.slots.slice(5,45) : [window.slots[HEAD], ...window.slots.slice(9, 45)]
+  generic ? window.slots.slice(5,46) : [window.slots[HEAD], ...window.slots.slice(9, 45)]
 ).map(item=>kind(item,generic,registry))
 const equal = (a, b) => a?.length === b?.length && a?.every((x, i) => x === b[i])
 
@@ -63,20 +66,20 @@ function transfer (effect, view) {
 }
 
 function armorTransfer (effect, view, target) {
-  if (!['equip_armor','unequip_armor'].includes(effect) || view.length!==40) return null
+  if (!['equip_armor','unequip_armor'].includes(effect) || view.length!==41) return null
   const carry = view.slice(4,31)
   const plans = []
-  for (const {slot,role} of profile.slots) {
+  for (const {slot,role} of roles) {
     const current = view[slot-5]
-    if (current>0 && current<=armor.length && armor[current-1].slot!==slot) return null
+    if (current>0 && gearItems[current-1] && gearItems[current-1].slot!==slot) return null
     if (effect==='equip_armor' && current===0) {
       for (const [i,item] of carry.entries()) {
-        const gear = armor[item-1]
+        const gear = gearItems[item-1]
         if (gear?.slot===slot) plans.push({item,source:i+9,dest:slot,target:`armor:${role}:${gear.name}:${i+9}`})
       }
-    } else if (effect==='unequip_armor' && armor[current-1]?.slot===slot && carry.includes(0)) {
+    } else if (effect==='unequip_armor' && gearItems[current-1]?.slot===slot && carry.includes(0)) {
       const dest=carry.indexOf(0)+9
-      plans.push({item:current,source:slot,dest,target:`armor:${role}:${armor[current-1].name}:${dest}`})
+      plans.push({item:current,source:slot,dest,target:`armor:${role}:${gearItems[current-1].name}:${dest}`})
     }
   }
   return target === undefined ? (plans.length === 1 ? plans[0] : null) : plans.find(plan=>plan.target===target) ?? null
@@ -89,6 +92,11 @@ export function nativeEquipment (bot, readback, generic = false) {
   let verified = null
   const groundedSurvival = () => bot.game?.gameMode === 'survival' && bot.entity?.onGround === true
   const currentSlots = () => slots(bot.inventory,generic,bot.registry)
+  // Pinned Mineflayer clickWindow waits 500ms after digging for *any* slot
+  // >= QUICK_BAR_START, including offhand. Refuse that deferred write rather
+  // than letting it occur after our current witness/owner has expired.
+  const immediateClick = slot => slot < bot.QUICK_BAR_START || bot.lastDigTime == null ||
+    Date.now() - bot.lastDigTime >= 500
   const index = n => generic ? n-5 : n === HEAD ? 0 : n - 8
   return {
     invalidate () {
@@ -126,7 +134,8 @@ export function nativeEquipment (bot, readback, generic = false) {
         bot.inventory === window && bot.currentWindow == null
       try {
         const full = await readback.sync(bound, currentSlots, stop.signal)
-        if (!bound() || !readback.ready() || !equal(full, before) || !equal(currentSlots(), before)) {
+        if (!bound() || !readback.ready() || !equal(full, before) || !equal(currentSlots(), before) ||
+            !immediateClick(plan.source) || !immediateClick(plan.dest)) {
           throw new Error('stale_equipment_transfer')
         }
         // Two standard player-slot clicks. No slot in the command, no swap
@@ -135,7 +144,8 @@ export function nativeEquipment (bot, readback, generic = false) {
         await bot.clickWindow(plan.source, 0, 0)
         const intermediate = before.slice()
         intermediate[index(plan.source)] = 0
-        if (!bound() || kind(window.selectedItem,generic,bot.registry) !== plan.item || !equal(currentSlots(), intermediate)) {
+        if (!bound() || kind(window.selectedItem,generic,bot.registry) !== plan.item || !equal(currentSlots(), intermediate) ||
+            !immediateClick(plan.dest)) {
           throw new Error('stale_equipment_before_deposit')
         }
         await bot.clickWindow(plan.dest, 0, 0)

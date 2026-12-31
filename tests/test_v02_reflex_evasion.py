@@ -122,6 +122,9 @@ class HazardChild(WalkChild):
         self.start_seen.set()
 
     async def send_observe(self, key, **kwargs):
+        direction = kwargs.pop("retreat_direction", None)
+        if direction is not None:
+            assert key.endswith(":before") and len(direction) == 2
         if ":after:" in key and not self.finish.is_set():
             await self.finish.wait()
         await super().send_observe(key, **kwargs)
@@ -159,11 +162,19 @@ def test_native_damage_evasion_is_one_direct_step_while_l1_waits(tmp_path, monke
             damage = enqueue(child)
             await session.perception.wait_through(damage.seq)
             if case == "active":
-                assert session.reflex.running is None
+                # Reflex has priority intent while the old writer settles.
+                # It cannot claim the physical owner before STOP/settlement.
+                assert session.reflex.running is not None
                 assert not any(r.get("pattern_id") == "EVADE" for r in events(session, "RUN_STARTED"))
+                assert child.sent == ["start"]
                 child.finish.set()
-                await until(lambda: events(session, "RUN_ENDED"))
-                assert child.sent == ["start", "stop"] and journal.ready()
+                await until(lambda: session.reflex.running is None)
+                assert child.sent[:2] == ["start", "stop"]
+                assert len([x for x in child.sent if x == "start"]) <= 2
+                if not journal.ready():
+                    # This synthetic cancellation has no independent post-STOP
+                    # release witness. HOLD is mandatory and no new START.
+                    assert world._hold and child.sent == ["start", "stop"]
                 return
             if case in ("progress", "alternatives"):
                 await asyncio.wait_for(child.start_seen.wait(), 2)
@@ -363,4 +374,198 @@ def test_only_new_damage_can_reopen_a_short_reflex_not_replay_or_health_ticks(tm
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("update", ["fresh", "opposite", "missing", "route_only", "source", "water", "held", "origin"])
+def test_reflex_rebinds_only_current_same_direction_short_grant_before_dispatch(tmp_path, update):
+    async def scenario():
+        world = DamageBody()
+        root = tmp_path / "self"
+        create(root, "慎重。", [])
+        stop, worker, session = await started(root, AlwaysDefer(), world)
+        try:
+            # Synchronous ingestion of a damage event and its next body read
+            # precedes the task scheduled by the frame callback. This does
+            # not rely on a scheduler race or manufacture a Body grant.
+            p = session.perception
+            old = world.grant
+            damage = world.hit()
+            assert p.receive(world.frames.get_nowait())
+            assert session.reflex.running is not None
+            world.grant = world.sequence + 1
+            if update == "opposite":
+                world.step = replace(world.step, direction_xz=(0., 1.))
+            elif update == "missing":
+                world.grant = None
+                world.step = None
+            elif update == "route_only":
+                world.step = replace(world.step, route_only=True, retreat_clearance=False)
+            elif update == "source":
+                world.source = replace(world.source, born_seq=2)
+            elif update == "water":
+                world.mode = "water"
+            elif update == "held":
+                world.hold = True
+            elif update == "origin":
+                world.step = replace(world.step, origin_xz=(1., 0.))
+            seq = world.publish()
+            assert p.receive(world.frames.get_nowait())
+            assert p.body_sequence == seq
+            await until(lambda: session.reflex.running is None)
+            calls = [call for call in world.calls if call[0] == "EVADE"]
+            ends = [r for r in events(session, "RUN_ENDED") if r.get("pattern_id") == "EVADE"]
+            if update == "fresh":
+                assert calls == [("EVADE", f"step:{seq}")]
+                assert len(ends) == 1
+                assert ends[0]["stimulus_sequence"] == damage.sequence
+                assert ends[0]["offered_target"] == f"step:{old}"
+                assert ends[0]["rebound_sequence"] == seq
+            else:
+                assert calls == [] and ends == []
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+    asyncio.run(scenario())
+
+
+def test_reflex_does_not_read_if_other_body_owner_admitted_after_damage(tmp_path):
+    class ReadBody(DamageBody):
+        reads = 0
+
+        async def operate_reflex_retreat(self, direction, ref, current):
+            self.reads += 1
+            raise AssertionError("read competed with admitted owner")
+
+    async def scenario():
+        world = ReadBody()
+        root = tmp_path / "self"
+        create(root, "慎重。", [])
+        stop, worker, session = await started(root, AlwaysDefer(), world)
+        try:
+            world.hit()
+            assert session.perception.receive(world.frames.get_nowait())
+            assert session.reflex.running is not None
+            # Another owner was admitted between callback and task start.
+            session.reflex._can_respond = lambda _, ref=None: False
+            await until(lambda: session.reflex.running is None)
+            assert world.reads == 0 and not world.calls
+            assert not any(r.get("pattern_id") == "EVADE" for r in events(session, "RUN_STARTED"))
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["applied", "unissued", "missing", "opposite", "route_only"])
+def test_native_post_damage_read_qualifies_only_fresh_direct_grant(tmp_path, monkeypatch, case):
+    class ReadbackHazard(HazardChild):
+        before_reads = 0
+
+        async def send_observe(self, key, **kwargs):
+            if key.endswith(":before") or key.endswith(":reflex"):
+                self.before_reads += 1
+                # The v19 real failure: first read had a positive token;
+                # a second preflight was withdrawn. No second preflight is
+                # necessary to reserve the exact current qualified witness.
+                self.fresh_source = self.seq + 1
+                self.site = offer(self.fresh_source) if self.before_reads == 1 and case != "missing" else None
+                if self.site and case == "opposite":
+                    self.site = offer(self.fresh_source, "right", -DIAGONAL, -DIAGONAL)
+                if self.site and case == "route_only":
+                    self.site = dict(self.site, walk=dict(self.site["walk"], route_only=True))
+            if kwargs.get("settled_step") is not None:
+                assert case == "applied" and kwargs["settled_step"] == self.fresh_source
+                assert key.endswith(":next") and self.journal.ready()
+                self.probes.append(key)
+                self.next_reads.append(key)
+                self.site = offer(self.seq + 1, "right", -DIAGONAL, -DIAGONAL)
+                self.emit("probe", key)
+                return
+            await super().send_observe(key, **kwargs)
+
+        async def send_set_control(self, key, **fields):
+            # Refuse positively before any physical application. The target
+            # and WAL reservation must refer to the new genuine Native offer.
+            assert case in ("applied", "unissued")
+            assert self.before_reads == 1
+            assert fields["step_seq"] == self.fresh_source
+            assert fields["witness"] == self.probes[-1]
+            assert json.loads(rows(self.journal.path)[0][2])["footing"]["source_seq"] == self.fresh_source
+            self.sent.append("start")
+            if case == "applied":
+                self.site = dict(self.site, issued=True)
+                self.ack(key, "set_control")
+                return
+            self.site = None
+            self.seq += 1
+            self.inbox.put_nowait(MineflayerEffectResult(
+                "native", self.seq, key, "set_control", "rejected",
+                "move_start_DIRECT_STANCE_CHANGED", "NOT_APPLIED",
+            ))
+
+    async def scenario():
+        root = tmp_path / "self"
+        journal = EffectJournal.create(root / "world.sqlite3", create(root, "慎重。", []))
+        child = ReadbackHazard(journal, "progress")
+        world = LiveBody(CONFIGURED, journal=journal, operations=frozenset({"MOVE"}))
+        async def launch(*_args, **_kwargs):
+            return child
+        monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+        monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
+        backend = PendingChoice(choose_move=False)
+        stop, worker, session = await started(root, backend, world)
+        try:
+            await asyncio.wait_for(backend.selecting.wait(), 2)
+            child.finish.set()
+            damage = enqueue(child)
+            await session.perception.wait_through(damage.seq)
+            await until(lambda: session.reflex.running is None)
+            assert sum(key.endswith(":before") for key in child.probes) == 1
+            assert not any(key.endswith(":reflex") for key in child.probes)
+            assert child.sent == {"applied": ["start", "stop"], "unissued": ["start"],
+                                  "missing": [], "opposite": [], "route_only": []}[case]
+            assert journal.ready() and not world._hold
+            assert len(rows(journal.path)) == int(case == "applied")
+            ended = [r for r in events(session, "RUN_ENDED") if r.get("pattern_id") == "EVADE"]
+            assert len(ended) == 1
+            if case == "applied":
+                assert ended[0]["target"] == f"step:{child.fresh_source}"
+                assert ended[0]["offered_target"] == "step:2"
+                assert ended[0]["reason"] == "OBSERVED_PROGRESS"
+            else:
+                # An attempted response is an intention, not physical START
+                # or a claimed effect. Negative controls have no settled move.
+                assert (ended[0]["reason"], ended[0]["outcome"]) == ("STALE_TARGET", None)
+        finally:
+            backend.answer.set()
+            child.finish.set()
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+    asyncio.run(scenario())
+
+
+def test_directional_reflex_emits_intent_without_old_grant(tmp_path):
+    class DirectionalBody(DamageBody):
+        async def operate_reflex_retreat(self, direction, ref, still_current):
+            assert still_current()
+            self.calls.append(("EVADE_INTENT", direction))
+            return Receipt(ref, None, "STALE_TARGET")
+
+    async def scenario():
+        world = DirectionalBody()
+        world.step = world.grant = None
+        root = tmp_path / "self"
+        create(root, "慎重。", [])
+        stop, worker, session = await started(root, AlwaysDefer(), world)
+        try:
+            await session.perception.wait_through(world.publish())
+            await session.perception.wait_through(world.hit().sequence)
+            await until(lambda: world.calls)
+            assert world.calls == [("EVADE_INTENT", (0., -1.))]
+            await until(lambda: session.reflex.running is None)
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+
     asyncio.run(scenario())

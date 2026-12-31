@@ -147,3 +147,54 @@ def test_dig_runtime_authority_and_late_independent_proof(tmp_path, monkeypatch,
             stop.set()
             await asyncio.wait_for(worker,3)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ("dig_target_changed", "dig_scope_changed"))
+@pytest.mark.parametrize("proven", (True, False))
+def test_realistic_rejected_dig_terminal_releases_only_when_exactly_certified(tmp_path, monkeypatch, reason, proven):
+    from adapters.mineflayer.python_protocol import parse_mineflayer_line
+
+    async def case():
+        root = tmp_path / "self"
+        journal = EffectJournal.create(root / "world.sqlite3", create(root, "Gather", []))
+
+        class Child(AuthorityDigChild):
+            async def send_dig_block(self, key, *, witness, cell):
+                if cell == SECOND:
+                    return await super().send_dig_block(key, witness=witness, cell=cell)
+                assert witness == self.before and cell == CELL
+                assert records(self.journal)[-1][2] == "PREPARED_UNRESOLVED"
+                self.sent.append(cell)
+                self.pending_cell = cell
+                self.seq += 1
+                raw = dict(type="effect_result", session_id="native", seq=self.seq,
+                           action_id=key, effect="dig_block", result="rejected", error=reason)
+                if proven:
+                    raw["authority_released"] = True
+                self.inbox.put_nowait(parse_mineflayer_line(json.dumps(raw), gather="dig"))
+
+        child = Child(journal, "released" if proven else "no-release")
+
+        async def launch(*_args, **_kwargs):
+            return child
+
+        monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+        body = LiveBody(child.started.config, journal=journal, operations=frozenset({"DIG"}))
+        stop, worker, s = await started(root, MockBackend(), body)
+        try:
+            await until(lambda: len(events(s, "RUN_ENDED")) >= (2 if proven else 1))
+            rows = events(s, "RUN_ENDED")
+            assert (rows[0]["outcome"], rows[0]["reason"]) == (
+                "UNKNOWN", "EFFECT_AUTHORITY_RELEASED" if proven else "HOLD")
+            assert child.read_count == 0  # A rejection is not a successful effect.
+            assert journal.ready() is proven and body._hold is not proven
+            assert child.sent == ([CELL, SECOND] if proven else [CELL])
+            if proven:
+                assert rows[1]["reason"] == "OBSERVED_BLOCK_REMOVAL"
+                with sqlite3.connect(journal.path) as db:
+                    archived = db.execute("SELECT proof_json FROM retired_operations").fetchone()
+                    assert json.loads(archived[0])["ack"]["authority_released"] is True
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, 3)
+    asyncio.run(case())

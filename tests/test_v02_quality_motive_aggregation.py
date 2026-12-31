@@ -70,10 +70,13 @@ def test_actual_context_one_physical_choice_per_independent_motive(tmp_path, hun
             assert len(offered) == 2
             assert all(r["goal_id"] == primary and tuple(r.get("motive_refs", ())) == aliases
                        for r in offered)
-            # Physical danger remains a common qualification gate on both motives.
+            # Danger is context while an independent Body grant still exists.
+            # Both motives retain their actual bindings without inventing a route.
             body.danger = 1
             await session.perception.wait_through(body.update())
-            assert not cap._frontier_offers()
+            retained = cap._frontier_offers()
+            assert retained and {c.skill.operation for c in retained} == {"MOVE", "LOOK"}
+            assert {c.goal_id for c in retained} == {primary, *aliases}
             assert not body.operations
         finally:
             stop.set()

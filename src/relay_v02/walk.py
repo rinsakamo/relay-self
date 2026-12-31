@@ -102,6 +102,57 @@ def frontier_control(target):
     return match[2] if match is not None and valid_frontier_target(target) else None
 
 
+# Intent is a scoped current observation, not a StepTarget, grant, or START ID.
+# An unsupported controller/unknown map must not imply physical impossibility.
+MOVE_INTENT_REASONS = frozenset({
+    "MODEL_UNSUPPORTED", "TERRAIN_UNKNOWN", "PLAN_NO_PROGRESS", "NO_ROUTE",
+    "ENTITY_UNKNOWN", "ENTITY_OCCUPIED", "SUPPORT", "FOOT_CLEARANCE",
+    "HEAD_CLEARANCE", "STANCE", "JUMP_CLEARANCE", "JUMP_ALIGNMENT", "DESCENT_ALIGNMENT",
+})
+_MOVE_INTENT = re.compile(r"intent:(forward|left|right|back):([0-9a-f]{64})")
+
+
+@dataclass(frozen=True)
+class MoveIntentDirection:
+    control: str
+    direction_xz: tuple[float, float]
+    status: str
+    reason: str
+    evidence_key: str
+
+    @property
+    def target(self):
+        return f"intent:{self.control}:{self.evidence_key}"
+
+    @property
+    def meaning(self):
+        """Stable observation identity, not an exact live direction vector."""
+        return self.control, self.status, self.reason, self.evidence_key
+
+
+def valid_move_intent_target(value):
+    return type(value) is str and _MOVE_INTENT.fullmatch(value) is not None
+
+
+def valid_move_intent_directions(values):
+    return (
+        type(values) is tuple and len(values) <= len(_DIRECTIONS)
+        and all(type(row) is MoveIntentDirection and type(row.control) is str
+                and row.control in _DIRECTIONS
+                and _bounded_pair(row.direction_xz, 1 + 1e-8)
+                and abs(hypot(*row.direction_xz) - 1) <= 1e-8
+                and type(row.status) is str and row.status in {"UNKNOWN", "BLOCKED"}
+                and type(row.reason) is str and row.reason in MOVE_INTENT_REASONS
+                and (row.status == "UNKNOWN" or row.reason not in {
+                    "MODEL_UNSUPPORTED", "TERRAIN_UNKNOWN", "PLAN_NO_PROGRESS", "ENTITY_UNKNOWN",
+                    "STANCE", "JUMP_ALIGNMENT", "DESCENT_ALIGNMENT",
+                })
+                and type(row.evidence_key) is str and _ROUTE_KEY.fullmatch(row.evidence_key) is not None
+                for row in values)
+        and len({row.control for row in values}) == len(values)
+    )
+
+
 @dataclass(frozen=True)
 class FrontierDirection:
     control: str

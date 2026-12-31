@@ -5,6 +5,7 @@
     {"role": "legs", "slot": 7, "suffix": "leggings"},
     {"role": "feet", "slot": 8, "suffix": "boots"}
   ],
+  "additional": [{"role": "offhand", "slot": 45, "items": ["shield"]}],
   "materials": [
     "leather", "golden", "chainmail", "iron", "diamond", "netherite"
   ]

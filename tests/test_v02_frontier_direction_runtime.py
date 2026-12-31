@@ -91,10 +91,14 @@ class IndependentDirections(FrontierWorld):
 
 
 class ChooseDirection(Trace):
+    hold_risk = False
+
     async def select(self, prompt, identifiers):
         options = json.loads(prompt)["options"]
         self.prompts.append(options)
         assert tuple(options) == identifiers
+        if self.hold_risk:
+            return identifiers[-1]
         desired = {"forward"} if len(self.prompts) == 1 else {"left", "right"}
         return next(
             (key for key, row in options.items()
@@ -127,20 +131,26 @@ def test_blocked_forward_admits_only_independent_safe_lateral_directions(tmp_pat
             assert len(model.prompts) == 1 and len(body.operations) == 1
 
             body.controls = ("forward", "left", "right")
-            # A still-open geometric route is not a safe choice in danger.
+            # An independently admitted route remains an option in danger,
+            # not a safety assertion. The L1 proxy deliberately defers it.
+            model.hold_risk = True
             body.threat = 1
             await session.perception.wait_through(body.update())
-            assert not any(c.frontier for c in cap.candidates(goal_limit=None))
+            retained = tuple(c for c in cap.candidates(goal_limit=None) if c.frontier)
+            assert retained and {c.frontier.control for c in retained} <= {"left", "right"}
+            await until(lambda: len(model.prompts) >= 2 and session.execution.cognition.phase == "IDLE")
+            assert len(body.operations) == 1
             # Unknown nearby scope: the current provider withdraws its grants.
             body.threat, body.nearby = 0, 0
             await session.perception.wait_through(body.update(step=False))
             assert not any(c.frontier for c in cap.candidates(goal_limit=None))
             assert len(body.operations) == 1
+            model.hold_risk = False
             body.nearby = 1
             await session.perception.wait_through(body.update())
             await until(lambda: len(events(session, "RUN_ENDED")) == 2)
             second = events(session, "RUN_ENDED")[1]
-            alternatives = next(rows for menu in model.prompts[1:] if (rows := frontier_rows(menu)))
+            alternatives = next(rows for menu in reversed(model.prompts[1:]) if (rows := frontier_rows(menu)))
             assert alternatives
             assert {row["exploration_move"]["direction"] for row in alternatives} <= {"left", "right"}
             assert all(row["skill"]["target"].split(":")[2] == row["exploration_move"]["direction"]

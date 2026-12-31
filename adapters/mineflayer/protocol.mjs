@@ -5,6 +5,7 @@ import { admitCreationCommand, creationEffects } from './v02_creation.mjs'
 import { DROP_EFFECT, isDropBinding } from "./v02_release.mjs"
 import { admitEquipmentCancel, admitEquipmentCommand, equipmentEffects } from './v02_equipment.mjs'
 import { LOOK_EFFECT } from './v02_look.mjs'
+import { BRACE_EFFECT } from './v02_defense.mjs'
 const SWIM_EFFECT = 'swim_escape'
 
 const CONTROLS = new Set([
@@ -29,7 +30,7 @@ const EFFECTS = new Set([
   ...menuEffects,
   ...equipmentEffects,
   ...agroEffects,
-  'dig_block', DROP_EFFECT, SWIM_EFFECT
+  'dig_block', DROP_EFFECT, SWIM_EFFECT, BRACE_EFFECT
 ])
 
 export { MAX_NEARBY_ENTITY_DISTANCE, MAX_NEARBY_ENTITIES, NEARBY_ENTITY_SOURCE_SCOPE } from './entity_spatial.mjs'
@@ -230,6 +231,23 @@ export function parseCommand (raw, mode = undefined, creation = undefined, capab
   const value = requireObject('command', raw)
   requireText('command type', value.type)
 
+  // Optional host-issued body incarnation, independent of queue decode time.
+  // Legacy local DEV commands remain accepted; v0.2 NativeChannel always
+  // stamps its correlated read/effect with the exact admitted actor.
+  if (Object.hasOwn(value, 'body_actor')) {
+    if (!['effect','observe'].includes(value.type) ||
+        (value.type==='observe' && !Object.hasOwn(value,'request_id')))
+      throw new Error('body binding requires correlated command')
+    const actor= requireObject('body_actor',value.body_actor)
+    requireExactKeys('body_actor',actor,['entity_id','spawn_seq'])
+    if (!Number.isSafeInteger(actor.entity_id) || actor.entity_id<0 ||
+        !Number.isSafeInteger(actor.spawn_seq) || actor.spawn_seq<=0)
+      throw new Error('invalid body_actor')
+    const {body_actor,...command}=value
+    return Object.freeze({...parseCommand(command,mode,creation,capabilities),
+      body_actor:Object.freeze({...body_actor})})
+  }
+
   if(value.type==='effect'&&menuEffects.has(value.effect)){
     requireExactKeys('menu command',value,['type','action_id','effect','witness','target'])
     requireProbeRequestId(value.action_id);requireProbeRequestId(value.witness)
@@ -300,6 +318,14 @@ export function parseCommand (raw, mode = undefined, creation = undefined, capab
       throw new Error('unsupported effect: ' + value.effect)
     }
 
+    if (value.effect === BRACE_EFFECT) {
+      requireExactKeys('defensive item use', value, ['type', 'action_id', 'effect', 'witness'])
+      requireProbeRequestId(value.witness)
+      requireProbeRequestId(value.action_id)
+      if (!value.witness.endsWith(':before') || value.action_id !== value.witness.slice(0,-7)+':'+BRACE_EFFECT)
+        throw new Error('unconfirmed defensive item use')
+      return Object.freeze({...value})
+    }
     if (equipmentEffects.has(value.effect)) {
       requireExactKeys('equipment command', value, ['type', 'action_id', 'effect', 'witness', ...(value.target === undefined ? [] : ['target'])])
       requireProbeRequestId(value.witness)
@@ -475,6 +501,17 @@ export function parseCommand (raw, mode = undefined, creation = undefined, capab
         }
         fields.push('destination')
         observe.destination = value.destination
+      }
+      if (Object.hasOwn(value, 'retreat_direction')) {
+        const d = value.retreat_direction
+        if (mode !== 'observed_steps' || !observe.request_id.endsWith(':before') ||
+            observe.settled_step !== undefined || observe.destination !== undefined ||
+            !Array.isArray(d) || d.length !== 2 || !d.every(Number.isFinite) ||
+            Math.abs(Math.hypot(...d) - 1) > 1e-8) {
+          throw new Error('invalid directional MOVE before observation')
+        }
+        fields.push('retreat_direction')
+        observe.retreat_direction = Object.freeze([...d])
       }
       requireExactKeys('correlated observe command', value, fields)
       return Object.freeze(observe)

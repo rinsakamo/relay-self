@@ -258,13 +258,35 @@ def test_defer_and_lost_or_danger_during_select_have_no_start_or_retry(tmp_path,
                 assert seq == p.body_sequence and p.get("Threat").state.value == 0
                 assert THREAT_GOAL in session.execution.capability.goals
             backend.requests[0].reply.set_result("C" if what == "defer" else "A")
+            if what == "damage":
+                # Another ordinary, positively granted frontier may now be
+                # considered after the selected approach was canceled. Keep
+                # the proxy explicitly at DEFER, never authorize that MOVE.
+                await until(lambda: len(backend.requests) == 2)
+                new_options = backend.prompts[1]["options"]
+                assert not any(row != "DEFER" and row["goal_id"] == APPROACH_GOAL
+                               for row in new_options.values())
+                assert any(row != "DEFER" and row["skill"]["target"].startswith("frontier:")
+                           for row in new_options.values())
+                backend.requests[1].reply.set_result(next(k for k, v in new_options.items() if v == "DEFER"))
             await until(lambda: session.execution.cognition.phase == "IDLE")
-            # Repeated accepted samples, including the same site after DEFER,
-            # do not put this subject back through the model.
+            if what == "damage":
+                # Ordinary fresh frames clear this fixture's transient damage.
+                # This is a new decision, not a replay of the canceled choice.
+                child.emit("move")
+                await session.perception.wait_through(child.seq)
+                await until(lambda: len(backend.requests) == 3)
+                after_clear = backend.prompts[2]["options"]
+                assert any(row != "DEFER" and row["goal_id"] == APPROACH_GOAL
+                           for row in after_clear.values())
+                assert not events(session, "SELECTED") and not child.sent
+                backend.requests[2].reply.set_result(next(k for k, v in after_clear.items() if v == "DEFER"))
+                await until(lambda: session.execution.cognition.phase == "IDLE")
+            # Repeated accepted samples do not cause retries.
             for _ in range(16):
                 child.emit("move")
             await session.perception.wait_through(child.seq)
-            assert len(backend.requests) == 1 and not events(session, "SELECTED")
+            assert len(backend.requests) == (3 if what == "damage" else 1) and not events(session, "SELECTED")
             assert not session.execution.capability.exploration._approached
             assert not child.sent and not rows(journal.path) and journal.ready()
         finally:
