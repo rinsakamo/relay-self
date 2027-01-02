@@ -61,7 +61,7 @@ async def wires(build, cache):
         samples = await measure_llama_profile(f, cfg)
     finally:
         await f.close()
-    assert len(samples.samples) == len(f.wires) == 20
+    assert len(samples.samples) == len(f.wires) == 22
     return f.wires
 
 
@@ -80,7 +80,9 @@ def test_exact_full_calibration_semantics_and_cache_arms():
             soul, _ = shared_talk_soul(old["messages"][0]["content"])
             assert a["messages"][0]["content"] == common_talk_system(old["messages"][0]["content"])
             assert a["messages"][1]["content"] == old["messages"][1]["content"]
-            expected = viewer_claim_calibration_input() if original["speech"]["quote"] == "わたしの名前はミナだよ。" else talk_calibration_input()
+            expected = (viewer_claim_calibration_input(recall=True) if "viewer_facts" in original else
+                        viewer_claim_calibration_input() if original["speech"]["quote"] == "わたしの名前はミナだよ。"
+                        else talk_calibration_input())
             assert context == dict(original, soul=soul) == json.loads(expected.prompt)
         else:
             assert context == original and instruction == old["messages"][0]["content"]

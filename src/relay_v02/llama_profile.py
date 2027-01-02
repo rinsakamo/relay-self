@@ -122,6 +122,38 @@ async def measure_llama_profile(backend, configuration):
         logging.getLogger(__name__).info("Viewer DREAM calibration cue output: %s", diagnostic)
     record("THINK", viewer_dream.prompt, usage)
 
+    # Exercise the two new positive authority paths. The ordinary L2
+    # call remains unchanged in count; these are boot profile probes only.
+    viewer_recall = viewer_claim_calibration_input(recall=True)
+    raw, usage = await _sample(backend.begin_reply(viewer_recall, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_reply(viewer_recall, raw)
+    if parsed is None or parsed.dialogue_claim_status == "REJECTED":
+        raise ValueError("invalid calibration viewer recall result")
+    utterance = parsed.shared_utterance
+    if utterance is not None and utterance.viewer_refs == ("viewer:1",):
+        recall_quality = "SOURCE_REFERENCED"
+    elif (parsed.talk_next == "WAIT" or
+          utterance is not None and utterance.talk_kind == "UNKNOWN_VIEWER"):
+        recall_quality = "UNQUALIFIED"
+    else:
+        # The fixture asks about one viewer's previously reported name.
+        # Unbound prose is not a valid alternative to evidence or uncertainty.
+        raise ValueError("invalid calibration viewer recall result")
+    logging.getLogger(__name__).warning("Viewer recall calibration: %s", recall_quality,
+        extra={"viewer_calibration": {"probe": 21, "quality": recall_quality}})
+    record("THINK", viewer_recall.prompt, usage)
+
+    recovery = viewer_dream_calibration_input(recover=True)
+    raw, usage = await _sample(backend.begin_dream(recovery, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
+    parsed, diagnostic = inspect_dialogue_dream(recovery, raw)
+    if parsed is None:
+        raise ValueError(f"invalid calibration viewer DREAM recovery result: {diagnostic}")
+    recovery_quality = ("SOURCE_REFERENCED" if parsed.dialogue_claim is not None
+                        and parsed.dialogue_claim.value == "ボルダリング" else "UNQUALIFIED")
+    logging.getLogger(__name__).warning("Viewer DREAM recovery calibration: %s", recovery_quality,
+        extra={"viewer_calibration": {"probe": 22, "quality": recovery_quality, **diagnostic}})
+    record("THINK", recovery.prompt, usage)
+
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
     # Only report labels actually boundary-checked by these probes. Each later
@@ -163,7 +195,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v25-viewer-dream-contract:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v26-viewer-recall-structural:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     if engine_build == SWA_FIXED_BUILD:

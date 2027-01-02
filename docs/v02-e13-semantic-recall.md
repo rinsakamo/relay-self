@@ -198,3 +198,40 @@ tag. Bounded content-free diagnostic status distinguishes invalid JSON,
 claim/source/cue rejection, a valid no-op and a nonempty cue result. Actual
 retrieval improvement requires separately observing nonempty accepted cues and
 answering the same questions before/after ordinary DREAM.
+
+### Scoped viewer-memory evidence use (v26)
+
+A stored viewer report is not a Self experience and is not a proof of current
+fact. TALK presents same-viewer report projections with request-local
+`viewer:N` aliases. The existing `say.kind` separates VIEWER_RECALL (exact
+bound HEARD report references) and UNKNOWN_VIEWER (uncertain viewer memory)
+from PAST_SELF/UNKNOWN_PAST and ordinary OPEN. A selected viewer recall must
+contain each selected report's literal value in the completed speech. No
+fixed answer is rendered: natural model speech is still the only speech sent.
+This checks evidence binding and literal use, not arbitrary prose truth or
+speaker attribution. OPEN remains available for unrelated conversation.
+
+For new viewer claims, the model selects a source-provided complete bounded
+declarative sentence (with or without its terminal punctuation); the value
+must occur verbatim in it. Question-only sources offer no claim shape. No
+language-specific name, hobby, or phrase detector is used. DREAM's missing
+claim review uses the same exact-source choices and may reuse the same
+viewer/route/account's prior attribute keys on correction; prior values and
+foreign actor records are omitted.
+
+A settled malformed DREAM response does not mark that source reviewed and
+does not alter the raw source, claim or cues. An in-session bounded candidate
+rotation moves that source behind other pending sources; after the other
+sources had an opportunity, the original is eligible again. Cancellation,
+pre-dispatch rejection, and timeouts do not create a false attempted-review
+marker. There is no fixed wait timer or extra LLM call.
+
+Profile v26 measures 22 boot probes. #1–18 and #20 retain their exact v25
+payloads; #19 uses the exact source-choice contract, #21 exercises a
+grounded viewer recall, #22 exercises an omitted claim's DREAM recovery.
+
+The v26 structural profile accepts a valid explicit viewer uncertainty/WAIT
+or a valid no-op DREAM as a measured call, but logs its semantic qualification
+as UNQUALIFIED. Invalid source bindings/claims still fail the profile. An
+actual recall/recovery positive is evaluated separately; success of boot
+measurements cannot establish conversation quality.

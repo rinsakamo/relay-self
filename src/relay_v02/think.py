@@ -19,7 +19,13 @@ from .chat import (
     recent_note,
     valid_text,
 )
-from .dialogue_memory import DialogueClaim, DialogueFact, DreamDialogue, reported_sentence
+from .dialogue_memory import (
+    DialogueClaim,
+    DialogueFact,
+    DreamDialogue,
+    declarative_quotes,
+    viewer_fact_views,
+)
 from .failure_review import FailureEvidence
 from .goal_conditions import CONDITION_TYPES, TalkDeliveryCondition, valid_condition_scope
 from .imagine import IMAGINE_MAX_HYPOTHESES, IdleLandmark
@@ -172,8 +178,7 @@ class ReplyInput:
                         talk_perspective(talk, self.binding.speech.speaker)))
                     or (self.recent_dialogue and data["recent_dialogue"] != [
                         row.recent_view() if talk is not None else row.view() for row in self.recent_dialogue])
-                    or (self.viewer_facts and data["viewer_facts"] != [
-                        row.recent_view() if talk is not None else row.view() for row in self.viewer_facts])
+                    or (self.viewer_facts and data["viewer_facts"] != (viewer_fact_views(self.viewer_facts) if talk is not None else [row.view() for row in self.viewer_facts]))
                     or (self.dialogue_quote is not None and data["dialogue_evidence"] != self.dialogue_quote.view())
                     or (self.chat_expressions and data["available_expressions"] != list(self.chat_expressions))
                     or (self.shared_relationship is not None and (
@@ -696,7 +701,8 @@ def parse_reply(source, raw):
         utterance = parse_shared_utterance(
             main, source.shared_observations, handles=handles, expressions=source.chat_expressions,
             autonomous=isinstance(source.binding.speech, SpeakingOpportunity),
-            talk=source.binding.talk is not None,
+            talk=source.binding.talk is not None, viewer_facts=source.viewer_facts,
+            viewer_read=source.dialogue_read_enabled,
         )
         if (utterance is not None and source.binding.talk is None
                 and source.dialogue_claim_enabled and len(utterance.model_speech) > 96):
@@ -711,7 +717,8 @@ def parse_reply(source, raw):
                 if not isinstance(proposed, dict) or set(proposed) != {"attribute", "value", "quote"}:
                     raise ValueError("invalid claim shape")
                 claim = DialogueClaim(**proposed)
-                if claim.validate(source.binding.speech) is False:
+                if (claim.validate(source.binding.speech) is False
+                        or source.binding.talk is not None and claim.quote not in declarative_quotes(source.binding.speech.text)):
                     raise ValueError("claim not grounded")
                 claim_status = "PROPOSED"
             except (TypeError, ValueError):
@@ -1092,7 +1099,7 @@ def inspect_dialogue_dream(source, raw):
             claim = DialogueClaim(**raw_claim)
         except (ValueError, TypeError):
             return reject("INVALID_CLAIM_VALUE")
-        if not reported_sentence(source.dialogue_ref.text, claim.quote):
+        if claim.quote not in declarative_quotes(source.dialogue_ref.text):
             return reject("CLAIM_NOT_SOURCE_BOUND")
     cues = tuple(main["cues"])
     if cues and source.dialogue_ref.claim is None and claim is None:

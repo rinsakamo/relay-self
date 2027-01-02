@@ -39,7 +39,7 @@ _ORDER = {
 # Keep the exact typed values and all provenance. Put who/when/what was observed
 # (or whose quote was heard) before incidental search/relationship metadata.
 _REPLY_ROW_ORDER = {
-    "viewer_facts": ("subject", "source", "attribute", "value", "corrected", "epistemic_status",
+    "viewer_facts": ("subject", "source", "attribute", "value", "ref", "corrected", "epistemic_status",
                      "interpretation", "freshness", "confidence", "accepted_at"),
     "recent_dialogue": ("speaker", "source", "temporal_scope", "world_scope", "topic",
                         "accepted_at", "talk_body_epoch", "heard_meaning", "reply", "meaning_status"),

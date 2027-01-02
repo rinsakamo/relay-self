@@ -1,3 +1,4 @@
+import { previewLifecycle } from './preview/local_viewer.mjs'
 import { clientLanguages, publicDisplayNames } from './v02_display_names.mjs'
 import { prepareMicrosoft, silenceMicrosoftDiagnostics, microsoftDiagnostic, MICROSOFT_BODY_UNVERIFIED } from './v02_microsoft_auth.mjs'
 import { bodyFence, controlsReleased, terminalAuthorityEffects } from './v02_body_fence.mjs'
@@ -336,6 +337,7 @@ if(config.auth==='microsoft'){
   }
 }
 const bot = mineflayer.createBot(options)
+const preview = previewLifecycle(bot, config)
 const columns = loadedLifeColumns(bot)
 const playerWindow = config.creation || config.equipment || config.release || config.agro
   ? checkedPlayerWindow(bot) : null
@@ -389,6 +391,7 @@ function abortUnsafeBody(cleared){
   fence.abortIfUnsafe(cleared,()=>{
     bodyAborted=true
     pulseReady=spawned=false
+    preview.retire()
     // Pinned client.end closes the serializer synchronously; don't let
     // old asynchronous helpers produce a mutation or receipt on a new body.
     bot.end('RelaySelf old body authority unconfirmed')
@@ -416,6 +419,7 @@ const freshInventory = attachRestoreInventoryGate(bot, returning => {
     fence.invalidate()
     spawned=pulseReady=false
     bodyAborted=true
+    preview.close()
     clearBodyControls()
     emitAdapterError(new Error(MICROSOFT_BODY_UNVERIFIED))
     bot.end(MICROSOFT_BODY_UNVERIFIED)
@@ -439,11 +443,16 @@ const freshInventory = attachRestoreInventoryGate(bot, returning => {
     // Old controller still has authority or cannot be proved released.
     fence.invalidate()
     pulseReady=false
+    preview.retire()
     emitAdapterError(new Error('old_move_controller_unreleased'))
     return
   }
   if (bed) lastLifeTick = null
-  emitObservation('spawn',undefined,undefined,false,undefined,undefined,retiredBody)
+  // Only a successfully published, admitted Native spawn opens a passive
+  // preview. The renderer cannot make an unverified body current.
+  if (emitObservation('spawn',undefined,undefined,false,undefined,undefined,retiredBody) !== undefined) {
+    preview.spawn()
+  }
 }, () => {
   if (spawned && pulseReady) emitObservation('inventory')
 }, actorLost, config.version === '1.21.8' ? () => seq : null, () => {
@@ -578,7 +587,7 @@ function actorLost () {
   fence.invalidate()
   release?.invalidate()
   menu?.invalidate()
-  if (!spawned) return
+  if (!spawned) { preview.retire(); return }
   gather?.cancel()
   step?.close()
   sleep?.clear()
@@ -590,6 +599,7 @@ function actorLost () {
   chat.reset()
   const cleared=clearBodyControls()
   abortUnsafeBody(cleared)
+  preview.retire()
   emitAdapterError(new Error('current_body_replaced'))
 }
 
@@ -650,6 +660,7 @@ bot.on('death', () => {
   fence.death(actor,deathSeq,cleared)
   spawned = false
   abortUnsafeBody(cleared)
+  preview.retire()
 })
 
 bot.on('respawn', () => {
@@ -669,6 +680,7 @@ bot.on('respawn', () => {
   abortUnsafeBody(cleared)
   // A lifecycle marker is not a body grant, even for legacy untimed commands.
   spawned = false
+  preview.retire()
 })
 
 bot.on('error', (error) => {
@@ -691,6 +703,7 @@ bot.on('end', (reason) => {
   pulseReady = false
   movePulse.stop()
   spawned = false
+  preview.close()
   const endedReason = config.auth==='microsoft' && !['Server closed','Server shutting down'].includes(reason)
     ? (closing?'RelaySelf adapter shutdown':'authenticated connection ended') : String(reason || 'connection ended')
   emit('connection_end', { reason: endedReason })
@@ -1074,6 +1087,7 @@ async function handleEffect (command) {
 function handleShutdown () {
   // Latch before any callback can resume; no in-flight command retains authority.
   closing = true
+  preview.close()
   microsoft?.stop()
   fence.invalidate()
   pulseReady = false
@@ -1092,7 +1106,7 @@ function handleShutdown () {
   } finally {
     // Pinned protocol end synchronously closes the outbound serializer. A
     // multi-click plugin already in flight cannot emit a follow-up write.
-    bot.end('RelaySelf adapter shutdown')
+    try { bot.end('RelaySelf adapter shutdown') } finally { preview.close() }
   }
 }
 
@@ -1176,6 +1190,7 @@ const lostParent = onParentLoss(bot, movePulse, () => {
   chat.reset()
   pulseReady = false
   witness = null
+  preview.close()
   process.exitCode = 3
 })
 function disconnectParent () {

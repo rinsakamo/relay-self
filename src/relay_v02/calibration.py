@@ -638,18 +638,23 @@ def dream_cue_calibration_input():
     return request
 
 
-def viewer_claim_calibration_input():
+def viewer_claim_calibration_input(*, recall=False):
     """A synthetic accepted self-report on the actual minimum TALK path."""
+    from .dialogue_memory import DialogueFact
     from .disclosure import SharedContext
     from .talk import Audience, TalkTarget, Topic
 
     p = Perception(_id(910), _id(911))
-    cap = Capability(p, SimpleNamespace())
+    report = DialogueFact("synthetic", "viewer", "名前", "ミナ", 1, "FRESH", True,
+                          "訂正後の名前はミナ。", "2026-12-01T00:00:00.000000+00:00")
+    memory = SimpleNamespace(dialogue_facts=lambda *_a, **_k: (report,)) if recall else SimpleNamespace()
+    cap = Capability(p, memory)
     cap.operations = frozenset({"CHAT"})
     soul = Soul("わたしは試験用のSelf。視聴者の情報と自分の情報を区別する。")
     state = SimpleNamespace(self_id=p.self_id, soul=soul, continuity=Continuity(),
                             understanding=Understanding.initial(()))
-    speech = Speech(1, "わたしの名前はミナだよ。", "viewer", "synthetic")
+    speech = Speech(1, "前に教えたわたしの名前、覚えている？" if recall else "わたしの名前はミナだよ。",
+                    "viewer", "synthetic")
     p.receive(Frame(p.self_id, p.session_id, 1, 1700000000000,
                     (State("InterfaceReady", 1),), (speech,)))
     state.continuity.record(p.session_id, "SPEECH_CONTACT_OBSERVED", "Perception",
@@ -662,19 +667,19 @@ def viewer_claim_calibration_input():
                                                            relationship_scope=speech.route))
     request = context.compile_reply(binding, Ref(p.self_id, p.session_id, _id(912), _id(913)),
                                     4096, minimum=True, talk_remaining=1)
-    if request is None or not request.dialogue_claim_enabled:
+    if request is None or not request.dialogue_claim_enabled or recall and request.viewer_facts != (report,):
         raise ValueError("ordinary TALK viewer source calibration unavailable")
     return request
 
 
-def viewer_dream_calibration_input():
+def viewer_dream_calibration_input(*, recover=False):
     """Measure the actual isolated DREAM viewer/source protocol."""
     from .decision import Candidate, Goal, Skill
     from .dialogue_memory import DialogueClaim, DreamDialogue
 
     self_id, session = _id(920), _id(921)
     report = DialogueClaim("趣味", "ボルダリング", "わたしの趣味はボルダリングだよ。")
-    dialogue = DreamDialogue(f"{_id(922)}:{_id(923)}", session, "a"*64, report.quote, report)
+    dialogue = DreamDialogue(f"{_id(922)}:{_id(923)}", session, "a"*64, report.quote, None if recover else report)
     owner = SimpleNamespace(self_id=self_id, session_id=session, body_epoch=1, body_sequence=5)
     state = SimpleNamespace(generation=2, understanding=_notes(()),
                             soul=Soul("わたしは視聴者の情報と自分の情報を区別する。"))

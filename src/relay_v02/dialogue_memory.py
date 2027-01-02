@@ -51,6 +51,31 @@ def reported_sentence(text, quote):
     return False
 
 
+def declarative_quotes(text):
+    """Exact source-derived bounded sentence choices, not generated prose.
+
+    Keep the terminal punctuation as one option and the same complete
+    sentence without it as another. Interrogative spans are never offered.
+    This is a mechanical form check, not semantic self-report recognition.
+    """
+    if not isinstance(text, str):
+        return ()
+    choices = []
+    for match in finditer(r"[^。.!?！？]+[。.!?！？]*", text):
+        sentence = match.group().strip()
+        if any(ch in sentence for ch in "?？"):
+            continue
+        for quote in (sentence, sentence.rstrip("。.!！")):
+            if _clean(quote, DIALOGUE_QUOTE_CHARS) and quote not in choices:
+                choices.append(quote)
+    return tuple(choices)
+
+
+def viewer_fact_views(facts):
+    """Only bounded same-viewer facts, with request-local aliases, never raw IDs."""
+    return [dict(row.recent_view(), ref=f"viewer:{i}") for i, row in enumerate(facts, 1)]
+
+
 def _clean(value, maximum):
     return type(value) is str and 1 <= len(value) <= maximum and value == value.strip() and value.isprintable()
 
@@ -159,8 +184,13 @@ class DreamDialogue:
     digest: str
     text: str
     claim: DialogueClaim | None = None
+    prior_attributes: tuple[str, ...] = ()
 
     def __post_init__(self):
+        if (type(self.prior_attributes) is not tuple or len(self.prior_attributes) > MAX_DIALOGUE_FACTS
+                or not all(_clean(key, DIALOGUE_ATTRIBUTE_CHARS) for key in self.prior_attributes)
+                or len(set(self.prior_attributes)) != len(self.prior_attributes)):
+            raise ValueError("invalid prior viewer attribute hints")
         if (not self.record_id or not self.review_session or len(self.digest) != 64
                 or not valid_text(self.text) or self.claim is not None and
                 (type(self.claim) is not DialogueClaim or not reported_sentence(self.text, self.claim.quote))):
@@ -172,6 +202,10 @@ class DreamDialogue:
         if self.claim is not None:
             result["existing_report"] = dict(attribute=self.claim.attribute, value=self.claim.value,
                                              quote=self.claim.quote, interpretation="UNVERIFIED")
+        elif self.prior_attributes:
+            # Only same-viewer earlier property keys. No historical values,
+            # source IDs, other actor information or additional authority.
+            result["prior_attribute_keys"] = list(self.prior_attributes)
         return result
 
 

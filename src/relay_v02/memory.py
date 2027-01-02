@@ -31,6 +31,7 @@ from .classification_profiles import (
 )
 from .creation import corroborates_creation, placement_product
 from .dialogue_memory import (
+    DIALOGUE_ATTRIBUTE_CHARS,
     DIALOGUE_KIND,
     DIALOGUE_SOURCE,
     DIALOGUE_WHERE,
@@ -40,9 +41,9 @@ from .dialogue_memory import (
     DialogueClaim,
     DreamDialogue,
     canonical_dialogue_time,
+    declarative_quotes,
     dialogue_digest,
     project_dialogue_fact,
-    reported_sentence,
 )
 from .disclosure import MAX_SHARED_EXPERIENCES, SharedContext
 from .display_names import DisplayName, valid_display_names
@@ -617,6 +618,9 @@ class Memory:
         self._semantic_pending = set()
         self._judgement_cache = OrderedDict()
         self._dialogue_sources = OrderedDict()
+        # Per-process rotation after proven malformed terminal reviews; no
+        # durable rejection/claim or fabricated forgetting is recorded.
+        self._dialogue_dream_failed = OrderedDict()
         self._display_seen = OrderedDict()
         self.queue = asyncio.Queue(maxsize=64)
         self.dropped = 0
@@ -1169,7 +1173,8 @@ class Memory:
     def register_dialogue_claim(self, binding, claim, event, *, disclosure):
         """Register a model-selected lexical self-report only from actual accepted speech."""
         key = self._dialogue_scope(binding, disclosure)
-        if key is None or type(claim) is not DialogueClaim or not claim.validate(binding.speech):
+        if (key is None or type(claim) is not DialogueClaim or not claim.validate(binding.speech)
+                or binding.talk is not None and claim.quote not in declarative_quotes(binding.speech.text)):
             return False
         session, sequence, actor, route, generation = key
         accepted = self._dialogue_sources.get(key)
@@ -1255,7 +1260,24 @@ class Memory:
                         source.get("relationship_actor")):
                     return None
                 claim = DialogueClaim(*(claim_payload[k] for k in ("attribute", "value", "quote")))
-            row = DreamDialogue(record_id, session_id, dialogue_digest([event, claim_payload]), source["text"], claim)
+            prior_attributes = ()
+            if claim is None:
+                # Same original actor/route/account scope and actual source
+                # time, not time of DREAM. Reuse property keys on correction.
+                prior = self._db.execute(
+                    "SELECT json_extract(payload,'$.attribute') AS attribute FROM records WHERE " + DIALOGUE_WHERE +
+                    " AND json_extract(payload,'$.self_id')=? AND target_type=? AND json_extract(payload,'$.actor')=?"
+                    " AND json_extract(payload,'$.route')=? AND json_extract(payload,'$.verified_account') IS ?"
+                    " AND json_extract(payload,'$.accepted_at')<=?"
+                    " AND (json_extract(payload,'$.session_id')<>? OR json_extract(payload,'$.sequence')<?)"
+                    " GROUP BY attribute ORDER BY MAX(json_extract(payload,'$.accepted_at')) DESC, attribute LIMIT ?",
+                    (self._self_id, source["target"], source["target"], source["route"], source.get("relationship_actor"), at,
+                     event["session_id"], event["sequence"], MAX_DIALOGUE_FACTS)).fetchall()
+                prior_attributes = tuple(row[0] for row in prior if isinstance(row[0], str)
+                                         and 1 <= len(row[0]) <= DIALOGUE_ATTRIBUTE_CHARS
+                                         and row[0].isprintable() and row[0] == row[0].strip())
+            row = DreamDialogue(record_id, session_id, dialogue_digest([event, claim_payload]), source["text"],
+                                claim, prior_attributes)
             return row, event, ident
         except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
             return None
@@ -1266,26 +1288,53 @@ class Memory:
         with self._lock:
             if not self._prepare_dream_review(session_id, generation):
                 return ()
-            # Oldest pending source first; one bounded dedicated review avoids
-            # exposing another person's words or private facts in general Understanding.
-            rows = self._db.execute(
-                "SELECT id,payload FROM records WHERE " + _RELATIONSHIP_WHERE +
-                " AND json_type(payload,'$.payload.text')='text' AND length(json_extract(payload,'$.payload.text'))>0"
-                " AND NOT EXISTS (SELECT 1 FROM dialogue_dream_review WHERE evidence=records.id)"
-                " ORDER BY json_extract(payload,'$.accepted_at'),json_extract(payload,'$.sequence'),id LIMIT 8"
-            ).fetchall()
-            for record_id, raw in rows:
-                result = self._dialogue_dream_projection(record_id, raw, session_id)
-                if result is not None:
-                    return (result[0],)
+            # Try other pending originals before a malformed terminal's
+            # source again. Once all have had an opportunity, start a new
+            # cycle. Raw evidence and its review eligibility remain intact.
+            def pending(exclude):
+                filter_sql = (" AND id NOT IN (" + ",".join("?" for _ in exclude) + ")") if exclude else ""
+                return self._db.execute(
+                    "SELECT id,payload FROM records WHERE " + _RELATIONSHIP_WHERE +
+                    " AND json_type(payload,'$.payload.text')='text' AND length(json_extract(payload,'$.payload.text'))>0"
+                    " AND NOT EXISTS (SELECT 1 FROM dialogue_dream_review WHERE evidence=records.id)" +
+                    filter_sql + " ORDER BY json_extract(payload,'$.accepted_at'),json_extract(payload,'$.sequence'),id LIMIT 8",
+                    tuple(exclude)).fetchall()
+
+            for excluding in (tuple(self._dialogue_dream_failed), ()):
+                for record_id, raw in pending(excluding):
+                    result = self._dialogue_dream_projection(record_id, raw, session_id)
+                    if result is not None:
+                        if not excluding:
+                            self._dialogue_dream_failed.clear()
+                        return (result[0],)
+                if not excluding:
+                    break
         return ()
+
+    def defer_invalid_dream_dialogue(self, expected):
+        """Rotate an exact original only after its submitted terminal failed parsing."""
+        if type(expected) is not DreamDialogue:
+            return False
+        with self._lock:
+            if expected.review_session != self._dream_session:
+                return False
+            original = self._db.execute("SELECT payload FROM records WHERE id=? AND " + _RELATIONSHIP_WHERE,
+                                        (expected.record_id,)).fetchone()
+            actual = self._dialogue_dream_projection(expected.record_id, original[0], expected.review_session) if original else None
+            if actual is None or actual[0] != expected:
+                return False
+            self._dialogue_dream_failed[expected.record_id] = expected.digest
+            self._dialogue_dream_failed.move_to_end(expected.record_id)
+            while len(self._dialogue_dream_failed) > MAX_DIALOGUE_SOURCE_HISTORY:
+                self._dialogue_dream_failed.popitem(last=False)
+        return True
 
     def review_dream_dialogue(self, expected, session_id, generation, *, claim=None, cues=()):
         """Bind tags and optionally a missed HEARD claim to exactly one original."""
         if (not self._valid_dream_session(session_id, generation)
                 or type(expected) is not DreamDialogue or expected.review_session != session_id
                 or claim is not None and (type(claim) is not DialogueClaim or expected.claim is not None
-                    or not reported_sentence(expected.text, claim.quote))
+                    or claim.quote not in declarative_quotes(expected.text))
                 or type(cues) is not tuple
                 or cues and ((claim is None and expected.claim is None)
                     or not validate_cues(((expected.record_id, cues),), {expected.record_id}))):
@@ -1327,6 +1376,7 @@ class Memory:
                 return False
             finally:
                 self._db.execute("RELEASE dialogue_review")
+            self._dialogue_dream_failed.pop(expected.record_id, None)
         return True
 
     def dialogue_facts(self, binding, *, disclosure, limit=MAX_DIALOGUE_FACTS):

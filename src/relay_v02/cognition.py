@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from uuid import uuid4
@@ -553,6 +554,17 @@ class Cognition:
                     result = parse(request, raw)
                     if view["status"] == "INFERENCE":
                         view["status"] = "VALID" if result is not None else "INVALID"
+                        if result is None and raw and profile == "DREAM" and request.dialogue_ref is not None:
+                            # The backend settled a malformed result, unlike
+                            # timeout/cancellation/pre-dispatch rejection.
+                            # Keep the exact original pending but let another
+                            # source use a later real REST/SLEEP opening.
+                            defer = getattr(self.context.capability.memory, "defer_invalid_dream_dialogue", None)
+                            if callable(defer):
+                                try:
+                                    defer(request.dialogue_ref)
+                                except (sqlite3.Error, ValueError):
+                                    logging.warning("Viewer DREAM rotation unavailable")
                     if result is not None:
                         if isinstance(result, ReplyResult) and result.shared_utterance is not None:
                             # Operator-side inspection only. This proposal is

@@ -2617,6 +2617,8 @@ class Execution:
             run.detail["reply_epistemic"] = reply.reply_epistemic
             run.detail["reply_observation_count"] = len(reply.observation_refs)
             run.detail["reply_purpose"] = reply.reply_purpose
+            if reply.shared_utterance is not None and reply.shared_utterance.viewer_refs:
+                run.detail["reply_viewer_ref_count"] = len(reply.shared_utterance.viewer_refs)
         if reply.delta_status != "PROPOSED":
             return
         ref = run.ref

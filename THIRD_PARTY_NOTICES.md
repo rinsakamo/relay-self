@@ -46,3 +46,22 @@ The optional local embedding adapter supports hotchpotch's
 (MIT; the separately obtained pinned model assets are not redistributed).
 OpenVINO and Hugging Face Tokenizers are optional separately installed
 runtime dependencies. No third-party TrailMem source was copied.
+
+## Optional local Minecraft preview
+
+[Prismarine Viewer 1.33.0](https://github.com/PrismarineJS/prismarine-viewer/tree/1.33.0)
+is an optional separately installed dependency (MIT, Copyright (c) 2020
+PrismarineJS; its notice is the same MIT notice reproduced above). Its
+pinned npm runtime dependency tree is recorded in
+`adapters/mineflayer/preview/package-lock.json`. Each dependency retains
+its own applicable license and notices in the installed package; inclusion
+in this lockfile is not a relicensing.
+
+The preview source does not vendor the viewer bundle, its `node_modules`
+or the Minecraft asset files. The installed renderer uses its own
+Minecraft-compatible models/textures; code licenses do not confer rights
+to Mojang/Microsoft game assets. See the
+[Minecraft EULA](https://www.minecraft.net/en-us/eula) and
+[Minecraft Usage Guidelines](https://www.minecraft.net/en-us/usage-guidelines)
+before redistributing assets or broadcasting gameplay. The local preview
+does not itself publish or enable a public stream.

@@ -37,6 +37,7 @@ from .chat import (
     recent_dialogue,
 )
 from .creation import CREATE_GOALS, RECIPES, creation_targets, placement_product, recipe_product
+from .dialogue_memory import viewer_fact_views
 from .disclosure import SharedContext, grant_digest
 from .dream_experience import related_outcome_pair
 from .experience_confidence import OBSERVED_HALF_LIFE_MS, decayed_weight
@@ -2629,11 +2630,11 @@ class Context:
             if read_enabled and callable(retrieve) and (not minimum or binding.talk is not None):
                 for fact in retrieve(binding, disclosure=grant, limit=1 if minimum else 4):
                     facts.append(fact)
-                    data["viewer_facts"] = [item.recent_view() if binding.talk is not None else item.view() for item in facts]
+                    data["viewer_facts"] = (viewer_fact_views(facts) if binding.talk is not None else [item.view() for item in facts])
                     if len(render()) > max_chars:
                         facts.pop()
                         if facts:
-                            data["viewer_facts"] = [item.recent_view() if binding.talk is not None else item.view() for item in facts]
+                            data["viewer_facts"] = (viewer_fact_views(facts) if binding.talk is not None else [item.view() for item in facts])
                         else:
                             data.pop("viewer_facts")
                         break
