@@ -14,6 +14,7 @@ from threading import Lock
 from unicodedata import normalize
 
 from .experience_confidence import decayed_weight
+from .shared_reply import _ACTION_WORDS
 
 MODEL_REVISION = "c721113d59a1d91b447450324f51c4b3332c924a"
 MODEL_FILES = {
@@ -82,13 +83,42 @@ class BekkoCPU:
             return np.asarray(vectors, dtype="<f4")
 
 
+def candidate_type_text(row):
+    """A constant-size facet of the existing typed provenance.
+
+    A query may ask broadly for a source category (e.g. what was learned
+    from guides) rather than name a record subject. The long document's
+    concrete subject can dilute that request; one cached type vector per
+    category retains the meaning without inventing a keyword dictionary.
+    """
+    if row.kind == "EXPERIENCE":
+        return "自分が実際に行った過去の行動、体験。"
+    if row.kind == "KNOWLEDGE":
+        return "手引きから学んだ知識、説明書、教わったこと。"
+    return ""
+
+
 def candidate_text(row):
     """Only fields from an independently granted, typed projection.
 
     No hidden identifier, world detail, actor name, raw event or private
     alias is pulled from another record to enrich a sentence.
     """
+    # Encode the existing typed *meaning* along with literal subjects. These
+    # are type descriptions, not query aliases or evidence of a new event.
+    # The source and optional world/time fields are already in this exact
+    # granted projection; never fetch them from an unshared record.
     components = []
+    if row.kind == "EXPERIENCE":
+        components.extend(("自分が実際に行った過去の行動・体験", "my firsthand past experience"))
+        if row.skill in _ACTION_WORDS:
+            components.extend(_ACTION_WORDS[row.skill])
+    elif row.kind == "KNOWLEDGE":
+        components.extend(("教わった知識・手引き・説明", "knowledge learned from guidance"))
+        components.extend((row.projection.get("source"), row.projection.get("condition"),
+                           row.projection.get("domain")))
+    if row.projection.get("observed_level") is not None:
+        components.append(row.projection["observed_level"])
     for key in row.subjects:
         if key:
             components.append(key.replace("_", " "))
@@ -194,6 +224,16 @@ def _hint(row, basis):
     return replace(row, projection={**row.projection, "retrieval_basis": basis})
 
 
+def type_supported_score(content, category):
+    # Both signals must qualify: the existing weaker content threshold and
+    # a positive type match. Never rerank already qualified record content
+    # or allow type similarity alone to manufacture an unrelated match.
+    content, category = float(content), float(category)
+    if ASSOCIATION_MIN_SIMILARITY <= content < MIN_SIMILARITY <= category:
+        return min(category, content + SIMILARITY_WINDOW)
+    return content
+
+
 def select_semantic(rows, scores, strengths, *, limit=2):
     """One directly related seed, at most one one-hop relation or further
     high-scoring candidate. A semantic hit is explicitly not identity proof.
@@ -280,7 +320,8 @@ class SemanticRecallIndex:
         return matrix / norms
 
     def prepare(self, rows):
-        texts = tuple(dict.fromkeys(candidate_text(row) for row in rows))
+        texts = tuple(dict.fromkeys(text for row in rows
+                                    for text in (candidate_text(row), candidate_type_text(row)) if text))
         found = self._get(texts)
         pending = [text for text in texts if text and self._digest(text) not in found]
         for i in range(0, len(pending), 32):
@@ -296,7 +337,8 @@ class SemanticRecallIndex:
         if type(query) is not str or not query.strip() or not rows:
             return ()
         texts = [candidate_text(row) for row in rows]
-        found = self._get(texts)
+        facets = {row.kind: candidate_type_text(row) for row in rows}
+        found = self._get((*texts, *facets.values()))
         usable = [(row, found[self._digest(text)]) for row, text in zip(rows, texts, strict=True)
                   if text and self._digest(text) in found]
         if not usable:
@@ -306,6 +348,13 @@ class SemanticRecallIndex:
         matrix = self.np.stack([x for _, x in usable])
         scores = matrix @ vector
         allowed = tuple(row for row, _ in usable)
+        # Match the existing type facet using the SAME query vector. A type
+        # match can only lift content by the established semantic comparison
+        # window: it cannot rescue arbitrarily unrelated record text.
+        type_scores = {kind: float(found[self._digest(text)] @ vector)
+                       for kind, text in facets.items() if text and self._digest(text) in found}
+        scores = [type_supported_score(score, type_scores.get(row.kind, score))
+                  for row, score in zip(allowed, scores, strict=True)]
         refs = tuple(dict.fromkeys(candidate_record_id(row) for row in allowed
                                    if row.world and candidate_record_id(row)))
         associations = []

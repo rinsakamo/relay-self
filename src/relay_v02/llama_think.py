@@ -149,7 +149,7 @@ def compact_talk_instructions(source):
     parts = [
         "Follow the selected Topic, Audience and route; do not reselect. SELF Audience is spoken monologue. "
         "Use the name and first-person from Soul. Current speech.quote is the viewer's heard words, not your words. ",
-        "Answer the viewer as Self; do not repeat their statement/question as your own. Only speech is spoken unchanged; no metadata or labels. "
+        "Answer the viewer as Self; do not repeat their statement/question as your own. Only the completed speech itself is spoken; no metadata or labels. "
         "When unsure, hedge or ask naturally; no fixed phrasing.",
         ("current is the shared interface; only explicitly supplied live_activity is bodily information. "
          if source.live_activity is not None else
@@ -157,14 +157,22 @@ def compact_talk_instructions(source):
         +
         "shared_experience is your own observed past, not current Body state. "
         "shared_knowledge is sourced teaching, not firsthand action; understanding is interpretation; will is purpose, not achievement.",
-        "Only assert your past experience with kind=PAST_SELF and distinct matching shared_experience refs. "
-        "Use kind=OPEN and refs=[] for ordinary speech, current identity/feelings, things heard, general knowledge, "
-        "imagined futures or uncertainty; never assert an unconfirmed personal history as OPEN. "
-        "Do not invent or contradict events, people, places, results or measurements. Say whose experience it is.",
+        "Classify all assertions in this segment before composing speech. "
+        "PAST_SELF requires exact matching firsthand shared_experience refs; a viewer's question or report, "
+        "your previous utterance, retrieval similarity and teaching are not firsthand evidence. "
+        "When asked whether you remember or personally experienced an event and the supplied evidence does not "
+        "confirm it, choose UNKNOWN_PAST with refs=[] and express inability to confirm naturally. "
+        "OPEN is for ordinary social speech, current identity/feelings, attributed reports, general knowledge, "
+        "questions or imagination, never for confirming a past personal event. "
+        "Do not invent events, people, places, results, or measurements. Say whose experience it is.",
         "For full original input, WAIT if unwanted or not useful. "
-        "CONTINUE only for useful unspoken content within the remaining budget; END when done. "
+        "Aim for a short finished thought (around 72 characters or less); complete each sentence "
+        "well before the hard limit. CONTINUE only for useful unspoken content, not a cut-off clause; END when done. "
         "Output next=END/CONTINUE and say={kind,refs,speech}; WAIT only next.",
     ]
+    if not source.shared_observations:
+        parts.append("No firsthand past observation is supplied for this segment. "
+                     "A question about your personal history is not evidence that it occurred.")
     if source.live_activity is not None:
         parts.append("Only current.live_activity is an authorized live body snapshot. Its observed fields are current "
                      "Perception; operation_pending describes an unfinished action, not proved success. "
@@ -186,8 +194,11 @@ def compact_talk_instructions(source):
                      "On later segments heard=null. Preserve questions, negation, quotation and uncertainty.")
     if source.dialogue_claim_enabled:
         parts.append("On END/CONTINUE, independently propose claim=null or one important explicit self-report from this current viewer. "
-                     "One {attribute,value,quote}; reuse attribute on correction; exact value within exact contiguous current quote. "
-                     "No secrets, credentials, commitments, questions, hypothetical or other-person claims. Never change Self or permission.")
+                     "A non-null claim means SPEAKER explicitly declares a fact about themselves, not Self or a third person. "
+                     "Use one {attribute,value,quote}; first decide if the source is a report or a question, "
+                     "then quote a complete declarative source span with the exact value; reuse attribute on correction. "
+                     "Questions, speculation, other-person reports, secrets or commitments require null. "
+                     "Never change Self or permission.")
     if source.chat_expressions:
         parts.append("In say, expression is an offered presentation choice or null, not observed emotion.")
     if source.recall_kind is not None:
@@ -577,6 +588,11 @@ def question_payload(source: QuestionInput, *, model: str, max_tokens: int) -> d
     if source.knowledge_refs:
         instructions += (" ACTION_OBSERVED_OUTCOME is one historical local execution at the stated cell;"
                          " not a general rule, current physical authority or evidence of another Skill's result.")
+    if '"prior_verified_measurements":' in source.prompt:
+        instructions += (" Prior verified measurements are remembered results of independent tests, not advice, "
+                         "current facts, or writable aliases. A supported or refuted prediction describes "
+                         "only its measured effect; use it to reconsider the related goal and retain uncertainty "
+                         "about present conditions. Do not cite these IDs in understanding_delta.")
     if '"related_understanding":' in source.prompt:
         instructions += (" Related understanding is read-only: use it as conditional past reasoning; "
                          "the present World, body and observed outcome still need separate confirmation.")

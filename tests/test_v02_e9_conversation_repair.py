@@ -87,10 +87,10 @@ def test_new_wire_shape_and_fail_closed_provenance():
         properties = row["properties"]
         assert set(properties) == set(row["required"]) == {"kind","refs","speech"}
         assert properties["speech"]["minLength"] == 1
-        assert properties["speech"]["maxLength"] == 96
+        assert properties["speech"]["maxLength"] == 128
     instructions = schema["messages"][0]["content"]
     assert "full original input" in instructions and "WAIT" in instructions
-    assert "Only speech is spoken unchanged" in instructions
+    assert "Only the completed speech itself is spoken" in instructions
     assert "no fixed phrasing" in instructions
     assert "grounding_voice" not in instructions and "host renders" not in instructions
     for raw in (

@@ -189,12 +189,23 @@ def test_actual_runtime_training_and_heldout_condition(tmp_path,monkeypatch):
             new_session = replace(scope,session_id=str(uuid4()))
             restoredctx,_,restored = holdout_context(new_session,db,subject,held,understanding=learned)
             assert not restored.knowledge_refs and restored.analogy_ref is None
+            replayed = json.loads(restored.prompt)["prior_verified_measurements"]
+            assert [row["record_id"] for row in replayed] == [knowledge_id]
+            assert replayed[0]["verification_status"] == "SUPPORTED"
+            assert replayed[0]["scope_relationship"] == "PAST_BODY_OR_SESSION_CURRENT_UNVERIFIED"
+            assert not restored.knowledge_refs
+            assert restored.prior_verified_measurement_refs == (knowledge_id,)
+            followup = parse_question(restored,json.dumps({"result":{"question":"現在も同じ？","hypotheses":[]}}))
+            db.register_question(followup)
+            assert db.inspect(restored.ref.request_id)["payload"]["source"]["prior_verified_measurement_refs"] == [knowledge_id]
             notes = json.loads(restored.prompt)["related_understanding"]
             assert notes[0]["id"]==learned.entries[0]["id"] and notes[0]["scope_relationship"]=="HISTORICAL_CURRENT_CONDITIONS_UNVERIFIED"
             assert not restored.presented_ids
             capture("after-reconnect-historical-note",restoredctx,restored)
-            assert "related_understanding" not in json.loads(holdout_context(new_session,db,subject,held,
+            no_current_probe = json.loads(holdout_context(new_session,db,subject,held,
                 ready=False,understanding=learned)[2].prompt)
+            assert "related_understanding" not in no_current_probe
+            assert "prior_verified_measurements" not in no_current_probe
             # Reject claiming OBSERVED from remembered analogy.
             reply["understanding_delta"]["changes"][0]["epistemic_status"]="OBSERVED"
             assert parse_question(new,json.dumps(reply)).delta_status=="INVALID"

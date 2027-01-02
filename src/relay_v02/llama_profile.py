@@ -11,6 +11,7 @@ from .calibration import (
     calibration_inputs,
     move_intent_calibration_inputs,
     question_calibration_inputs,
+    talk_calibration_input,
 )
 from .llama_backend import BUILD, CONTEXT, SWA_FIXED_BUILD, validate_engine
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
@@ -76,6 +77,14 @@ async def measure_llama_profile(backend, configuration):
     await question_sample(route_question)
     selections = (*selections, move_selection)
 
+    # Append the typed TALK protocol, not a new runtime recognition call.
+    talk = talk_calibration_input()
+    raw, usage = await _sample(backend.begin_reply(talk, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_reply(talk, raw)
+    if parsed is None or parsed.shared_utterance is None:
+        raise ValueError("invalid calibration TALK result")
+    record("THINK", talk.prompt, usage)
+
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
     # Only report labels actually boundary-checked by these probes. Each later
@@ -117,7 +126,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v21-brace-crisis:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v22-grounded-talk:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     if engine_build == SWA_FIXED_BUILD:

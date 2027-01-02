@@ -107,5 +107,10 @@ def ranked_dialogue_attributes(attributes, text, *, limit):
     ties. No fixed name dictionary, actor matching, or extra Memory store.
     """
     query = surface_terms(text, prose=True)
-    return tuple(sorted(attributes,
-                        key=lambda key: -len(query & surface_terms((key,), prose=True))))[:limit]
+    def rank(entry):
+        name, quote = entry if isinstance(entry, tuple) else (entry, None)
+        return (-len(query & surface_terms((name,), prose=True)),
+                -len(query & surface_terms((quote,), prose=True)))
+
+    ordered = sorted(attributes, key=rank)[:limit]
+    return tuple(entry[0] if isinstance(entry, tuple) else entry for entry in ordered)

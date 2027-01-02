@@ -56,7 +56,13 @@ from .home_knowledge import HistoricalBed, witnessed_bed_cell
 from .long_goal import LongGoalProposal
 from .menu import FOOD_CARRY_RESERVE
 from .move_evaluation import move_stop_class
-from .observations import LIMITS, observed_block_name, observed_entity_kind, valid_observed_objects
+from .observations import (
+    LIMITS,
+    ObservedBlock,
+    observed_block_name,
+    observed_entity_kind,
+    valid_observed_objects,
+)
 from .observed_effects import measured_effect
 from .prerequisites import item_name
 from .relationship import RELATIONSHIP_LIMIT, relationship_view
@@ -226,6 +232,18 @@ def _analogy_query_values(probe):
     return (*exact[:5], *exact[7:])
 
 
+# Related historical evidence never changes same-scope action/write authority.
+_RELATED_VERIFICATION_KEYS = tuple(
+    f"json_extract(payload,'$.evidence.{field}')"
+    for field in ("self_id", "level", "predicate", "operation", "subject")
+)
+_RELATED_VERIFICATION_QUERY = (
+    f"SELECT id,payload FROM records WHERE {_KNOWN_WHERE} AND "
+    + " AND ".join(f"({key})=?" for key in _RELATED_VERIFICATION_KEYS)
+    + " ORDER BY json_extract(payload,'$.evidence.observed_at') DESC,id DESC LIMIT 8"
+)
+
+
 def _stored_action_prediction(observation):
     row = observation.get("action_prediction")
     if row is None:
@@ -307,6 +325,18 @@ def _question_review_focus(review):
     if isinstance(review, WorldMismatch):
         return ["mismatch", *review.expected.key, *review.observed.key]
     return None
+
+
+_Q_VERIFIED = ("kind='QUESTION' AND source='Execution' AND json_valid(payload) "
+               "AND json_extract(payload,'$.source.skill_id')='QUESTION' AND ("
+               + " OR ".join(
+                   f"json_extract(payload,'$.result.hypotheses[{i}].status') IN ('SUPPORTED','REFUTED')"
+                   for i in range(3)) + ")")
+_RELATED_INSPECTION_QUERY = (
+    f"SELECT id,payload FROM records WHERE {_Q_VERIFIED} AND ({_Q_TOPIC})=? "
+    "AND json_extract(payload,'$.source.self_id')=? "
+    "ORDER BY json_extract(payload,'$.updated_at') DESC,id DESC LIMIT 8"
+)
 
 
 def _question_recall_query():
@@ -1174,8 +1204,8 @@ class Memory:
             params += (binding.relationship_actor,)
         with self._lock:
             current = self._db.execute(
-                "SELECT attribute FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
-                "json_extract(payload,'$.accepted_at') AS at,json_extract(payload,'$.sequence') AS seq,id,"
+                "SELECT attribute,quote FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
+                "json_extract(payload,'$.quote') AS quote,json_extract(payload,'$.accepted_at') AS at,json_extract(payload,'$.sequence') AS seq,id,"
                 "ROW_NUMBER() OVER (PARTITION BY json_extract(payload,'$.attribute') ORDER BY "
                 "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) AS rank "
                 "FROM records WHERE " + where + ") WHERE rank=1 ORDER BY at DESC,seq DESC,id DESC LIMIT ?",
@@ -1187,7 +1217,7 @@ class Memory:
             from .understanding_recall import ranked_dialogue_attributes
             topic = binding.talk.topic.terms if binding.talk is not None else ()
             selected = ranked_dialogue_attributes(
-                tuple(attribute for (attribute,) in current if isinstance(attribute, str)),
+                tuple((attribute, quote) for attribute, quote in current if isinstance(attribute, str)),
                 (binding.speech.text, *topic), limit=limit)
             evidence = [self._db.execute(
                 "SELECT payload FROM records WHERE " + where
@@ -1439,11 +1469,12 @@ class Memory:
         return True
 
     @staticmethod
-    def _dream_query():
+    def _dream_query(*, recent=False):
+        priority = "" if recent else "CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END, "
         return (
             "SELECT id,scope,topic,at,skill,outcome,reason,session_id,event_id FROM experience_index"
             " WHERE json_valid(scope) AND json_extract(scope,'$[0]')=? AND dream_generation IS NULL"
-            " ORDER BY CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END, at DESC,id DESC LIMIT ?"
+            f" ORDER BY {priority}at DESC,id DESC LIMIT ?"
         )
 
     def _dream_projection(self, index, session_id, *, include_derived_context=True):
@@ -1560,6 +1591,29 @@ class Memory:
             return projection
         if evidence.get("predicate") == "ACTION_OBSERVED_OUTCOME":
             return self._dream_linked_outcome(projection, detail, scope, fact, evidence, link, native)
+        if evidence.get("predicate") in (None, "BLOCK_NAME", "BODY_METER", "INVENTORY_COUNT"):
+            if (projection.operation != "MOVE" or projection.outcome != "SUCCESS"
+                    or projection.reason not in {"OBSERVED_PROGRESS","OBSERVED_ARRIVAL"}
+                    or (evidence.get("session_id"),evidence.get("body_epoch"),
+                        evidence.get("level"),evidence.get("native_epoch")) != (
+                            scope.session_id,scope.body_epoch,scope.level,scope.native_epoch)
+                    or (evidence.get("run_id"),evidence.get("request_id")) != (
+                        detail.get("run_id"),detail.get("request_id"))
+                    or fact.get("question_id") != link.get("question_id")
+                    or fact.get("hypothesis_index") != link.get("hypothesis_index")
+                    or fact.get("verification_status") != link.get("status")
+                    or type(evidence.get("observed_sequence")) is not int
+                    or type(detail.get("before_sequence")) is not int
+                    or type(detail.get("after_sequence")) is not int
+                    or not detail["before_sequence"] < evidence["observed_sequence"] <= detail["after_sequence"]):
+                return projection
+            view = self._verified_inspection(link["knowledge_id"],fact)
+            if view is None:
+                return projection
+            view["knowledge_id"] = view.pop("record_id")
+            view["predicate"] = view.get("predicate","BLOCK_KIND")
+            view["subject"] = view.get("subject",view.get("meter",view.get("expected_block",view.get("expected_kind"))))
+            return replace(projection, verification=tuple(view.items()))
         before, after, actual, expected = (evidence.get(k) for k in (
             "before_count", "after_count", "observed_delta", "expected_delta"))
         issued, prior, observed = (evidence.get(k) for k in (
@@ -1596,7 +1650,10 @@ class Memory:
         # CRAFT and PLACE may already expose independently proved details.
         return replace(projection,
                        target=projection.target or (("item", subject),) + context,
-                       facts=tuple(dict((*projection.facts, *measured)).items()))
+                       facts=tuple(dict((*projection.facts, *measured)).items()),
+                       verification=(("knowledge_id", link["knowledge_id"]), ("predicate", evidence["predicate"]),
+                                     ("subject", subject), ("verification_status", link["status"]),
+                                     ("expected_delta", expected), ("observed_delta", actual)))
 
     def _dream_linked_outcome(self, projection, detail, scope, fact, evidence, link, native):
         # An exact experimental terminal is historical, not a current route,
@@ -1643,7 +1700,9 @@ class Memory:
             cell=tuple(cell), subject=evidence["subject"], expected_outcome=expected,
             observed_outcome=actual, verification_status=link["status"],
             basis="SINGLE_OBSERVED_ACTION_CURRENT_UNVERIFIED",
-        )),))
+        )),), verification=(("knowledge_id", link["knowledge_id"]), ("predicate", evidence["predicate"]),
+                             ("subject", evidence["subject"]), ("verification_status", link["status"]),
+                             ("expected_outcome", expected), ("observed_outcome", actual)))
 
     def _dream_confirm_prediction(self, detail, scope, fact, evidence, link):
         """Correlate both durable copies and the newly qualified execution probe."""
@@ -1696,10 +1755,15 @@ class Memory:
             # old payloads without marking them reviewed or scanning history.
             # A corrupt entire top window fails closed rather than guessing.
             rows = self._db.execute(self._dream_query(), (self._self_id, 8)).fetchall()
+            # A dense failure stream must not hide a recent supported or
+            # refuted experiment simply because its physical action succeeded.
+            recent = self._db.execute(self._dream_query(recent=True), (self._self_id, 8)).fetchall()
+            rows = tuple(dict.fromkeys((*rows, *recent)))
             results = []
             for row in rows:
                 if (projection := self._dream_projection(row, session_id)) is not None:
                     results.append((row[1], projection))
+            results.sort(key=lambda item: not bool(item[1].verification))
             if not results:
                 return ()
             scope, first = results[0]
@@ -2036,6 +2100,10 @@ class Memory:
                             and prior["payload"]["source"].get("self_id") == ref.self_id
                             and prior["payload"]["source"].get("thought_scope") == list(source.long_goal_scope)):
                         identity["prior_question_id"] = recent["record_id"]
+            if historical_refs := getattr(source, "prior_verified_measurement_refs", ()):
+                # Actual fitted input provenance only; never a writable
+                # knowledge reference or a new observation.
+                identity["prior_verified_measurement_refs"] = list(historical_refs)
             if external_refs := getattr(source, "external_knowledge_refs", ()):
                 if self.knowledge_domain is None:
                     raise ValueError("unbound external knowledge domain")
@@ -2467,6 +2535,159 @@ class Memory:
                 if len(found) == RETRIEVED_LIMIT:
                     break
         return tuple(found.values())
+
+    def _verified_inspection(self, ident, fact):
+        """Resolve one measured inspection against the original typed QUESTION."""
+        try:
+            evidence = fact["evidence"]
+            index = fact["hypothesis_index"]
+            question_id = fact["question_id"]
+            row = self._db.execute(
+                "SELECT payload FROM records WHERE id=? AND kind='QUESTION' AND source='Execution'",
+                (question_id,)).fetchone()
+            if row is None or type(index) is not int or not 0 <= index < 3:
+                return None
+            question = json.loads(row[0])
+            observation = question["observation"]
+            body = observation.get("body_prediction")
+            check = body or observation["block_prediction"]
+            anchor = check["anchor"]
+            hypothesis = question["result"]["hypotheses"][index]
+            source = question["source"]
+            cell = evidence["cell"]
+            if (ident != f"{question_id}:{'body' if body else 'block'}-prediction:{index}"
+                    or source["self_id"] != self._self_id or check["self_id"] != self._self_id
+                    or source["request_id"] != question_id or source["session_id"] != evidence["session_id"]
+                    or anchor["body_epoch"] != evidence["body_epoch"]
+                    or anchor["level_scope"] != [evidence["level"], evidence["native_epoch"]]
+                    or cell != [anchor["block"][axis] for axis in "xyz"]
+                    or check["hypothesis_index"] != index
+                    or hypothesis["evidence"] != evidence or hypothesis["status"] != fact["verification_status"]
+                    or fact["epistemic_status"] != "OBSERVED"
+                    or fact["verification_status"] not in {"SUPPORTED","REFUTED"}
+                    or not observation["input_sequence"] < evidence["observed_sequence"]):
+                return None
+            if body:
+                meter, subject = check["meter"], check.get("subject","self")
+                expected, actual = check["expected_value"], evidence["observed_value"]
+                limit = LIMITS["Inventory"] if meter == "Inventory" else 20
+                if (not (meter == "Inventory" and observed_entity_kind(subject)
+                         or meter in {"BodyHealth","BodyHunger"} and subject == "self")
+                        or meter != evidence["meter"] or subject != evidence.get("subject","self")
+                        or expected != evidence["expected_value"]
+                        or evidence["predicate"] != ("INVENTORY_COUNT" if meter == "Inventory" else "BODY_METER")
+                        or type(actual) is not int or type(expected) is not int
+                        or not 0 <= actual <= limit or not 0 <= expected <= limit):
+                    return None
+            else:
+                expected_block = check.get("expected_block")
+                if not observed_block_name(evidence["observed_block"]):
+                    return None
+                observed = ObservedBlock(*cell,evidence["observed_block"])
+                expected = expected_block if expected_block is not None else check["expected_kind"]
+                actual = observed.block if expected_block is not None else observed.kind
+                if (expected_block != evidence.get("expected_block")
+                        or check["expected_kind"] != evidence["expected_kind"]):
+                    return None
+            if fact["verification_status"] != ("SUPPORTED" if actual == expected else "REFUTED"):
+                return None
+            return self._verification_view(ident, fact)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+
+    def related_verified_inspections(self, scope, observation):
+        """Typed-question history; never treat the inspection cell as a current fact."""
+        topic = question_topic(observation)
+        if not self._owned_scope(scope) or topic is None:
+            return ()
+        results = []
+        with self._lock:
+            for key, raw in self._db.execute(_RELATED_INSPECTION_QUERY,(topic,self._self_id)):
+                question = json.loads(raw)
+                obs = question["observation"]
+                if question_topic(obs) != topic:
+                    continue
+                kind = "body" if "body_prediction" in obs else "block" if "block_prediction" in obs else None
+                if kind is None:
+                    continue
+                for index,hypothesis in enumerate(question["result"]["hypotheses"]):
+                    if hypothesis.get("status") not in {"SUPPORTED","REFUTED"}:
+                        continue
+                    ident = f"{key}:{kind}-prediction:{index}"
+                    row = self._db.execute(
+                        "SELECT payload FROM records WHERE id=? AND kind='KNOWLEDGE' AND source='Execution'",
+                        (ident,)).fetchone()
+                    if row is None:
+                        continue
+                    fact = json.loads(row[0])
+                    if not isinstance(fact, dict) or not isinstance(evidence := fact.get("evidence"), dict) \
+                            or evidence.get("level") != scope.level:
+                        continue
+                    if (view := self._verified_inspection(ident,fact)) is not None:
+                        results.append(dict(view, evidence_scope="HISTORICAL_INSPECTION_CURRENT_UNVERIFIED",
+                                            scope_relationship="PAST_READING_CURRENT_CONDITIONS_UNVERIFIED"))
+                        if len(results) >= RETRIEVED_LIMIT:
+                            return tuple(results)
+        return tuple(results)
+
+    def related_verified_actions(self, scope, probes):
+        """Bounded historical measurements for qualified related actions, read-only."""
+        if not self._owned_scope(scope):
+            return ()
+        current_scope = (scope.self_id, scope.session_id, scope.body_epoch, (scope.level, scope.native_epoch))
+        current = tuple(dict.fromkeys(probe for probe in probes if type(probe) is ActionProbe
+                                      and probe.scope == current_scope))[:16]
+        with self._lock:
+            for probe in current:
+                matched = []
+                for ident, raw in self._db.execute(_RELATED_VERIFICATION_QUERY, (
+                        scope.self_id, scope.level, probe.predicate, probe.operation, probe.subject)):
+                    fact = json.loads(raw)
+                    evidence = fact["evidence"]
+                    try:
+                        historical = action_prediction_from_record(dict(
+                            hypothesis_index=fact["hypothesis_index"], expected_delta=evidence["expected_delta"],
+                            probe=evidence["action_probe"],
+                        )).probe
+                        old = self._db.execute(
+                            "SELECT payload FROM records WHERE id=? AND kind='QUESTION' AND source='Execution'",
+                            (fact["question_id"],)).fetchone()
+                        if old is None:
+                            continue
+                        question = json.loads(old[0])
+                        prediction = _stored_action_prediction(question["observation"])
+                        h = question["result"]["hypotheses"][fact["hypothesis_index"]]
+                        if (ident != f"{fact['question_id']}:action-prediction:{fact['hypothesis_index']}"
+                                or prediction is None or prediction.hypothesis_index != fact["hypothesis_index"]
+                                or prediction.expected_delta != evidence["expected_delta"]
+                                or not equivalent_action_probe(prediction.probe, historical)
+                                or h["status"] != fact["verification_status"] or h["evidence"] != evidence
+                                or question["source"]["self_id"] != scope.self_id
+                                or question["source"]["session_id"] != historical.scope[1]
+                                or question["source"]["request_id"] != fact["question_id"]
+                                or historical.scope != (evidence["self_id"], evidence["session_id"],
+                                      evidence["body_epoch"], (evidence["level"], evidence["native_epoch"]))
+                                or historical.transfer_role != probe.transfer_role
+                                or (historical.predicate, historical.operation, historical.subject) != (
+                                    probe.predicate, probe.operation, probe.subject)
+                                or (historical.basis, historical.heading) != (probe.basis, probe.heading)):
+                            continue
+                    except (IndexError, KeyError, TypeError, ValueError):
+                        continue
+                    row = dict(self._action_verification_view(ident, fact),
+                               evidence_scope="HISTORICAL_RELATED_ACTION_CURRENT_UNVERIFIED",
+                               scope_relationship=("SAME_BODY_PAST_CONDITIONS_UNVERIFIED"
+                                                   if historical.scope == current_scope else
+                                                   "PAST_BODY_OR_SESSION_CURRENT_UNVERIFIED"))
+                    matched.append(row)
+                if matched:
+                    first = matched[0]
+                    # Prefer contrary measurements to repeating the same
+                    # hypothesis status; neither proves identical conditions.
+                    other = next((row for row in matched[1:]
+                                  if row["verification_status"] != first["verification_status"]), None)
+                    return (first, other) if other is not None else tuple(matched[:RETRIEVED_LIMIT])
+        return ()
 
     def related_understanding(self, entries, probes):
         """Bounded, read-only L2 context from durable notes' real provenance.
@@ -3100,6 +3321,9 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
                       ON experience_index(json_extract(scope,'$[0]'),
                         CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END,
                         at DESC,id DESC) WHERE json_valid(scope) AND dream_generation IS NULL""")
+        db.execute("""CREATE INDEX IF NOT EXISTS dream_pending_recent
+                      ON experience_index(json_extract(scope,'$[0]'), at DESC,id DESC)
+                      WHERE json_valid(scope) AND dream_generation IS NULL""")
         db.execute("""CREATE INDEX IF NOT EXISTS dream_review_recovery
                       ON experience_index(json_extract(scope,'$[0]'),dream_generation)
                       WHERE json_valid(scope) AND dream_generation IS NOT NULL""")
@@ -3143,10 +3367,18 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
         db.execute(f"CREATE INDEX IF NOT EXISTS question_topic_unresolved_recent_v2 "
                    f"ON records(({_Q_TOPIC}),json_extract(payload,'$.created_at') DESC,id DESC) "
                    f"WHERE {_Q_OPEN}")
+        db.execute(f"CREATE INDEX IF NOT EXISTS question_topic_verified_recent "
+                   f"ON records(({_Q_TOPIC}),json_extract(payload,'$.source.self_id'),"
+                   "json_extract(payload,'$.updated_at') DESC,id DESC) "
+                   f"WHERE {_Q_VERIFIED}")
         db.execute("CREATE INDEX IF NOT EXISTS pending_action_exact ON records("
                    + ",".join(f"({key})" for key in _PENDING_KEYS) + f",id) WHERE {_PENDING_WHERE}")
         db.execute("CREATE INDEX IF NOT EXISTS known_action_exact ON records("
                    + ",".join(f"({key})" for key in _KNOWN_KEYS) + f") WHERE {_KNOWN_WHERE}")
+        db.execute("CREATE INDEX IF NOT EXISTS related_verification_recent ON records("
+                   + ",".join(f"({key})" for key in _RELATED_VERIFICATION_KEYS)
+                   + ",json_extract(payload,'$.evidence.observed_at') DESC,id DESC)"
+                   + f" WHERE {_KNOWN_WHERE}")
         db.execute("CREATE INDEX IF NOT EXISTS action_analogy_recent ON records("
                    + ",".join(f"({key})" for key in _ANALOGY_KEYS)
                    + ",json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC)"

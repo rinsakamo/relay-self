@@ -6,7 +6,7 @@ from datetime import datetime
 from hashlib import sha256
 from itertools import permutations
 from math import isfinite
-from re import escape, fullmatch, search
+from re import escape, finditer, fullmatch, search
 
 from .chat import MAX_CHAT_CHARS, SpeakingOpportunity, SpeechBinding, valid_text
 from .disclosure import SharedContext
@@ -59,8 +59,11 @@ REPLY_BASES = ("OBSERVED", "UNKNOWN", "GENERAL_KNOWLEDGE", "INFERRED", "FEELING"
 CANONICAL_REPLY_BASES = ("OBSERVED", "UNKNOWN", "HEARD")
 # TALK only classifies whether natural speech asserts a past Self event.
 # OPEN is ordinary speech, not proof of truth or a different epistemic authority.
-TALK_KINDS = ("PAST_SELF", "OPEN")
-TALK_SPEECH_CHARS = 96
+TALK_KINDS = ("PAST_SELF", "OPEN", "UNKNOWN_PAST")
+TALK_SPEECH_CHARS = 128
+# At the old clipping boundary, prefer a complete sentence, never synthesize
+# a suffix or transcribe a clipped clause as if it were fully delivered.
+TALK_COMPLETION_RESERVE_START = 96
 IMPRESSION_CHARS = 128
 OBSERVED_LABELS = ("【観測経験】", "[OBSERVED EXPERIENCE]")
 # Positive presentation schema of aggregate measured values. A new Body can
@@ -363,6 +366,7 @@ def talk_reply_refs(observations):
             for n in range(1, min(MAX_SHARED_OBSERVATIONS, len(aliases)) + 1)
             for choice in permutations(aliases, n))} if aliases else {}),
         "OPEN": ((),),
+        "UNKNOWN_PAST": ((),),
     }
 
 
@@ -507,6 +511,19 @@ def _protocol_echo(speech, observations, handles):
     return any(isinstance(handle, str) and handle and handle in speech for handle in handles)
 
 
+def complete_talk_segment(speech):
+    if len(speech) < TALK_COMPLETION_RESERVE_START:
+        return speech
+    # Grammar length limits can stop a valid JSON string mid-clause. Keep a
+    # complete original sentence prefix, only near the old safety boundary.
+    # No language-specific word lists and no host-generated substitute.
+    boundaries = tuple(match.end() for match in finditer(
+        r'(?:[。！？!?]+[」』”’")）]*|\.+[」』”’")）]*(?=\s|$))', speech))
+    if not boundaries:
+        return None
+    return speech[:boundaries[-1]].rstrip()
+
+
 def parse_talk_utterance(result, observations, *, handles=(), expressions=()):
     """Validate a direct speech proposal, without claiming to verify its prose."""
     fields = {"kind", "refs", "speech"} | ({"expression"} if expressions else set())
@@ -520,14 +537,18 @@ def parse_talk_utterance(result, observations, *, handles=(), expressions=()):
             or tuple(refs) not in talk_reply_refs(observations).get(kind, ())
             or not valid_text(speech) or len(speech) > TALK_SPEECH_CHARS
             or _protocol_echo(speech, observations, handles)
-            or search(r"(?<![A-Za-z_])PAST_SELF(?![A-Za-z_])", speech)
+            or search(r"(?<![A-Za-z_])(?:PAST_SELF|UNKNOWN_PAST)(?![A-Za-z_])", speech)
             or search(r'["\'](?:kind|recall|recall_query|temporal_scope|observed_at|observed_level|remembered_at|verification|lenses|display_names|retrieval_basis)["\']\s*:', speech)):
+        return None
+    completed = complete_talk_segment(speech)
+    if not completed:
         return None
     by_ref = {row.ref: row for row in observations}
     facts = tuple(by_ref[ref] for ref in refs)
     # This records the chosen authority lane and exact references, not an
     # inference of the content's truth. OPEN has no observation attribution.
-    return SharedUtterance(speech, "TALK", "OBSERVED" if kind == "PAST_SELF" else "OPEN",
+    return SharedUtterance(completed, "TALK", {"PAST_SELF": "OBSERVED", "OPEN": "OPEN",
+                                             "UNKNOWN_PAST": "UNKNOWN"}[kind],
                            tuple(refs), facts, "", speech, True, expression, kind)
 
 

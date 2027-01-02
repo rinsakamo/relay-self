@@ -36,11 +36,11 @@ def test_exhaustive_talk_lane_and_exact_parser(number):
     choices = talk_schema(source)
     refs_choices = ((), ("exp:1",), ("exp:2",), ("exp:1", "exp:2"),
                     ("exp:2", "exp:1"), ("exp:1", "exp:1"), ("exp:3",), ("knowledge:1",))
-    for kind, refs in product(("PAST_SELF","OPEN","INVALID"), refs_choices):
+    for kind, refs in product(("PAST_SELF","OPEN","UNKNOWN_PAST","INVALID"), refs_choices):
         doc = packet(kind, refs)
         actual = parse_reply(source, json.dumps(doc))
         valid_refs = bool(refs) and len(refs)==len(set(refs)) and set(refs)<={r.ref for r in facts}
-        should_pass = (kind=="PAST_SELF" and valid_refs) or (kind=="OPEN" and not refs)
+        should_pass = (kind=="PAST_SELF" and valid_refs) or (kind in ("OPEN","UNKNOWN_PAST") and not refs)
         assert bool(actual)==should_pass
         admitted = any(branch["properties"]["kind"]["const"]==kind
                        and list(refs) in branch["properties"]["refs"]["enum"] for branch in choices)
@@ -140,7 +140,7 @@ def test_only_issued_open_or_experience_fields_and_knowledge_cannot_claim_histor
     doc["recall"]={"available":False,"kinds":[],"level_filter":False,"kind":"RELATED","status":"MATCHED"}
     doc["shared_knowledge"]=[fact.view()]
     source=replace(source,prompt=json.dumps(doc),recall_kind="RELATED",recall_status="MATCHED",recall_facts=(fact,))
-    assert [row["properties"]["kind"]["const"] for row in talk_schema(source)]==["OPEN"]
+    assert [row["properties"]["kind"]["const"] for row in talk_schema(source)]==["OPEN","UNKNOWN_PAST"]
     for refs in ([],["exp:1"],["knowledge:1"]):
         assert parse_reply(source,json.dumps(packet("PAST_SELF",refs,"泳いで魚を見たよ。"))) is None
     result=parse_reply(source,json.dumps(packet("OPEN",(),"手引きには魚がいるって書いてあったよ。")))

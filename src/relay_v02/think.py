@@ -315,6 +315,7 @@ class QuestionInput:
     will_enabled: bool = False
     will_plan_ids: tuple[str, ...] = ()
     external_knowledge_refs: tuple[str, ...] = ()
+    prior_verified_measurement_refs: tuple[str, ...] = ()
 
     def __post_init__(self):
         # External hints are read-only provenance, not verification references.
@@ -323,6 +324,20 @@ class QuestionInput:
                 or not all(type(key) is str and nonempty(key) and len(key) <= 128 for key in external)
                 or len(set(external)) != len(external) or set(external) & set(self.knowledge_refs)):
             raise ValueError("invalid bound external knowledge references")
+        prior = self.prior_verified_measurement_refs
+        if (type(prior) is not tuple or len(prior) > 2
+                or not all(type(key) is str and nonempty(key) and len(key) <= 256 for key in prior)
+                or len(set(prior)) != len(prior) or set(prior) & (
+                    set(self.knowledge_refs) | set(self.external_knowledge_refs))):
+            raise ValueError("invalid prior measurement references")
+        if prior or '"prior_verified_measurements":' in self.prompt:
+            try:
+                rows = json.loads(self.prompt, object_pairs_hook=_object, parse_constant=_constant)[
+                    "prior_verified_measurements"]
+                if type(rows) is not list or tuple(row["record_id"] for row in rows) != prior:
+                    raise ValueError("prior measurements not presented")
+            except (KeyError,TypeError,ValueError) as error:
+                raise ValueError("invalid presented prior measurements") from error
         if external or '"external_knowledge":' in self.prompt:
             try:
                 context = json.loads(self.prompt, object_pairs_hook=_object, parse_constant=_constant)
@@ -674,7 +689,8 @@ def parse_reply(source, raw):
             autonomous=isinstance(source.binding.speech, SpeakingOpportunity),
             talk=source.binding.talk is not None,
         )
-        if utterance is not None and source.dialogue_claim_enabled and len(utterance.model_speech) > 96:
+        if (utterance is not None and source.binding.talk is None
+                and source.dialogue_claim_enabled and len(utterance.model_speech) > 96):
             utterance = None
         # A claim is optional, independent of the natural reply; its value
         # must be grounded in the current viewer's exact words. It cannot edit
@@ -701,7 +717,7 @@ def parse_reply(source, raw):
                 heard = recent_note(recent["heard"],original,words,handles=handles)
                 if heard and _protocol_echo(heard,(),handles):
                     heard=None
-            if utterance is not None:
+            if utterance is not None and utterance.text == utterance.model_speech:
                 replied=recent_note(recent["replied"],original,words,handles=handles)
                 if replied and _protocol_echo(replied,(),handles):
                     replied=None

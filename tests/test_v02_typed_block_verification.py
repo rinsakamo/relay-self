@@ -5,7 +5,7 @@ import pytest
 
 from adapters.mineflayer.v02_effects import EffectJournal
 from adapters.mineflayer.v02_live import LiveBody
-from relay_v02.memory import memory
+from relay_v02.memory import ExperienceScope, memory
 from relay_v02.observations import InspectionAnchor, ObservedBlock
 from relay_v02.plugins import Ref
 from relay_v02.storage import create, restore
@@ -117,8 +117,19 @@ def test_typed_block_prediction_actual_selected_inspection(tmp_path, monkeypatch
     assert restore(root).self_id==self_id
     with memory(root,self_id) as restored:
         assert restored.inspect(question_id)["payload"]==before
+        hyp = before["result"]["hypotheses"][0]
+        scope = ExperienceScope(self_id,"reentry",1,"minecraft:overworld",2)
+        historical = restored.related_verified_inspections(scope,before["observation"])
         if mode not in {"defer","missing"}:
-            assert restored.inspect(f"{question_id}:block-prediction:0")["kind"]=="KNOWLEDGE"
+            kid = f"{question_id}:block-prediction:0"
+            assert restored.inspect(kid)["kind"]=="KNOWLEDGE"
+            assert historical[0]["record_id"] == kid
+            assert historical[0]["verification_status"] == hyp["status"]
+            assert historical[0]["scope_relationship"] == "PAST_READING_CURRENT_CONDITIONS_UNVERIFIED"
+            dreams = restored.dream_candidates("reentry",restore(root).generation)
+            assert any(dict(row.verification).get("knowledge_id") == kid for row in dreams)
+        else:
+            assert not historical
 
 
 @pytest.mark.parametrize("delta_mode", ["none", "add", "wrong-ref", "observed", "unknown-id", "wrong-lens", "modify", "stale-revision", "expired"])

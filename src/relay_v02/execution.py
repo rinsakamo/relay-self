@@ -109,7 +109,8 @@ class Execution:
         self._observed_busy = {}
         self._observation_hint = False
         self.on_talk_interrupted = lambda _binding, _epoch, _sequence: None
-        self.on_activity_outcome = lambda _operation: None
+        self.on_activity_outcome = lambda _operation, _outcome: None
+        self.on_talk_delivery = lambda _binding, _epoch: None
         cognition.context.active = self.active
         cognition.context.stream_activities = self.stream_activities
         capability.move_intent_supported = callable(getattr(activity_owner(action.world), "resolve_move_intent", None))
@@ -1093,7 +1094,7 @@ class Execution:
         )
         if (result.ref == ref and result.terminal_observed and result.outcome in {"SUCCESS", "FAILED"}
                 and scope is not None and scope == detail.get("_experience_scope")):
-            self.on_activity_outcome(detail["operation"])
+            self.on_activity_outcome(detail["operation"], result.outcome)
 
     async def _hunt(self, run, selected, epoch):
         """One selection owns one observed subject and fresh, settled child effects."""
@@ -2282,6 +2283,7 @@ class Execution:
                         and disclosed is not None and disclosed.relationship_scope == speech.route):
                     payload["relationship"] = True
                 delivered_event = self.continuity.record(ref.session_id, "SPEECH_SENT", "Execution", payload)
+                self.on_talk_delivery(binding, epoch)
                 if self.capability.note_talk_delivery(binding, delivered_event, epoch=epoch):
                     self.notice_observation_opportunity()
                 if recent is not None and reply.recent_replied is not None:

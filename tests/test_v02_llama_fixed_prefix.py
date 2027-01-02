@@ -9,10 +9,12 @@ from relay_v02.calibration import (
     calibration_inputs,
     move_intent_calibration_inputs,
     question_calibration_inputs,
+    talk_calibration_input,
 )
 from relay_v02.llama_backend import BUILD, SWA_FIXED_BUILD, LlamaBackend
 from relay_v02.llama_profile import llama_profile_preparation, measure_llama_profile
 from relay_v02.llama_prompt import COMMON_PREFIX, fixed_prefix_wire
+from relay_v02.llama_talk_prompt import common_talk_system, shared_talk_soul
 from test_v02_b1_llama_profile import RIG, FakeLlama
 
 MODEL = "c088a44859de42a1966851b552ba628c0ff4419b87c4622539d69430f40024ed"
@@ -57,7 +59,7 @@ async def wires(build, cache):
         samples = await measure_llama_profile(f, cfg)
     finally:
         await f.close()
-    assert len(samples.samples) == len(f.wires) == 16
+    assert len(samples.samples) == len(f.wires) == 17
     return f.wires
 
 
@@ -70,7 +72,13 @@ def test_exact_full_calibration_semantics_and_cache_arms():
         assert dict(a, cache_prompt=True) == b
         context, instruction = unpack(a)
         original = json.loads(old["messages"][1]["content"])
-        assert context == original and instruction == old["messages"][0]["content"]
+        if "talk" in original:
+            soul, _ = shared_talk_soul(old["messages"][0]["content"])
+            assert a["messages"][0]["content"] == common_talk_system(old["messages"][0]["content"])
+            assert a["messages"][1]["content"] == old["messages"][1]["content"]
+            assert context == dict(original, soul=soul) == json.loads(talk_calibration_input().prompt)
+        else:
+            assert context == original and instruction == old["messages"][0]["content"]
         assert "soul" not in json.loads(a["messages"][1]["content"])
         for k, v in old.items():
             if k not in ("messages", "cache_prompt", "chat_template_kwargs"):

@@ -24,6 +24,8 @@ class DreamExperience:
     target: tuple = ()
     facts: tuple = ()
     observed_level: str | None = None
+    # Verified experiments are distinct from ordinary physical terminals.
+    verification: tuple = ()
 
     def view(self):
         result = dict(record_id=self.record_id, skill=self.skill, operation=self.operation,
@@ -35,6 +37,8 @@ class DreamExperience:
             result["target"] = dict(self.target)
         if self.facts:
             result["facts"] = dict(self.facts)
+        if self.verification:
+            result["verification"] = dict(self.verification)
         return result
 
 
@@ -145,7 +149,13 @@ def dream_projection(record_id, event, skill, outcome, reason, at, session_id, r
 
 def related_outcome_pair(first, second):
     """Only candidate comparison; related target does not prove same conditions."""
-    return (first.record_id != second.record_id and bool(first.target)
-            and first.operation == second.operation and first.target == second.target
-            and first.observed_level == second.observed_level
+    if (first.record_id == second.record_id or first.operation != second.operation
+            or first.observed_level != second.observed_level):
+        return False
+    a, b = dict(first.verification), dict(second.verification)
+    if a and b:
+        return (a.get("knowledge_id") != b.get("knowledge_id")
+                and all(a.get(k) == b.get(k) for k in ("predicate", "subject"))
+                and {a.get("verification_status"), b.get("verification_status")} == {"SUPPORTED", "REFUTED"})
+    return (bool(first.target) and first.target == second.target
             and {first.outcome, second.outcome} == {"SUCCESS", "FAILED"})

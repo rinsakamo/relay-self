@@ -227,6 +227,30 @@ def calibration_inputs():
     return tuple(s for s, _ in cases), tuple(t for _, group in cases for t in group)
 
 
+def talk_calibration_input():
+    """A real synthetic shared TALK context, with no authorized past evidence."""
+    from .disclosure import SharedContext
+    from .talk import Audience, TalkTarget, Topic
+
+    p = Perception(_id(610), _id(611))
+    cap = Capability(p, SimpleNamespace())
+    cap.operations = frozenset({"CHAT"})
+    soul = Soul("わたしは試験用のSelf。自分の経験と人から聞いた話を区別したい。")
+    state = SimpleNamespace(self_id=p.self_id, soul=soul,
+                            continuity=Continuity(), understanding=Understanding.initial(()))
+    speech = Speech(1, "前に一緒に見た場所を覚えている？", "viewer", "synthetic")
+    p.receive(Frame(p.self_id, p.session_id, 1, 1700000000000,
+                    (State("InterfaceReady", 1),), (speech,)))
+    target = TalkTarget(Topic.observed(speech.words), Audience("INDIVIDUAL", ("viewer",)), speech.route)
+    binding = SpeechBinding(p.session_id, speech, target)
+    context = Context(state, cap, disclosure=SharedContext(p.self_id, soul.version))
+    ref = Ref(p.self_id, p.session_id, _id(612), _id(613))
+    request = context.compile_reply(binding, ref, 4096, minimum=True, talk_remaining=1)
+    if request is None or not request.shared_context or request.shared_observations:
+        raise ValueError("ordinary shared TALK calibration context unavailable")
+    return request
+
+
 def question_calibration_inputs():
     """Measure ordinary QUESTION's real Context and strict response contract.
 

@@ -283,7 +283,9 @@ class Schema:
         self._look_target = None
         self._look_sampled = set()
         self._look_pose = None
-        self._look_reopened = False
+        self._look_rechecked = {}
+        self._look_basis = {}
+        self._look_witnesses = {}
         self._walk_offer = None
         self._home_offer = None
         self._home_binding = None
@@ -491,8 +493,11 @@ class Schema:
             if pose != self._look_pose:
                 self._look_pose = pose
                 self._look_sampled.clear()
-                self._look_reopened = False
-            if view.witness is not None:
+                self._look_rechecked.clear()
+                self._look_basis.clear()
+                self._look_witnesses.clear()
+            if view.witness is not None and self._look_witnesses.get(view.target) != view.witness:
+                self._look_witnesses[view.target] = view.witness
                 self._look_sampled.add(view.target)
         targets = self.available_looks(perception) if view is not None else ()
         if targets == self._look_target:
@@ -502,20 +507,29 @@ class Schema:
                           "まだ見ていない方向の少し遠くを確かめたい", perception.sequence))
         return True
 
-    def reconsider_look(self, perception, operations):
-        """One fresh viewpoint opportunity at a still unresolved motion pose.
+    def look_observation_basis(self, target):
+        return self._look_basis.get(target)
 
-        Normal observations/coverage remain intact. A read-only route refusal
-        or a declined speculative page can motivate renewed observation, but
-        neither is a grant, and repeated identical samples cannot reopen it.
+    def reconsider_look(self, perception, operations, bases, *, exhausted=False):
+        """Reobserve a sampled direction only for a new, related premise.
+
+        A failed/missing route is not permission to move. Keep coverage and
+        other directions intact; repeated Perception ticks and the passage
+        of time cannot spend another opportunity on identical evidence.
         """
-        if "LOOK" not in operations or not look_targets(perception):
+        if "LOOK" not in operations or not bases:
             return False
         self.observe_look(perception, operations)
-        if self.available_looks(perception) or self._look_reopened:
+        if self.available_looks(perception) and not exhausted:
             return False
-        self._look_reopened = True
-        self._look_sampled.clear()
+        for target in look_targets(perception):
+            basis = bases.get(target)
+            if (basis is None or target not in self._look_sampled
+                    or (target, basis) in self._look_rechecked):
+                continue
+            remember_recent(self._look_rechecked, (target, basis), True, 256)
+            self._look_basis[target] = basis
+            self._look_sampled.discard(target)
         return self.observe_look(perception, operations)
 
     def observe_unexamined_area(self, body_epoch, sequence, unexamined):

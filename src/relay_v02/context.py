@@ -517,6 +517,10 @@ class Context:
             elif candidate.inspection is not None:
                 anchor = candidate.inspection.anchor
                 target = (anchor.level_scope, anchor.block)
+            elif skill.operation == "LOOK":
+                basis = cap.look_observation_basis(target)
+                if basis is not None:
+                    target = (target, basis)
             elif skill.operation == "MOVE":
                 if target.startswith("place:"):
                     target = target.split(":", 2)[2]
@@ -822,6 +826,13 @@ class Context:
             return None
         self._body_opportunity_input = source
         choices = self.presentable(observe_defer=True)
+        # Exhausting a page does not extinguish curiosity. Only a lawful,
+        # unspent observation of a related physical premise may reopen it.
+        recovered = False
+        if (not choices and not occupied and not authority_held and p.cognitive_available
+                and cap.reconsider_movement_observation(exhausted=True)):
+            choices = self.presentable(observe_defer=True)
+            recovered = bool(choices)
         if trace.active():
             # No raw IDs/coordinates; only changes in the visible eligibility
             # gates and real fitted choices. A missing menu is not itself proof
@@ -837,7 +848,8 @@ class Context:
                            resting=p.get("Resting").state.value, sleeping=p.get("Sleeping").state.value,
                            move_blocked=self._blocked_reason("MOVE") is not None,
                            move_block_reason=self._blocked_reason("MOVE"),
-                           intent_presentable=sum(c.move_intent is not None for c in choices))
+                           intent_presentable=sum(c.move_intent is not None for c in choices),
+                           presentable=len(choices), observation_reopened=recovered)
                       if directions else None)
             if screen != self._move_intent_screen:
                 if screen is not None:
@@ -865,7 +877,7 @@ class Context:
         # These established domain edges already compare their semantics
         # (including appraisal/urgency with unchanged candidate IDs). Do not
         # keep a second menu/signals cache; a fitted choice is the final gate.
-        opened |= bool(hinted and p.cognitive_available and choices)
+        opened |= recovered or bool(hinted and p.cognitive_available and choices)
         # Like changed target appraisal, a changed local retrace qualification
         # can matter to an unchanged choice. Do not wake on a repeated snapshot
         # or on incomparable old body/World history.
@@ -1534,17 +1546,36 @@ class Context:
         # question before additional speculative terrain/action choices fill
         # its bounded optional budget. Compact retry keeps its old contract.
         recall_scope = attributed_scope(p, cap.motive_scope())
-        recall_cells = cap.action_recall_cells() if not minimum and recall_scope is not None else ()
-        if recall_cells:
-            for knowledge in cap.memory.action_verification_candidates(recall_scope, (), cells=recall_cells):
-                if len(self._think_text(dict(data, retrieved_verification=knowledge))) <= max_chars:
-                    data["retrieved_verification"] = knowledge
-                    knowledge_refs = (knowledge["record_id"],)
-                    break
         action_refs = ()
         analogy_ref = None
         route_review = isinstance(goal.review, RouteObstruction)
         wanted, relevant_cell = self._question_relevance(goal, candidate)
+        if not minimum and recall_scope is not None:
+            # Select only the current question's typed subject or cell before
+            # speculative choices/attributed advice absorb optional budget.
+            # Broader positively reobserved edited cells stay eligible as a
+            # fallback for feature questions without an explicit cell.
+            subjects = tuple(pair for pair in cap.action_recall_subjects() if pair[1] in wanted)
+            frame = p.body_frame
+            wanted_blocks = () if frame is None or frame.observed_objects is None else tuple(
+                block.key[:3] for block in frame.observed_objects.blocks if block.block in wanted)
+            cells = tuple(cell for cell in cap.action_recall_cells()
+                          if cell == relevant_cell or cell in wanted_blocks)
+            actions = cap.memory.action_verification_candidates(recall_scope, subjects, cells=cells)
+            inspections = (cap.memory.verification_candidates(
+                recall_scope, frame.observed_objects) if cells and frame is not None else ())
+            related = (*actions, *(row for row in inspections if tuple(row["cell"]) in cells))
+            # A positively reobserved edited cell can still inform a broader
+            # environment-feature question with no explicit cell/subject.
+            # Keep the original exact-cell path after the typed purpose match.
+            if not related:
+                related = cap.memory.action_verification_candidates(
+                    recall_scope, (), cells=cap.action_recall_cells())
+            for knowledge in related:
+                if len(self._think_text(dict(data, retrieved_verification=knowledge))) <= max_chars:
+                    data["retrieved_verification"] = knowledge
+                    knowledge_refs = (knowledge["record_id"],)
+                    break
         progress = self._question_progress(goal, candidate)
         if progress is not None:
             progress.update(state="UNVERIFIED", direct_tests=[])
@@ -1773,18 +1804,40 @@ class Context:
                 # Preserve one applicable option of each intent before making
                 # room for a single useful analogue. Physical authority and
                 # aliases still come solely from current qualified offers.
+                pertinent = tuple(probe for probe in probes
+                                  if probe.subject in wanted or probe.cell is not None
+                                  and (probe.cell == relevant_cell or route_review
+                                       and probe.operation in {"DIG", "PLACE"}))
                 analogues = getattr(cap.memory, "action_analogy_candidates", None)
                 if not minimum and not knowledge_refs and recall_scope is not None and callable(analogues):
-                    pertinent = tuple(probe for probe in probes
-                                      if probe.subject in wanted or probe.cell is not None
-                                      and (probe.cell == relevant_cell or route_review
-                                           and probe.operation in {"DIG", "PLACE"}))
                     for knowledge, probe in analogues(recall_scope, pertinent):
                         if len(self._think_text(dict(data, retrieved_verification=knowledge))) <= max_chars:
                             data["retrieved_verification"] = knowledge
                             knowledge_refs = (knowledge["record_id"],)
                             analogy_ref = (knowledge["record_id"], probe)
                             break
+                # An older Body/session can contribute a related measurement,
+                # not a current writable knowledge alias. Keep both positive
+                # and contrary evidence ahead of additional optional offers.
+                if not minimum and recall_scope is not None:
+                    historical = getattr(cap.memory, "related_verified_actions", None)
+                    inspections = getattr(cap.memory, "related_verified_inspections", None)
+                    focus = dict(goal.view())
+                    if goal.observed_kind is not None:
+                        focus["observed_nearby_kind"] = goal.observed_kind
+                    if candidate.missing_target is not None:
+                        focus["missing_target"] = candidate.missing_target.view()
+                    prior = historical(recall_scope, pertinent) if callable(historical) else ()
+                    if callable(inspections):
+                        prior += inspections(recall_scope, focus)
+                    for row in prior:
+                        if row["record_id"] in knowledge_refs:
+                            continue
+                        rows = [*data.get("prior_verified_measurements", ()), row]
+                        if len(rows) > RETRIEVED_LIMIT:
+                            break
+                        if len(self._think_text(dict(data, prior_verified_measurements=rows))) <= max_chars:
+                            data["prior_verified_measurements"] = rows
                 # A plan ID permits a real revision/cancellation. Never put
                 # an ID in the schema unless its present condition, purpose
                 # and maintain constraints accompany it, including retry.
@@ -1992,6 +2045,12 @@ class Context:
                 if len(self._think_text(dict(data, retrieved_hypotheses=proposed))) <= max_chars:
                     data["retrieved_hypotheses"] = proposed
                     recalled_hypotheses = len(proposed)
+        prior = [row for row in data.get("prior_verified_measurements", ())
+                 if row["record_id"] not in (*knowledge_refs, *external_knowledge_refs)]
+        if prior:
+            data["prior_verified_measurements"] = prior
+        else:
+            data.pop("prior_verified_measurements", None)
         prompt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         trace.emit("context.question_options", run_id=ref.run_id, request_id=ref.request_id,
                    input_chars=len(prompt), budget_chars=max_chars, minimum=minimum,
@@ -1999,6 +2058,8 @@ class Context:
                    action_available=len(available_probes), action_eligible=len(probes),
                    action_fitted=len(action_refs),
                    action_budget_misses=len(action_budget_misses-set(dict(action_refs).values())),
+                   internal_knowledge_fitted=len(knowledge_refs),
+                   prior_verified_measurements_fitted=len(data.get("prior_verified_measurements", ())),
                    external_knowledge_available=external_available,
                    external_knowledge_fitted=len(external_knowledge_refs),
                    external_knowledge_linked=sum(row["purpose_link"]["state"] == "PRESENTED_REFERENCE"
@@ -2025,6 +2086,7 @@ class Context:
             long_goal_scope=long_goal_scope, analogy_ref=analogy_ref,
             will_enabled=will_enabled, will_plan_ids=will_plan_ids,
             external_knowledge_refs=external_knowledge_refs,
+            prior_verified_measurement_refs=tuple(row["record_id"] for row in prior),
         )
 
     def _imagine_data(self, candidate):
@@ -2653,6 +2715,7 @@ class Context:
             or data.get("recent_experience") or data.get("retrieved_experience")
             or data.get("retrieved_verification") or data.get("recent_thought") or data.get("classification_offer") or data.get("observed_inventory")
             or data.get("action_options") or data.get("retrieved_hypotheses") or data.get("external_knowledge")
+            or data.get("prior_verified_measurements")
             or len(data.get("subjects", ())) + len(data.get("experiences", ())) > 1
         )
 

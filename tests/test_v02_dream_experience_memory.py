@@ -88,6 +88,7 @@ def test_legacy_index_additive_migration_and_bounded_large_pending_query(tmp_pat
     # Reproduce prior index shape while keeping existing record store untouched.
     with sqlite3.connect(tmp_path/"memory.sqlite3") as old:
         old.execute("DROP INDEX dream_pending_priority_recent")
+        old.execute("DROP INDEX dream_pending_recent")
         old.execute("DROP INDEX dream_review_recovery")
         old.execute("ALTER TABLE experience_index DROP COLUMN dream_generation")
         old.execute("ALTER TABLE experience_index DROP COLUMN dream_session")
@@ -106,6 +107,9 @@ def test_legacy_index_additive_migration_and_bounded_large_pending_query(tmp_pat
         plan=d.execute("EXPLAIN QUERY PLAN "+db._dream_query(),("self",2)).fetchall()
         assert any("SEARCH" in r[-1] and "dream_pending_priority_recent" in r[-1] for r in plan),plan
         assert not any("SCAN" in r[-1] or "TEMP B-TREE" in r[-1] for r in plan),plan
+        recent_plan=d.execute("EXPLAIN QUERY PLAN "+db._dream_query(recent=True),("self",8)).fetchall()
+        assert any("SEARCH" in r[-1] and "dream_pending_recent" in r[-1] for r in recent_plan),recent_plan
+        assert not any("SCAN" in r[-1] or "TEMP B-TREE" in r[-1] for r in recent_plan),recent_plan
         pending=db.dream_candidates("restored",1)
         assert [r.record_id for r in pending]==[f"origin:{v['event_id']}" for v in values]
 

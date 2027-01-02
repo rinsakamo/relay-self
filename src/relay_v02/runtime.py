@@ -504,15 +504,16 @@ async def start(
                                          if route is not None else {}))
                 stack.callback(perception.subscribe_frames(social.observe))
                 execution.on_talk_interrupted = social.pause_topic
+                execution.on_talk_delivery = social.note_topic_delivery
                 if speaking_route is not None and callable(getattr(channel, "open_floor", None)):
                     def open_topic(topic, *, resume=None):
                         if stop.is_set() or not perception.presentation_current(perception.body_epoch):
                             return False
                         try:
-                            communication_owner(world).open_floor(session_id=session_id, topic=topic, resume=resume)
+                            return communication_owner(world).open_floor(
+                                session_id=session_id, topic=topic, resume=resume)
                         except ValueError:
                             return False
-                        return True
 
                     def observe_topic(frame):
                         social.observe_topic(session_id=frame.session_id, epoch=perception.body_epoch,
@@ -521,9 +522,9 @@ async def start(
                             open_topic=open_topic)
 
                     stack.callback(perception.subscribe_frames(observe_topic))
-                    def observe_activity_outcome(operation):
+                    def observe_activity_outcome(operation, outcome):
                         social.observe_outcome(session_id=session_id, epoch=perception.body_epoch,
-                            operation=operation, safe=perception.body_available
+                            operation=operation, outcome=outcome, safe=perception.body_available
                             and not cap.witnessed_danger(), open_topic=open_topic)
                     execution.on_activity_outcome = observe_activity_outcome
                 if route is not None:

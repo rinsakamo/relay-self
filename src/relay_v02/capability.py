@@ -2162,18 +2162,34 @@ class Capability:
         return (self._move_intent_episode() == self._intent_episode
                 and self._pending_move_intents.get(row.control) == row.meaning)
 
-    def reconsider_movement_observation(self):
+    def look_observation_basis(self, target):
+        return self.exploration.look_observation_basis(target) if self.exploration is not None else None
+
+    def reconsider_movement_observation(self, *, exhausted=False):
         p, frame = self.perception, self.perception.body_frame
-        # Reuse the already-supported LOOK operation and its exact current
-        # Body target. No history is discarded, no movement is admitted.
+        # Reuse supported LOOK and its current exact Body target. No
+        # history is discarded and no movement is admitted.
         if (self.exploration is None or not self.frontier or frame is None
                 or not p.body_available or self.threat_active() or not self.danger_clear()
                 or p.get("Stationary").state.value != 1
                 or p.get("Resting").state.value == 1 or p.get("Sleeping").state.value == 1
-                or walk_grant(p) is not None
-                or not any(row.status == "UNKNOWN" for row in frame.move_intent_directions)):
+                or "LOOK" not in self.operations or frame.look_focus is None
+                or (not exhausted and walk_grant(p) is not None)):
             return False
-        return self.exploration.reconsider_look(p, self.operations)
+        view = frame.look_focus
+        # UNKNOWN and independently qualified frontiers have different
+        # evidence. A BLOCKED direction is never promoted into an exit.
+        by_direction = {row.control: ("unresolved", row.meaning)
+                        for row in frame.move_intent_directions if row.status == "UNKNOWN"}
+        if (exhausted and self.area is not None and AREA_GOAL in self.goals
+                and self.area.has_unexamined_area() and walk_grant(p) is not None):
+            for attempt in self.area.move_attempts(frame):
+                if (attempt.control not in by_direction
+                        and self.area.boundary_distance(attempt) is not None):
+                    by_direction[attempt.control] = ("frontier", attempt.heading, attempt.evidence)
+        bases = {target: by_direction.get(view.direction_for(target))
+                 for target in look_targets(p)}
+        return self.exploration.reconsider_look(p, self.operations, bases, exhausted=exhausted)
 
     def _move_intent_offers(self, goal, *, motive=None):
         """Current speculative directions; weak evidence permits a fresh read, never a grant."""
