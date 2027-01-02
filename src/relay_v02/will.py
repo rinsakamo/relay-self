@@ -4,6 +4,7 @@ No purpose category, Skill mapping, planner, clock, or persistent second store.
 """
 from dataclasses import dataclass
 
+from .goal_conditions import channel_scope
 from .observations import LIMITS
 from .recent import remember_recent
 
@@ -71,6 +72,8 @@ class WillSchema:
         if frame.sequence <= self._last_frame:
             return
         self._last_frame = frame.sequence
+        if channel_scope(scope):
+            return  # New channel stimuli are typed qualified offers or actual sends.
         # A distinct deprivation followed by positive relief is an episode;
         # unknown observations and continuously unchanged pressure are not.
         for fact in frame.percepts:
@@ -103,6 +106,22 @@ class WillSchema:
             remember_recent(self._types, item, True, max(4096, len(items)))
         if novel:
             self.revision += 1
+
+    def observe_channel_possibilities(self, conditions):
+        # A different surface phrase from the same audience is not a new
+        # means. Actual distinct delivered episodes are handled separately.
+        novel = {("talk", c.audience_kind, c.members) for c in conditions} - self._types.keys()
+        for item in sorted(novel):
+            remember_recent(self._types, item, True, 4096)
+        if novel:
+            self.revision += 1
+
+    def note_delivery(self, episode, sequence, scope):
+        if (not channel_scope(scope) or self.scope != scope or type(episode) is not str
+                or not episode or episode in self._events or type(sequence) is not int):
+            return
+        remember_recent(self._events, episode, True, 256)
+        self._experience(("ACTION", "communication:talk", "TALK:SUCCESS"), sequence)
 
     def note_terminal(self, goal_id, operation, outcome, run_id, sequence, scope):
         if (scope is None or scope != self.scope or not goal_id or goal_id.startswith("long_goal:")

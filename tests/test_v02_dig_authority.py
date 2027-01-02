@@ -198,3 +198,70 @@ def test_realistic_rejected_dig_terminal_releases_only_when_exactly_certified(tm
             stop.set()
             await asyncio.wait_for(worker, 3)
     asyncio.run(case())
+
+
+@pytest.mark.parametrize("receipt_kind", ["exact", "foreign", "absent", "early"])
+def test_death_disconnect_retires_exact_old_dig_only_after_native_owner_join(tmp_path, monkeypatch, receipt_kind):
+    from adapters.mineflayer.process_session import NativeDisconnectReceipt
+    from adapters.mineflayer.python_protocol import MineflayerConnectionEnd
+    from relay_v02.storage import restore
+    from test_v02_retirement_ledger import archive
+
+    class DeathDig(AuthorityDigChild):
+        disconnect_receipt = None
+
+        async def terminate(self):
+            # Synthetic provider boundary: process-specific positive wire/
+            # EOF/reap attestation is covered separately in ProcessSession.
+            self.process_returncode = 3
+            if receipt_kind != "absent":
+                self.disconnect_receipt = NativeDisconnectReceipt(
+                    "other" if receipt_kind == "foreign" else "native",
+                    1 if receipt_kind == "early" else self.seq, True, True, 3)
+            return self.process_returncode
+
+    async def scenario():
+        root = tmp_path / "self"
+        sid = create(root, "必要な材料を集める。", [])
+        journal = EffectJournal.create(root / "world.sqlite3", sid)
+        child = DeathDig(journal, "no-release")
+
+        async def launch(*args, **kwargs):
+            return child
+
+        monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
+        body = LiveBody(child.started.config, journal=journal, operations=frozenset({"DIG"}))
+        stop, worker, session = await started(root, MockBackend(), body)
+        await until(lambda: bool(events(session, "RUN_ENDED")))
+        assert (events(session, "RUN_ENDED")[0]["outcome"], events(session, "RUN_ENDED")[0]["reason"]) == ("UNKNOWN", "HOLD")
+        assert not journal.ready() and body._terminal_operation is not None
+        child.health = 0
+        child.ended = True  # Dead frames cannot carry a live block qualification.
+        child.emit("death")
+        await until(lambda: bool(events(session, "BODY_DIED")))
+        assert body._hold and not journal.ready() and child.sent == [CELL]
+        # Channel.read receives the actual synthetic terminal message, not
+        # a fake success or a second dispatch on the dead actor.
+        child.seq += 1
+        child.inbox.put_nowait(MineflayerConnectionEnd("native", child.seq, "old body ended"))
+        with pytest.raises(ExceptionGroup):
+            await asyncio.wait_for(worker, 4)
+        assert body._held_operation is None  # live eligibility revoked
+        assert restore(root).self_id == sid and child.sent == [CELL]
+        assert body.restart_safe is (receipt_kind == "exact")
+        assert journal.ready() is (receipt_kind == "exact")
+        if receipt_kind == "exact":
+            table, original, outcome, reason, proof = archive(journal)
+            assert (table, original[4], outcome, reason) == ("effects", "DIG", "UNKNOWN", "NATIVE_DISCONNECTED_RETIRED")
+            assert proof["disconnect"]["connection_end_seq"] == child.seq and proof["disconnect"]["exit_code"] == 3
+            # Old request cannot be applied by a new Body; an explicit start
+            # obtains its own fresh generation and physical observation.
+            from relay_v02.minecraft_dev import DevStartup
+            dev = DevStartup(child.started.config.port, child.started.config.username,
+                             frozenset({"DIG"}), "off", "off")
+            assert dev.body(root)._session is None
+        else:
+            assert records(journal)[0][2] == "PREPARED_UNRESOLVED"
+        stop.set()
+
+    asyncio.run(scenario())

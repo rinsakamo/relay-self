@@ -256,10 +256,17 @@ def http_response(ident, path, status, value=None):
 
 
 class PendingEvent(asyncio.Event):
-    # Emit only the existing pending edge, never an extra evaluation or wake.
-    def set(self):
+    # Observe the existing pending edge without raw targets, extra evaluation or wake.
+    def __init__(self):
+        super().__init__()
+        self.last_reason = None
+        self.reasons = Counter()
+
+    def set(self, reason="REQUESTED"):
         if not self.is_set():
-            emit("execution.pending", pending=True)
+            self.last_reason = reason
+            self.reasons[reason] += 1
+            emit("execution.pending", pending=True, reason=reason)
         super().set()
 
     def clear(self):

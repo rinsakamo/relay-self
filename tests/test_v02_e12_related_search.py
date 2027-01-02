@@ -111,7 +111,10 @@ def test_actual_grants_rank_before_limit_mixed_type_source_world_and_labels(tmp_
                        "秘密対象の経験","eat absent_item","food absent_item","こんにちは"):
             assert not picks(rows,current,phrase),phrase
         assert not db.recall_shared_candidates(replace(granted,self_id=uid()),session_id=current)
-        assert not [r for r in db.recall_shared_candidates(granted,session_id=origin) if r.kind=="EXPERIENCE"]
+        same_session = [r for r in db.recall_shared_candidates(granted,session_id=origin) if r.kind=="EXPERIENCE"]
+        assert len(same_session) == 5
+        assert all(r.projection["scope_relationship"] == "EARLIER_ACTION_CURRENT_STATE_UNVERIFIED"
+                   for r in same_session)
         # Stable order through arbitrarily reordered grants; no newer private
         # duplicate may displace a permitted result.
         rng=random.Random(17)

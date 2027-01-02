@@ -5,8 +5,8 @@ import pytest
 
 from adapters.mineflayer.v02_effects import EffectJournal
 from adapters.mineflayer.v02_live import LiveBody
-from relay_v02.memory import memory
-from relay_v02.storage import create
+from relay_v02.memory import ExperienceScope, memory
+from relay_v02.storage import create, restore
 from test_v02_a2 import until
 from test_v02_b1_stop import events, started
 from test_v02_b2_adjacent import CONFIGURED, script
@@ -57,4 +57,13 @@ def test_typed_body_prediction_in_real_inspection_run(tmp_path,monkeypatch,meter
             await asyncio.wait_for(worker,4)
     kid=asyncio.run(run())
     with memory(root,sid) as db:
-        assert db.inspect(kid)["kind"]=="KNOWLEDGE"
+        fact=db.inspect(kid)
+        assert fact["kind"]=="KNOWLEDGE"
+        old=db.inspect(fact["payload"]["question_id"])["payload"]
+        scope=ExperienceScope(sid,"new-session",1,"minecraft:overworld",2)
+        historical=db.related_verified_inspections(scope,old["observation"])
+        assert historical[0]["record_id"]==kid
+        assert historical[0]["cell_relationship"]=="INSPECTION_CONTEXT_ONLY"
+        assert historical[0]["verification_status"]==status
+        dream=db.dream_candidates("new-session",restore(root).generation)
+        assert any(dict(row.verification).get("knowledge_id")==kid for row in dream)

@@ -1,0 +1,9 @@
+{
+  "name": "@relayself/local-minecraft-preview",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {"node": ">=22"},
+  "dependencies": {"prismarine-viewer": "1.33.0"}
+}

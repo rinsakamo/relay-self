@@ -430,13 +430,20 @@ class CompletionInference:
             await asyncio.to_thread(backend._check_slot)
             self.confirmed = True
             self.usage = _usage(data, body["max_tokens"], elapsed_ms)
-            if self.usage is None:
+            if self.stop_requested or self.usage is None:
+                # A cancelled logical result is never made available even
+                # when the owned external generation finishes normally.
                 return ""
             return decode(_assistant_content(choice), finish)
         finally:
             self.on_submission = None
             if not self._dispatched:
                 self.confirmed = True
+
+    @property
+    def drain_pending(self):
+        """After POST this non-streaming adapter must await terminal/idle proof."""
+        return self._dispatched and not self.confirmed and not self.reply.done()
 
     @property
     def stopped_before_dispatch(self):

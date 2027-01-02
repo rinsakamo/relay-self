@@ -13,7 +13,11 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import Protocol
 
-from adapters.mineflayer.process_session import MineflayerProcessSession
+from adapters.mineflayer.process_session import (
+    MineflayerProcessSession,
+    NativeDisconnectReceipt,
+    NativeShutdownReceipt,
+)
 from adapters.mineflayer.python_protocol import (
     MineflayerAttackCue,
     MineflayerEffectResult,
@@ -353,6 +357,37 @@ class MoveJournal:
             raise MoveHold("unknown MOVE retirement not confirmed")
         return True
 
+    def _owned_unresolved(self, db, runtime_session, native_session, old_actor, terminal_seq, expected_ref):
+        """The only row eligible for retirement by the exact ended writer."""
+        rows = [(table, row) for table in self._operation_tables(db)
+                for row in db.execute(f"SELECT * FROM {table} WHERE state='PREPARED_UNRESOLVED'")]
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise MoveHold("ambiguous unresolved physical operation")
+        table, row = rows[0]
+        if row[1:3] != (runtime_session, native_session):
+            raise MoveHold("unresolved operation belongs to another session")
+        if expected_ref is not None and (
+            type(expected_ref) is not Ref or expected_ref.self_id != self.self_id
+            or expected_ref.session_id != runtime_session or expected_ref.run_id != row[3]
+            or row[0] not in ((expected_ref.request_id, expected_ref.request_id + ":part:0")
+                               if table == "moves" else (expected_ref.request_id,))
+        ):
+            raise MoveHold("retirement does not own expected run")
+        if table == "moves":
+            binding = json.loads(row[6]) if row[6] is not None else None
+            if type(binding) is not dict or binding.get("actor") != asdict(old_actor):
+                raise MoveHold("old MOVE actor not bound")
+            before_seq = binding.get("seq")
+        else:
+            # Effects already pin before_seq to the native stream. The
+            # verified old actor's epoch wholly contains this sequence.
+            before_seq = row[6]
+        if type(before_seq) is not int or not old_actor.spawn_seq < before_seq < terminal_seq:
+            raise MoveHold("reservation not from retired body")
+        return table, row, before_seq
+
     def retire_body(self, runtime_session, native_session, old_actor, death_seq, fresh_spawn, *, expected_ref=None):
         from .python_protocol import MineflayerActor, MineflayerRetiredBody
 
@@ -372,39 +407,53 @@ class MoveJournal:
             raise MoveHold("missing old-body retirement receipt")
         with self._db() as db, db:
             db.execute("BEGIN IMMEDIATE")
-            rows = [(table, row) for table in self._operation_tables(db)
-                    for row in db.execute(f"SELECT * FROM {table} WHERE state='PREPARED_UNRESOLVED'")]
-            if not rows:
+            owned = self._owned_unresolved(db, runtime_session, native_session, old_actor, death_seq, expected_ref)
+            if owned is None:
                 return False
-            if len(rows) != 1:
-                raise MoveHold("ambiguous unresolved physical operation")
-            table, row = rows[0]
-            if row[1:3] != (runtime_session, native_session):
-                raise MoveHold("unresolved operation belongs to another session")
-            if expected_ref is not None and (
-                type(expected_ref) is not Ref or expected_ref.self_id != self.self_id
-                or expected_ref.session_id != runtime_session or expected_ref.run_id != row[3]
-                or row[0] not in ((expected_ref.request_id, expected_ref.request_id + ":part:0")
-                                   if table == "moves" else (expected_ref.request_id,))
-            ):
-                raise MoveHold("retirement does not own expected run")
-            if table == "moves":
-                binding = json.loads(row[6]) if row[6] is not None else None
-                if type(binding) is not dict or binding.get("actor") != asdict(old_actor):
-                    raise MoveHold("old MOVE actor not bound")
-                before_seq = binding.get("seq")
-            else:
-                # Effects already pin before_seq to the native stream. The
-                # verified old actor's epoch wholly contains this sequence.
-                before_seq = row[6]
-            if type(before_seq) is not int or not old_actor.spawn_seq < before_seq < death_seq:
-                raise MoveHold("reservation not from retired body")
+            table, row, before_seq = owned
             expected = self._archive(db, table, row, "BODY_RETIRED", dict(
                 retired_body=asdict(receipt), replacement=asdict(fresh_spawn.snapshot.actor),
                 before_seq=before_seq, spawn_sequence=fresh_spawn.seq,
             ))
         if not self._retired_readback(expected) or not self.ready():
             raise MoveHold("unknown body retirement not confirmed")
+        return True
+
+    def retire_native_shutdown(self, ref, native_session, old_actor, receipt):
+        """A clean, joined terminal owns the exact unresolved old request.
+
+        Never infer an outcome from a shutdown, and never clear a foreign
+        or unbound reservation. This method is not an offline log importer.
+        """
+        if type(receipt) is not NativeShutdownReceipt:
+            raise MoveHold("unmatched native shutdown authority")
+        return self._retire_native_owner(ref, native_session, old_actor, receipt, receipt.ack_seq, "shutdown")
+
+    def retire_native_disconnect(self, ref, native_session, old_actor, receipt):
+        """Retire a disconnected, fully reaped Native session as UNKNOWN."""
+        if type(receipt) is not NativeDisconnectReceipt:
+            raise MoveHold("unmatched native disconnect authority")
+        return self._retire_native_owner(ref, native_session, old_actor, receipt,
+                                         receipt.connection_end_seq, "disconnect")
+
+    def _retire_native_owner(self, ref, native_session, old_actor, receipt, terminal_seq, source):
+        from .python_protocol import MineflayerActor
+
+        if (type(ref) is not Ref or ref.self_id != self.self_id
+                or type(old_actor) is not MineflayerActor or receipt.session_id != native_session):
+            raise MoveHold("unmatched native owner authority")
+        reason = "NATIVE_SESSION_RETIRED" if source == "shutdown" else "NATIVE_DISCONNECTED_RETIRED"
+        with self._db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            owned = self._owned_unresolved(db, ref.session_id, native_session, old_actor, terminal_seq, ref)
+            if owned is None:
+                return False
+            table, row, before_seq = owned
+            expected = self._archive(db, table, row, reason, dict(
+                actor=asdict(old_actor), before_seq=before_seq, **{source: asdict(receipt)},
+            ))
+        if not self._retired_readback(expected) or not self.ready():
+            raise MoveHold("native session retirement not durable")
         return True
 
     def ready(self):

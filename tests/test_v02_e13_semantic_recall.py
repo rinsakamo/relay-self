@@ -18,6 +18,7 @@ from relay_v02.semantic_recall import (
     association_weights,
     candidate_text,
     select_semantic,
+    type_supported_score,
 )
 from relay_v02.state import now
 from relay_v02.storage import create, restore
@@ -76,8 +77,8 @@ def test_cache_prepared_outside_talk_and_exact_grant_only(tmp_path):
         grant=SharedContext(sid,"0"*64,refs)
         rows=db.recall_shared_candidates(grant,session_id=current)
         encoder=FakeEncoder()
-        assert db.prepare_semantic_recall(rows,encoder)==2
-        assert len(encoder.calls)==1 and len(encoder.calls[0])==2
+        assert db.prepare_semantic_recall(rows,encoder)==3
+        assert len(encoder.calls)==1 and len(encoder.calls[0])==3
         assert not any("PRIVATE" in x for x in encoder.calls[0])
         db.commit()
     with memory(tmp_path,sid) as db:
@@ -90,7 +91,7 @@ def test_cache_prepared_outside_talk_and_exact_grant_only(tmp_path):
         assert picked.subjects==("bread",)
         assert picked.projection["retrieval_basis"]=="SEMANTIC_CANDIDATE"
         assert encoder.calls==[("パンの記憶",)]
-        assert db._db.execute("SELECT count(*) FROM semantic_recall_vectors").fetchone()==(2,)
+        assert db._db.execute("SELECT count(*) FROM semantic_recall_vectors").fetchone()==(3,)
         # No vector lookup or source grant is inherited through an old cache.
         only_apple=db.recall_shared_candidates(replace(grant,experience_refs=refs[1:]),session_id=current)
         assert not related_candidates(only_apple,terms(current,"パンの記憶"),
@@ -340,3 +341,11 @@ def test_missing_model_opts_out_before_optional_import(monkeypatch,tmp_path):
         BekkoCPU(tmp_path)
     assert os.environ["OPENVINO_TELEMETRY_OPTOUT"]=="1"
     assert os.environ["HF_HUB_DISABLE_TELEMETRY"]=="1"
+
+
+def test_type_facet_is_bounded_secondary_evidence_not_independent_match():
+    assert type_supported_score(.20, .9) == .20
+    assert type_supported_score(.30, .30) == .30
+    assert type_supported_score(.34, .9) == .34
+    assert type_supported_score(.29, .39) == pytest.approx(.39)
+    assert type_supported_score(.29, .9) == pytest.approx(.39)

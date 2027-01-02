@@ -79,3 +79,19 @@ def test_focus_cannot_duplicate_a_recognized_normal_block():
     }
     with pytest.raises(MineflayerAdapterProtocolError):
         _decode(frame)
+
+
+def test_correlated_look_display_name_not_a_remote_grant():
+    frame, sample = _probe()
+    name = dict(domain="minecraft:1.21.8",kind="block",subject="stone",language="ja_jp",
+                text="石",source="REGISTRY_LANGUAGE")
+    frame["snapshot"]["display_names"] = [name]
+    parsed = parse_mineflayer_line(json.dumps(frame), look=True)
+    assert parsed.snapshot.display_names[0].subject == "stone"
+    frame["snapshot"]["display_names"] = [dict(name,subject="diamond_block")]
+    with pytest.raises(MineflayerAdapterProtocolError):
+        _decode(frame)
+    frame["snapshot"]["display_names"] = [name]
+    del sample["front_surface"]
+    with pytest.raises(MineflayerAdapterProtocolError):
+        _decode(frame)

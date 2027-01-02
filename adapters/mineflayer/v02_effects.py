@@ -5,7 +5,7 @@ import json
 import math
 import sqlite3
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from relay_v02.agro import AGRO_EFFECTS, AGRO_REASONS
 from relay_v02.classification_profiles import minecraft_food_profile
@@ -19,12 +19,17 @@ from relay_v02.equipment import (
 )
 from relay_v02.look import LOOK_REASON
 from relay_v02.persistence import joined_io
-from relay_v02.plugins import ObservedReceipt, Receipt
+from relay_v02.plugins import ObservedReceipt, Receipt, Ref
 from relay_v02.release import DROP_EFFECT, DROP_REASON
 from relay_v02.survival import REFLEX_OXYGEN_LIMIT
 
 from .danger_profile import mob_danger
-from .python_protocol import MineflayerEffectResult, MineflayerEntityHurt
+from .python_protocol import (
+    PASSIVE_EFFECT_RELEASE_KINDS,
+    MineflayerEffectResult,
+    MineflayerEntityHurt,
+    MineflayerObservation,
+)
 from .v02_agro import agro_binding, agro_evidence, same_agro_site
 from .v02_creation import CREATION_EFFECT, creation_binding, creation_effect_evidence
 from .v02_gather import gather_binding, gather_evidence
@@ -184,14 +189,44 @@ def fresh_release_prefix(operation, before, ref, acks, effect, after, issued, re
                 or rejected.seq <= minimum or rejected.dispatch is not None):
             return False
         minimum = rejected.seq
+    if not isinstance(after, MineflayerObservation):
+        return False
     proof = after.snapshot.effect_release
+    linked = (
+        after.kind == "probe" and after.request_id == _id(ref, f"effect_release:{effect}")
+        or after.kind in PASSIVE_EFFECT_RELEASE_KINDS and after.request_id is None
+    )
     return (proof is not None and proof.action_id == _id(ref, effect)
             and proof.actor == before.snapshot.actor
             and after.snapshot.actor == before.snapshot.actor
-            and after.session_id == before.session_id and after.kind == "probe"
-            and after.request_id == _id(ref, f"effect_release:{effect}")
-            and after.seq > minimum
+            and after.session_id == before.session_id and linked and after.seq > minimum
             and (operation != "BRACE" or after.snapshot.defense_active is not True))
+
+
+@dataclass(frozen=True, slots=True)
+class PendingEffectRelease:
+    """One attempted effect writer, not a retry or an observed result."""
+    ref: Ref
+    operation: str
+    target: str
+    before: MineflayerObservation
+    prefix: tuple[MineflayerEffectResult, ...]
+    effect: str
+    issued: int
+    epoch: int
+    ack: MineflayerEffectResult | None = None
+
+    def matches(self, after):
+        return fresh_release_prefix(
+            self.operation, self.before, self.ref, self.prefix,
+            self.effect, after, self.issued, self.ack,
+        )
+
+    def retire(self, journal, after):
+        return journal.retire_released_effect(
+            self.ref, self.operation, self.target, self.before,
+            self.prefix, after, (self.effect, self.issued, self.ack),
+        )
 
 
 def _observed_scopes(snapshot):
@@ -315,7 +350,8 @@ class EffectJournal(MoveJournal):
             expected = self._archive(db, "effects", row, "EFFECT_AUTHORITY_RELEASED", dict(
                 actor=asdict(actor), before=before.seq, ack=asdict(ack) if ack else None,
                 acks=[asdict(a) for a in acks], probe=after.seq, probe_id=after.request_id,
-                **({"effect_release": asdict(after.snapshot.effect_release), "issued": issued} if fresh else {}),
+                **({"effect_release": asdict(after.snapshot.effect_release), "issued": issued,
+                    "observation_kind": after.kind} if fresh else {}),
             ))
         if not self._retired_readback(expected) or not self.ready():
             raise MoveHold("unknown effect retirement not confirmed")
@@ -490,7 +526,8 @@ def evidence(operation, target, before, after, hurt, ack_seq):
     return None
 
 
-async def perform_effect(channel, journal, ref, operation, target, valid, *, stopping=lambda: False, emergency=False):
+async def perform_effect(channel, journal, ref, operation, target, valid, *, stopping=lambda: False,
+                         emergency=False, release_witness=lambda pending: None):
     """Single issue. Only independently observed effects close a reservation."""
     epoch = channel.epoch
     try:
@@ -675,6 +712,11 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
         if not acks and (not channel.live or channel.epoch != epoch or channel._waiting is not None):
             await unissued(StaleBeforeDispatch("native owner unavailable before first effect"))
         key = _id(ref, effect)
+        # Keep this exact send prefix only as a potential authority-release
+        # correlation. If the ordinary operation fails, the owner may later
+        # accept a separately witnessed terminal without replaying this send.
+        pending = PendingEffectRelease(ref, operation, target, before, tuple(acks), effect, issued, epoch)
+        release_witness(pending)
         dispatch_phase(ref, operation, "EFFECT_CALLBACK", effect=effect, action_id=key)
         try:
             ack = await channel.exchange(epoch, key, effect, send, witness=before.request_id, **fields)
@@ -710,6 +752,7 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
             # The timed-out call is never re-issued. If the receive owner
             # survives, only independently linked terminal evidence can retire it.
             return await retire_fresh(effect)
+        release_witness(replace(pending, ack=ack))
         dispatch_phase(ref, operation, "EFFECT_REPLY", effect=effect, action_id=key, seq=ack.seq,
                        result=ack.result, certainty=ack.dispatch, error=ack.error,
                        authority_released=ack.authority_released)

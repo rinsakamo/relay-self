@@ -219,6 +219,7 @@ class RunningQuestion:
     missing_target: TargetNeed | None = None
     hard_revoked: bool = False
     historical_reason: str | None = None
+    channel_scope: tuple | None = None
 
 
 class TargetMatch(StrEnum):
@@ -249,6 +250,9 @@ class Schema:
     def __init__(self, replace, *, frontier=False, danger_known=None, subject_judgement=None):
         self.replace = replace
         self.talk_enabled = False
+        self.speech_binding = lambda frame, speech, target=None: SpeechBinding(frame.session_id, speech, target)
+        self.speech_target = lambda frame, speech, audience: TalkTarget(Topic.observed(speech.words), audience, speech.route)
+        self.speech_can_talk = lambda _frame, _speech: self.talk_enabled
         self.talk_strength = lambda _binding, base: base
         self._danger_known = danger_known or (lambda kind, hint: hint if kind is not None else None)
         self.danger_status = None
@@ -279,7 +283,9 @@ class Schema:
         self._look_target = None
         self._look_sampled = set()
         self._look_pose = None
-        self._look_reopened = False
+        self._look_rechecked = {}
+        self._look_basis = {}
+        self._look_witnesses = {}
         self._walk_offer = None
         self._home_offer = None
         self._home_binding = None
@@ -487,8 +493,11 @@ class Schema:
             if pose != self._look_pose:
                 self._look_pose = pose
                 self._look_sampled.clear()
-                self._look_reopened = False
-            if view.witness is not None:
+                self._look_rechecked.clear()
+                self._look_basis.clear()
+                self._look_witnesses.clear()
+            if view.witness is not None and self._look_witnesses.get(view.target) != view.witness:
+                self._look_witnesses[view.target] = view.witness
                 self._look_sampled.add(view.target)
         targets = self.available_looks(perception) if view is not None else ()
         if targets == self._look_target:
@@ -498,20 +507,29 @@ class Schema:
                           "まだ見ていない方向の少し遠くを確かめたい", perception.sequence))
         return True
 
-    def reconsider_look(self, perception, operations):
-        """One fresh viewpoint opportunity at a still unresolved motion pose.
+    def look_observation_basis(self, target):
+        return self._look_basis.get(target)
 
-        Normal observations/coverage remain intact. A read-only route refusal
-        or a declined speculative page can motivate renewed observation, but
-        neither is a grant, and repeated identical samples cannot reopen it.
+    def reconsider_look(self, perception, operations, bases, *, exhausted=False):
+        """Reobserve a sampled direction only for a new, related premise.
+
+        A failed/missing route is not permission to move. Keep coverage and
+        other directions intact; repeated Perception ticks and the passage
+        of time cannot spend another opportunity on identical evidence.
         """
-        if "LOOK" not in operations or not look_targets(perception):
+        if "LOOK" not in operations or not bases:
             return False
         self.observe_look(perception, operations)
-        if self.available_looks(perception) or self._look_reopened:
+        if self.available_looks(perception) and not exhausted:
             return False
-        self._look_reopened = True
-        self._look_sampled.clear()
+        for target in look_targets(perception):
+            basis = bases.get(target)
+            if (basis is None or target not in self._look_sampled
+                    or (target, basis) in self._look_rechecked):
+                continue
+            remember_recent(self._look_rechecked, (target, basis), True, 256)
+            self._look_basis[target] = basis
+            self._look_sampled.discard(target)
         return self.observe_look(perception, operations)
 
     def observe_unexamined_area(self, body_epoch, sequence, unexamined):
@@ -1189,13 +1207,13 @@ class Schema:
             # Minimal detector only: no text is interpreted as an instruction or identity.
             question = speech.text.rstrip().endswith(("?", "？"))
             label = "質問への応答を検討" if question else "発話への応答を検討"
-            binding = SpeechBinding(frame.session_id, speech)
+            binding = self.speech_binding(frame, speech)
             key = CHAT_GOAL
-            if self.talk_enabled and speech.speaker is not None:
+            if self.speech_can_talk(frame, speech) and speech.speaker is not None:
                 audience = Audience("INDIVIDUAL", (speech.speaker,),
                                     (speech.display_name,) if speech.display_name else ())
-                target = TalkTarget(Topic.observed(speech.words), audience, speech.route)
-                binding = SpeechBinding(frame.session_id, speech, target)
+                target = self.speech_target(frame, speech, audience)
+                binding = self.speech_binding(frame, speech, target)
                 key = target.key(speech.sequence)
             strength = 0.5 if question else 0.3
             if binding.talk is not None:

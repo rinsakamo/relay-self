@@ -197,3 +197,19 @@ test('wire-bound preexecution proof requires published death; malformed actor an
  assert.ok(!f.fence.accepts(c,f.actor()))
  assert.equal(f.fence.retiredCommand(c),null)
 })
+
+test('positive passive writer retirement follows the same fence without a new probe or write',()=>{
+ const f=fixture(),a=f.actor(),c={type:'effect',effect:'place_oak_plank',witness:'run:before',action_id:'run:place_oak_plank'}
+ let released=false
+ f.fence.capture(c);f.fence.begin()
+ assert.equal(f.fence.rememberEffect(c,a,()=>released),true)
+ assert.equal(f.fence.effectProof(undefined,a,true),null)
+ f.fence.end()
+ assert.equal(f.fence.effectProof(undefined,a,true),null)
+ released=true
+ assert.deepEqual(f.fence.effectProof(undefined,a,true),{action_id:c.action_id,actor:{entity_id:a.id,spawn_seq:a.since}})
+ assert.equal(f.fence.effectProof(undefined,a),null)
+ assert.equal(f.fence.effectProof('foreign:effect_release:place_oak_plank',a,true),null)
+ f.fence.capture({type:'effect',effect:'dig_block'})
+ assert.equal(f.fence.effectProof(undefined,a,true),null)
+})

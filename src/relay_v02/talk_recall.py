@@ -85,7 +85,7 @@ def _surface_normalize(value):
     return normalize("NFKC", value).casefold().translate(_KANA_TRANSLATION)
 
 
-def _terms(values, *, prose=False):
+def surface_terms(values, *, prose=False):
     """Language-neutral normalized surface evidence, not semantic translation.
 
     Prose is weaker than an explicit typed label. Short ASCII fragments and
@@ -99,7 +99,7 @@ def _terms(values, *, prose=False):
 
 
 def _label_terms(forms):
-    return _terms(forms, prose=True) | frozenset(
+    return surface_terms(forms, prose=True) | frozenset(
         _surface_normalize(form) for form in forms
         if len(form) > 1 and all(0x3040 <= ord(ch) <= 0x309f for ch in _surface_normalize(form)))
 
@@ -110,7 +110,7 @@ def talk_search_terms(binding, history):
     """
     target = binding.talk
     speech = binding.speech
-    direct = _terms((*target.topic.terms, *(word for _, _, word in getattr(speech, "words", ()))))
+    direct = surface_terms((*target.topic.terms, *(word for _, _, word in getattr(speech, "words", ()))))
     previous = frozenset()
     if getattr(speech, "response_to", None):
         # Reuse the accepted same-viewer dialogue projection, whose identity,
@@ -128,7 +128,7 @@ def talk_search_terms(binding, history):
             sequence = delivered["payload"].get("speech_sequence")
             for exchange in recent_dialogue(binding, history):
                 if exchange.speech_sequence == sequence and exchange.output_event_id is not None:
-                    previous = _terms((exchange.viewer_text,))
+                    previous = surface_terms((exchange.viewer_text,))
                     break
     return direct, previous
 
@@ -202,7 +202,7 @@ def related_candidates(rows, terms, previous=(), *, limit=2, source_text=None,
     for row in rows:
         for field, keys in values(row).items():
             for key in keys:
-                for word in _terms((key,)):
+                for word in surface_terms((key,)):
                     owners.setdefault((field, word), set()).add(key)
         for key, forms in row.local_subject_labels:
             for word in _label_terms(forms):
@@ -214,7 +214,7 @@ def related_candidates(rows, terms, previous=(), *, limit=2, source_text=None,
                 owners.setdefault((field, word), set()).add(key)
 
     def field_terms(row, field, keys):
-        found = _terms(keys)
+        found = surface_terms(keys)
         if field == "subject":
             for key, forms in row.local_subject_labels:
                 if key in keys:
@@ -232,14 +232,14 @@ def related_candidates(rows, terms, previous=(), *, limit=2, source_text=None,
 
     candidates = [(row, {field: field_terms(row, field, keys)
                          for field, keys in values(row).items()}) for row in rows]
-    kinds = {kind for kind in RECALL_KINDS if _terms((kind,)) & terms}
+    kinds = {kind for kind in RECALL_KINDS if surface_terms((kind,)) & terms}
     kinds |= {row.kind for row, fields in candidates if fields["kind"] & terms}
     skills = {row.skill for row, fields in candidates if row.skill and fields["skill"] & terms}
     outcomes = {row.outcome for row, fields in candidates if row.outcome and fields["outcome"] & terms}
     worlds = frozenset().union(*(fields["world"] for _, fields in candidates)) & terms
     topics = frozenset().union(*(fields["topic"] for row, fields in candidates
                                  if row.kind in ("EXPERIENCE", "KNOWLEDGE"))) & terms
-    recognized = frozenset().union(_terms(RECALL_KINDS), *(terms_ for _, fields in candidates
+    recognized = frozenset().union(surface_terms(RECALL_KINDS), *(terms_ for _, fields in candidates
                        for key, terms_ in fields.items() if key != "subject"))
     ranked, eligible = [], []
     for index, (row, fields) in enumerate(candidates):
@@ -255,7 +255,7 @@ def related_candidates(rows, terms, previous=(), *, limit=2, source_text=None,
                                        if field not in ("subject", "kind")))
         subject_hits = terms & subject
         selector_hits = terms & selectors
-        text_hits = terms & _terms((row.projection.get("text"),), prose=True)
+        text_hits = terms & surface_terms((row.projection.get("text"),), prose=True)
         concrete_subject = (row.kind == "KNOWLEDGE"
             or bool(set(row.projection.get("subject", {})) & {"item", "material", "product"}))
         if index in exact:
@@ -264,6 +264,7 @@ def related_candidates(rows, terms, previous=(), *, limit=2, source_text=None,
         elif subject_hits:
             tier = 3
         elif (len(text_hits) >= 2
+              or row.kind in ("UNDERSTANDING", "WILL") and fields["topic"] & terms
               or row.kind == "EXPERIENCE" and not concrete_subject and fields["skill"] & terms
               or row.kind in ("UNDERSTANDING", "WILL") and row.kind in kinds):
             tier = 2
@@ -304,4 +305,6 @@ def related_candidates(rows, terms, previous=(), *, limit=2, source_text=None,
     if strongest >= 3 or lexical and terms <= recognized or semantic is None or not eligible:
         return contextual_lexical()
     approximate = semantic(tuple(eligible), semantic_text or source_text, limit=limit)
+    if lexical and approximate and approximate[0].projection.get("retrieval_basis") == "DREAM_CUE_CANDIDATE":
+        return contextual_lexical()
     return approximate or contextual_lexical()

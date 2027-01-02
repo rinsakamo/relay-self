@@ -46,3 +46,14 @@ test('versioned locale resource hash verified; corrupt/missing/wrong version is 
     assert.deepEqual(clientLanguages(root,'1.21.8',['ja_jp']),[])
   } finally {rmSync(root,{force:true,recursive:true})}
 })
+
+
+test('correlated LOOK registry names are positive, exact types only',()=>{
+  const look={...sample,readiness:{hand:false,nearby:false},observed_objects:null,
+    look_focus:{sample:{witness:'r:before',entities:[{kind:'salmon'},{kind:'player'}],
+      terrain:[{block:'oak_log'},{block:'cave_air'}],front_surface:{block:'stone'}}}}
+  assert.deepEqual(project(look).map(r=>r.kind+':'+r.subject),
+    ['entity:salmon','block:oak_log','block:stone'])
+  delete look.look_focus.sample.witness
+  assert.deepEqual(project(look),[])
+})

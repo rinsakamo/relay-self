@@ -1,4 +1,6 @@
+import { previewLifecycle } from './preview/local_viewer.mjs'
 import { clientLanguages, publicDisplayNames } from './v02_display_names.mjs'
+import { prepareMicrosoft, silenceMicrosoftDiagnostics, microsoftDiagnostic, MICROSOFT_BODY_UNVERIFIED } from './v02_microsoft_auth.mjs'
 import { bodyFence, controlsReleased, terminalAuthorityEffects } from './v02_body_fence.mjs'
 import { nativeMenu, menuEffects } from './v02_menu_physical.mjs'
 import { nativePlacedChest, serverPlacedChest } from './v02_placed_chest.mjs'
@@ -55,6 +57,22 @@ import {
   snapshotFromBot
 } from './protocol.mjs'
 
+let config
+try {
+  config = parseArgs(process.argv.slice(2))
+} catch (error) {
+  process.stderr.write('invalid adapter arguments: ' + String(error.message || error) + '\n')
+  process.exit(2)
+}
+
+// Before requiring any auth/debug libraries. Offline behavior is unchanged.
+if(config.auth==='microsoft'){
+  silenceMicrosoftDiagnostics()
+  const failUnexpected=()=>{process.stderr.write('MICROSOFT_ADAPTER_ERROR\n');process.exit(2)}
+  process.once('uncaughtException',failUnexpected)
+  process.once('unhandledRejection',failUnexpected)
+}
+
 const EXPECTED_MINEFLAYER_VERSION = '4.39.0'
 const require = createRequire(import.meta.url)
 const mineflayer = require('mineflayer')
@@ -70,13 +88,6 @@ if (mineflayerPackage.version !== EXPECTED_MINEFLAYER_VERSION) {
   process.exit(2)
 }
 
-let config
-try {
-  config = parseArgs(process.argv.slice(2))
-} catch (error) {
-  process.stderr.write('invalid adapter arguments: ' + String(error.message || error) + '\n')
-  process.exit(2)
-}
 
 const clientDisplayLanguages = clientLanguages(process.env.RELAY_MINECRAFT_CLIENT_ROOT,
   config.version ?? '', (process.env.RELAY_MINECRAFT_LANGUAGES ?? 'ja_jp').split(','))
@@ -109,7 +120,9 @@ function emit (type, payload = {}) {
 }
 
 function emitAdapterError (error) {
-  const message = String(error && error.message ? error.message : error)
+  const message = config.auth==='microsoft'
+    ? microsoftDiagnostic(error,config.port)
+    : String(error && error.message ? error.message : error)
   process.stderr.write(message + '\n')
   emit('adapter_error', { message })
 }
@@ -134,6 +147,14 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
           snapshot.defense_used=defense.used({action_id:effectReleased.action_id})
       }
     }
+    // A delayed quiescent observation can settle old writer authority
+    // after the host's original read was inconclusive. Never attach a
+    // success/readback or a new-body proof to this passive certificate.
+    if (spawned && pulseReady && requestId===undefined &&
+        !['probe','spawn','death','respawn'].includes(kind)) {
+      const released=fence.effectProof(undefined,actor,true)
+      if(released)snapshot.effect_release=released
+    }
     if (spawned && pulseReady && kind==='spawn' && retiredBody) snapshot.retired_body=retiredBody
     let sight
     if (spawned && pulseReady && snapshot.health > 0 && !closing) {
@@ -145,15 +166,15 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
       enrichObservedObjects(snapshot, items, seq, columns.level(), columns.epoch(), sight)
       if (kind === 'respawn') delete snapshot.observed_objects
     } else if (kind === 'surroundings') return
-    if (spawned && pulseReady && kind !== 'respawn' && config.version) {
-      const names = publicDisplayNames(snapshot, bot.registry, config.version, clientDisplayLanguages)
-      if (names.length) snapshot.display_names = names
-    }
     if (look) {
       const ready = kind !== 'respawn' && kind !== 'forcedMove' && kind !== 'death' &&
         lookAvailable()
       const view = kind === 'probe' ? look.read(requestId, seq, ready, sight?.frontSurface) : ready ? look.view() : null
       if (view) snapshot.look_focus = view
+    }
+    if (spawned && pulseReady && kind !== 'respawn' && config.version) {
+      const names = publicDisplayNames(snapshot, bot.registry, config.version, clientDisplayLanguages)
+      if (names.length) snapshot.display_names = names
     }
     const lifeReady = bed && spawned && pulseReady && snapshot.health > 0
     if (bed && (!lifeReady || lastLifeTick === null)) snapshot.time = null
@@ -296,7 +317,27 @@ emit('adapter_started', {
   config
 })
 
+let microsoft=null
+if(config.auth==='microsoft'){
+  try {
+    const prepared=prepareMicrosoft(config)
+    microsoft=prepared.connection
+    // The auth lease remains owned until the Native child exits; pending
+    // upstream auth cannot race an owner's separate profile login.
+    process.once('exit',()=>{try{prepared.release()}catch{}})
+    process.once('SIGTERM',()=>process.exit(143))
+    process.once('SIGINT',()=>process.exit(130))
+    Object.assign(options,microsoft.options)
+  } catch(error){
+    emitAdapterError(error)
+    // Flush the bounded startup diagnostic before exiting, with no game
+    // socket or body authority granted. No device-code text is emitted.
+    await new Promise(resolve=>process.stdout.write('',resolve))
+    process.exit(2)
+  }
+}
 const bot = mineflayer.createBot(options)
+const preview = previewLifecycle(bot, config)
 const columns = loadedLifeColumns(bot)
 const playerWindow = config.creation || config.equipment || config.release || config.agro
   ? checkedPlayerWindow(bot) : null
@@ -350,6 +391,7 @@ function abortUnsafeBody(cleared){
   fence.abortIfUnsafe(cleared,()=>{
     bodyAborted=true
     pulseReady=spawned=false
+    preview.retire()
     // Pinned client.end closes the serializer synchronously; don't let
     // old asynchronous helpers produce a mutation or receipt on a new body.
     bot.end('RelaySelf old body authority unconfirmed')
@@ -370,6 +412,19 @@ const step = config.move === 'observed_steps' ? observedSteps(bot, movePulse, co
 const corridor = config.move === 'home_corridor' ? homeCorridor(bot, columns, movePulse) : null
 const freshInventory = attachRestoreInventoryGate(bot, returning => {
   if (closing || ended || parentGone || bodyAborted) return
+  // Match the authenticated Java session to the server's actual encrypted
+  // body before any spawn observation, fence or action can be granted.
+  if(microsoft&&!microsoft.admits(bot)){
+    microsoft.stop()
+    fence.invalidate()
+    spawned=pulseReady=false
+    bodyAborted=true
+    preview.close()
+    clearBodyControls()
+    emitAdapterError(new Error(MICROSOFT_BODY_UNVERIFIED))
+    bot.end(MICROSOFT_BODY_UNVERIFIED)
+    return
+  }
   // Keep old coordinates and slots off the wire even on the lifecycle marker.
   if (returning) emitObservation('respawn')
   spawned = true
@@ -388,11 +443,16 @@ const freshInventory = attachRestoreInventoryGate(bot, returning => {
     // Old controller still has authority or cannot be proved released.
     fence.invalidate()
     pulseReady=false
+    preview.retire()
     emitAdapterError(new Error('old_move_controller_unreleased'))
     return
   }
   if (bed) lastLifeTick = null
-  emitObservation('spawn',undefined,undefined,false,undefined,undefined,retiredBody)
+  // Only a successfully published, admitted Native spawn opens a passive
+  // preview. The renderer cannot make an unverified body current.
+  if (emitObservation('spawn',undefined,undefined,false,undefined,undefined,retiredBody) !== undefined) {
+    preview.spawn()
+  }
 }, () => {
   if (spawned && pulseReady) emitObservation('inventory')
 }, actorLost, config.version === '1.21.8' ? () => seq : null, () => {
@@ -527,7 +587,7 @@ function actorLost () {
   fence.invalidate()
   release?.invalidate()
   menu?.invalidate()
-  if (!spawned) return
+  if (!spawned) { preview.retire(); return }
   gather?.cancel()
   step?.close()
   sleep?.clear()
@@ -539,6 +599,7 @@ function actorLost () {
   chat.reset()
   const cleared=clearBodyControls()
   abortUnsafeBody(cleared)
+  preview.retire()
   emitAdapterError(new Error('current_body_replaced'))
 }
 
@@ -599,6 +660,7 @@ bot.on('death', () => {
   fence.death(actor,deathSeq,cleared)
   spawned = false
   abortUnsafeBody(cleared)
+  preview.retire()
 })
 
 bot.on('respawn', () => {
@@ -618,15 +680,18 @@ bot.on('respawn', () => {
   abortUnsafeBody(cleared)
   // A lifecycle marker is not a body grant, even for legacy untimed commands.
   spawned = false
+  preview.retire()
 })
 
 bot.on('error', (error) => {
+  if(microsoft&&!spawned)microsoft.stop()
   nativeErrorVersion++
   fence.clearEffectRelease()
   emitAdapterError(error)
 })
 
 bot.on('end', (reason) => {
+  microsoft?.stop()
   fence.invalidate()
   release?.invalidate()
   menu?.invalidate()
@@ -638,7 +703,10 @@ bot.on('end', (reason) => {
   pulseReady = false
   movePulse.stop()
   spawned = false
-  emit('connection_end', { reason: String(reason || 'connection ended') })
+  preview.close()
+  const endedReason = config.auth==='microsoft' && !['Server closed','Server shutting down'].includes(reason)
+    ? (closing?'RelaySelf adapter shutdown':'authenticated connection ended') : String(reason || 'connection ended')
+  emit('connection_end', { reason: endedReason })
   if (inputReader !== null) inputReader.close()
   process.exitCode = closing && !parentGone ? 0 : 3
 })
@@ -687,16 +755,23 @@ async function handleEffect (command) {
   // never proof of success or no effect: equipment, inventory or a block
   // may already have changed. Only explicitly audited providers can mark
   // writerEnded, after all awaited sends and their own cleanup.
-  const terminalBinding=()=>{ try { return Boolean(terminalAuthorityEffects.has(command.effect) && dispatched && writerEnded && prepared &&
-    prepared.witness===witness && samePreparedBody() &&
-    prepared.world===bot.world && prepared.level===columns.level() && prepared.epoch===columns.epoch() &&
-    nativeErrorVersion===prepared.errorVersion && prepared.transport &&
-    bot._client===prepared.client && bot._client.serializer===prepared.serializer &&
-    bot._client.socket===prepared.socket &&
-    command.witness?.endsWith(':before') && command.action_id===command.witness.slice(0,-7)+':'+command.effect &&
-    fence.terminal(command,actor))
-    } catch { return false }
+  const terminalBindingFailure=()=>{ try {
+    if(!terminalAuthorityEffects.has(command.effect) || !dispatched || !writerEnded || !prepared)
+      return 'WRITER_END_UNCONFIRMED'
+    if(prepared.witness!==witness)return 'WITNESS_REPLACED'
+    if(!samePreparedBody())return 'CURRENT_BODY_UNCONFIRMED'
+    if(prepared.world!==bot.world || prepared.level!==columns.level() || prepared.epoch!==columns.epoch())
+      return 'WORLD_BINDING_CHANGED'
+    if(nativeErrorVersion!==prepared.errorVersion || !prepared.transport)return 'TRANSPORT_BINDING_CHANGED'
+    if(bot._client!==prepared.client || bot._client.serializer!==prepared.serializer || bot._client.socket!==prepared.socket)
+      return 'TRANSPORT_OWNER_CHANGED'
+    if(!command.witness?.endsWith(':before') || command.action_id!==command.witness.slice(0,-7)+':'+command.effect)
+      return 'REQUEST_BINDING_CHANGED'
+    if(!fence.terminal(command,actor))return 'QUEUED_BODY_BINDING_CHANGED'
+    return null
+    } catch { return 'CURRENT_STATE_UNREADABLE' }
   }
+  const terminalBinding=()=>terminalBindingFailure()===null
   const releaseReadback=()=>{ try { return Boolean(prepared && sameEffectBody() &&
     prepared.world===bot.world && prepared.level===columns.level() && prepared.epoch===columns.epoch() &&
     nativeErrorVersion===prepared.errorVersion && prepared.transport && transportCurrent() &&
@@ -709,12 +784,11 @@ async function handleEffect (command) {
   }
   const authorityReleased=()=>terminalBinding()&&releaseReadback()
   const retainTerminal=()=>{
-    const bound=terminalBinding()
-    if(bound)fence.rememberEffect(command,actor,releaseReadback)
+    const bindingFailure=terminalBindingFailure()
+    if(bindingFailure===null)fence.rememberEffect(command,actor,releaseReadback)
     if(terminalAuthorityEffects.has(command.effect) && dispatched && !authorityReleased()){
-      let reason='TERMINAL_BINDING_MISMATCH'
-      if(!writerEnded)reason='WRITER_END_UNCONFIRMED'
-      else if(bound){
+      let reason=bindingFailure??'CURRENT_STATE_UNREADABLE'
+      if(bindingFailure===null){
         try {
           if(!transportCurrent())reason='TRANSPORT_UNCONFIRMED'
           else if(!controlsReleased(bot,movePulse))reason='CONTROLS_ACTIVE'
@@ -1013,6 +1087,8 @@ async function handleEffect (command) {
 function handleShutdown () {
   // Latch before any callback can resume; no in-flight command retains authority.
   closing = true
+  preview.close()
+  microsoft?.stop()
   fence.invalidate()
   pulseReady = false
   try {
@@ -1030,7 +1106,7 @@ function handleShutdown () {
   } finally {
     // Pinned protocol end synchronously closes the outbound serializer. A
     // multi-click plugin already in flight cannot emit a follow-up write.
-    bot.end('RelaySelf adapter shutdown')
+    try { bot.end('RelaySelf adapter shutdown') } finally { preview.close() }
   }
 }
 
@@ -1104,6 +1180,7 @@ inputReader = readline.createInterface({
 
 const lostParent = onParentLoss(bot, movePulse, () => {
   closing = parentGone = true
+  microsoft?.stop()
   fence.invalidate()
   gather?.cancel()
   sleep?.clear()
@@ -1113,6 +1190,7 @@ const lostParent = onParentLoss(bot, movePulse, () => {
   chat.reset()
   pulseReady = false
   witness = null
+  preview.close()
   process.exitCode = 3
 })
 function disconnectParent () {

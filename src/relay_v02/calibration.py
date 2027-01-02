@@ -227,6 +227,30 @@ def calibration_inputs():
     return tuple(s for s, _ in cases), tuple(t for _, group in cases for t in group)
 
 
+def talk_calibration_input():
+    """A real synthetic shared TALK context, with no authorized past evidence."""
+    from .disclosure import SharedContext
+    from .talk import Audience, TalkTarget, Topic
+
+    p = Perception(_id(610), _id(611))
+    cap = Capability(p, SimpleNamespace())
+    cap.operations = frozenset({"CHAT"})
+    soul = Soul("わたしは試験用のSelf。自分の経験と人から聞いた話を区別したい。")
+    state = SimpleNamespace(self_id=p.self_id, soul=soul,
+                            continuity=Continuity(), understanding=Understanding.initial(()))
+    speech = Speech(1, "前に一緒に見た場所を覚えている？", "viewer", "synthetic")
+    p.receive(Frame(p.self_id, p.session_id, 1, 1700000000000,
+                    (State("InterfaceReady", 1),), (speech,)))
+    target = TalkTarget(Topic.observed(speech.words), Audience("INDIVIDUAL", ("viewer",)), speech.route)
+    binding = SpeechBinding(p.session_id, speech, target)
+    context = Context(state, cap, disclosure=SharedContext(p.self_id, soul.version))
+    ref = Ref(p.self_id, p.session_id, _id(612), _id(613))
+    request = context.compile_reply(binding, ref, 4096, minimum=True, talk_remaining=1)
+    if request is None or not request.shared_context or request.shared_observations:
+        raise ValueError("ordinary shared TALK calibration context unavailable")
+    return request
+
+
 def question_calibration_inputs():
     """Measure ordinary QUESTION's real Context and strict response contract.
 
@@ -583,3 +607,89 @@ def move_intent_calibration_inputs():
     if request is None or request.structured_output or request.action_refs:
         raise ValueError("direction uncertainty QUESTION calibration input unavailable")
     return (prompt, tuple(options)), request
+
+
+
+def dream_cue_calibration_input():
+    """Append one ordinary DREAM context; preserve all prior seventeen probes."""
+    from .decision import Candidate, Goal, Skill
+    from .dream_experience import DreamExperience
+
+    self_id, session = _id(800), _id(801)
+    experience = DreamExperience(
+        f"{_id(802)}:{_id(803)}", "EAT", "EAT", "SUCCESS", "OBSERVED_CONSUMPTION",
+        "2026-12-01T00:00:00+00:00", "PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN",
+        session, target=(("item", "bread"),),
+        facts=(("hunger_before", 12), ("hunger_after", 16)),
+        observed_level="minecraft:overworld",
+    )
+    owner = SimpleNamespace(self_id=self_id, session_id=session, body_epoch=1, body_sequence=5)
+    state = SimpleNamespace(generation=2, understanding=_notes(()),
+                            soul=Soul("わたしは経験を慎重に振り返る。"))
+    goal = Goal("recovery:RECOVER:self", .4, "回復したい", 4)
+    candidate = Candidate(Skill("DREAM", "THINK", "Resting", "rest:4", profile="THINK"),
+                          goal.goal_id, goal.strength)
+    cap = SimpleNamespace(perception=owner, memory=SimpleNamespace(dream_candidates=lambda *_: (experience,)),
+                          goals={goal.goal_id: goal}, rest_opening=4, dream=lambda: candidate,
+                          current=lambda: {"health": 12, "stationary": 1, "resting": 1})
+    request = Context(state, cap).compile_dream(candidate, Ref(self_id, session, _id(804), _id(805)), 4096)
+    if request is None or len(request.experience_refs) != 1:
+        raise ValueError("ordinary DREAM cue calibration context unavailable")
+    return request
+
+
+def viewer_claim_calibration_input(*, recall=False):
+    """A synthetic accepted self-report on the actual minimum TALK path."""
+    from .dialogue_memory import DialogueFact
+    from .disclosure import SharedContext
+    from .talk import Audience, TalkTarget, Topic
+
+    p = Perception(_id(910), _id(911))
+    report = DialogueFact("synthetic", "viewer", "名前", "ミナ", 1, "FRESH", True,
+                          "訂正後の名前はミナ。", "2026-12-01T00:00:00.000000+00:00")
+    memory = SimpleNamespace(dialogue_facts=lambda *_a, **_k: (report,)) if recall else SimpleNamespace()
+    cap = Capability(p, memory)
+    cap.operations = frozenset({"CHAT"})
+    soul = Soul("わたしは試験用のSelf。視聴者の情報と自分の情報を区別する。")
+    state = SimpleNamespace(self_id=p.self_id, soul=soul, continuity=Continuity(),
+                            understanding=Understanding.initial(()))
+    speech = Speech(1, "前に教えたわたしの名前、覚えている？" if recall else "わたしの名前はミナだよ。",
+                    "viewer", "synthetic")
+    p.receive(Frame(p.self_id, p.session_id, 1, 1700000000000,
+                    (State("InterfaceReady", 1),), (speech,)))
+    state.continuity.record(p.session_id, "SPEECH_CONTACT_OBSERVED", "Perception",
+                            dict(target=speech.speaker, route=speech.route, speech_sequence=1,
+                                 frame_sequence=1, response_to=None, text=speech.text,
+                                 relationship=True, reaction=None))
+    target = TalkTarget(Topic.observed(speech.words), Audience("INDIVIDUAL", ("viewer",)), speech.route)
+    binding = SpeechBinding(p.session_id, speech, target)
+    context = Context(state, cap, disclosure=SharedContext(p.self_id, soul.version,
+                                                           relationship_scope=speech.route))
+    request = context.compile_reply(binding, Ref(p.self_id, p.session_id, _id(912), _id(913)),
+                                    4096, minimum=True, talk_remaining=1)
+    if request is None or not request.dialogue_claim_enabled or recall and request.viewer_facts != (report,):
+        raise ValueError("ordinary TALK viewer source calibration unavailable")
+    return request
+
+
+def viewer_dream_calibration_input(*, recover=False):
+    """Measure the actual isolated DREAM viewer/source protocol."""
+    from .decision import Candidate, Goal, Skill
+    from .dialogue_memory import DialogueClaim, DreamDialogue
+
+    self_id, session = _id(920), _id(921)
+    report = DialogueClaim("趣味", "ボルダリング", "わたしの趣味はボルダリングだよ。")
+    dialogue = DreamDialogue(f"{_id(922)}:{_id(923)}", session, "a"*64, report.quote, None if recover else report)
+    owner = SimpleNamespace(self_id=self_id, session_id=session, body_epoch=1, body_sequence=5)
+    state = SimpleNamespace(generation=2, understanding=_notes(()),
+                            soul=Soul("わたしは視聴者の情報と自分の情報を区別する。"))
+    goal = Goal("recovery:RECOVER:self", .4, "回復したい", 4)
+    candidate = Candidate(Skill("DREAM", "THINK", "Resting", "rest:4", profile="THINK"),
+                          goal.goal_id, goal.strength)
+    cap = SimpleNamespace(perception=owner, memory=SimpleNamespace(dream_dialogue_candidates=lambda *_: (dialogue,)),
+                          goals={goal.goal_id: goal}, rest_opening=4, dream=lambda: candidate,
+                          current=lambda: {"health": 12, "stationary": 1, "resting": 1})
+    request = Context(state, cap).compile_dream(candidate, Ref(self_id, session, _id(924), _id(925)), 4096)
+    if request is None or request.dialogue_ref != dialogue:
+        raise ValueError("ordinary DREAM viewer source calibration unavailable")
+    return request

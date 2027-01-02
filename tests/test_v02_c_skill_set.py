@@ -201,7 +201,7 @@ def test_registered_c_families_compete_and_share_one_effect_owner(tmp_path, monk
 
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         backend = SelectAvailable()
-        stop, task, session = await started(root, backend, body)
+        stop, task, session = await started(root, backend, body, explore_regions=False)
         try:
             await until(lambda: len(events(session, "RUN_ENDED")) >= len(SKILLS))
             result = events(session, "RUN_ENDED")

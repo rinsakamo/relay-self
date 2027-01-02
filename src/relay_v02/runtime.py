@@ -14,6 +14,8 @@ from .action import Action
 from .area_exploration import validate_idle_seconds
 from .budget import BudgetTargets
 from .capability import Capability
+from .channels import relationship_keys
+from .chat import SpeakingOpportunity, SpeechBinding
 from .cognition import Cognition
 from .context import Context
 from .disclosure import SharedContext
@@ -29,6 +31,7 @@ from .semantic_recall import BekkoCPU
 from .social import SocialSchema
 from .storage import Individual, exclusive, restore
 from .survival import BREATHING_GOAL, COMBAT_GOAL, THREAT_GOAL
+from .talk import TalkTarget, Topic
 
 
 @dataclass
@@ -88,6 +91,12 @@ async def receive(world, session):
             if frame.interface_route is not None:
                 # Only channel callbacks ran. Native pointer/sequence and
                 # physical qualification have not moved.
+                execution.invalidate_channel()
+                # An independently accepted Channel frame changes only the
+                # standalone communication Will's qualified opportunities.
+                cap = execution.capability
+                if cap.will_channel_route is not None and cap.operations == frozenset({"CHAT"}):
+                    cap.refresh_long_goals()
                 execution.notice_observation_opportunity()
                 execution.observe_decision_opportunities(require_hint=True)
                 await asyncio.sleep(0)
@@ -140,8 +149,10 @@ async def receive(world, session):
                     execution.observe_busy_release(frame)
                 execution.observe_decision_opportunities()
             else:
-                # Speech or damage is not a new Body observation. Only a
-                # separately established domain edge may open a decision.
+                # Separate current, qualified channel conditions from physical samples.
+                if execution.capability.current_will_channel_scope() is not None:
+                    if execution.capability.refresh_long_goals():
+                        execution.notice_observation_opportunity()
                 execution.observe_decision_opportunities(require_hint=True)
         await asyncio.sleep(0)
 
@@ -230,7 +241,7 @@ async def _serve(world, session, stop, on_active, triggers, bind_stop):
         quiesce_reflex()
         cognition.shutdown()
         persistence.wake.set()
-        execution.pending.set()
+        execution.pending.set("STOP_REQUESTED")
         # TaskGroup owns child exceptions and cancellation. Only wait for completion here.
         await asyncio.wait((worker,))
         # A cancelled physical Reflex can still need the independent
@@ -287,14 +298,14 @@ async def start(
     control=None,
     profile_preparation: ProfilePreparation | None = None,
     budget_targets: BudgetTargets | None = None,
-    explore_regions: bool = False,
+    explore_regions: bool | None = None,
     idle_explore_seconds: float | None = None,
     idle_clock=None,
     semantic_recall_model_dir: Path | None = None,
 ):
     validate_idle_seconds(idle_explore_seconds)
-    if type(explore_regions) is not bool:
-        raise ValueError("regional exploration requires explicit DEV opt-in")
+    if explore_regions is not None and type(explore_regions) is not bool:
+        raise ValueError("regional exploration must be a boolean or automatic")
     if budget_targets is not None and (
         not isinstance(budget_targets, BudgetTargets) or profile_preparation is None
     ):
@@ -302,6 +313,11 @@ async def start(
     with nullcontext() if locked else exclusive(root):
         state = restore(root)
         activity = activity_owner(world)
+        frontier_supported = getattr(activity, "supports_frontier_move", False) is True
+        # Default to existing frontier exploration on an explicitly capable
+        # physical Body. A deliberate legacy idle profile or OFF is retained.
+        if explore_regions is None:
+            explore_regions = frontier_supported and idle_explore_seconds is None
         channel = communication_owner(world)
         disclosure = getattr(channel, "disclosure", None)
         if disclosure is not None:
@@ -316,7 +332,9 @@ async def start(
                 or getattr(channel, "talk_enabled", False) is not True):
             raise ValueError("parallel presentation requires an explicit TALK disclosure route")
         session_id = str(uuid4())
-        perception = Perception(state.self_id, session_id, interface_route=route)
+        perception = Perception(state.self_id, session_id, interface_route=route,
+                                interface_visibility=getattr(channel, "chat_visibility", "PRIVATE"),
+                                world_visibility=getattr(activity, "chat_visibility", "PUBLIC"))
         with memory(root, state.self_id) as db:
             # Unversioned or unrelated adapters get no external game guidance.
             db.knowledge_domain = getattr(activity, "knowledge_domain", None)
@@ -331,7 +349,7 @@ async def start(
                 cap = Capability(
                     perception, db, explore_regions=explore_regions,
                     idle_explore_seconds=idle_explore_seconds, idle_clock=idle_clock,
-                    frontier_supported=getattr(activity, "supports_frontier_move", False) is True,
+                    frontier_supported=frontier_supported,
                 )
                 cap.understanding = state.understanding
                 cap.long_goals = state.long_goals
@@ -344,18 +362,54 @@ async def start(
                 cap.exploration = schema
                 if disclosure is not None and getattr(channel, "talk_enabled", False) is True:
                     schema.talk_enabled = True
-                    cap.talk_available = channel.talk_available
+                    def available(binding):
+                        if binding.channel is not None and not perception.channel_current(binding):
+                            return False
+                        owner = communication_owner(world, binding)
+                        check = getattr(owner, "talk_available", None)
+                        return callable(check) and check(binding)
+                    cap.talk_available = available
 
                     def talk_strength(binding, base):
-                        # A bounded same-person contact projection on a *new input*,
-                        # not a recurring L1 retrieval or a claim of viewer approval.
+                        # The actual route's grant, not a Studio grant copied
+                        # into a public World reply. Only positive contact evidence.
+                        grant = context.disclosure_for(binding)
+                        if grant is None:
+                            return base
                         try:
-                            relation = db.relationship(binding, disclosure=disclosure,
+                            relation = db.relationship(binding, disclosure=grant,
                                                        recent=state.continuity.history)
                         except (ValueError, sqlite3.Error):
                             return base
                         return base + (0.01 * relation.familiarity if relation is not None else 0.0)
                     schema.talk_strength = talk_strength
+
+                speech_orders = {}  # Bounded, accepted Continuity order; no cross-route sequence comparison.
+
+                def source_channel(frame, source):
+                    return perception.channel_for(frame, source.route) if route is not None else None
+
+                def bind_speech(frame, speech, target=None):
+                    ref = source_channel(frame, speech)
+                    actor = getattr(speech, "actor", None)
+                    aliases = relationship_keys(actor, getattr(world, "actor_links", ())) if ref is not None else ()
+                    return SpeechBinding(frame.session_id, speech, target, channel=ref,
+                                         accepted_order=(speech_orders.get((speech.route, ref.generation, speech.sequence),
+                                                                           state.continuity.sequence) if ref else None),
+                                         relationship_actor=actor.key if actor is not None and ref is not None else None,
+                                         relationship_aliases=aliases)
+
+                def target_speech(frame, speech, audience):
+                    topic = speech.topic if isinstance(speech, SpeakingOpportunity) else Topic.observed(speech.words)
+                    return TalkTarget(topic, audience, speech.route, source_channel(frame, speech))
+
+                if route is not None:
+                    schema.speech_binding = bind_speech
+                    schema.speech_target = target_speech
+                    def can_talk(frame, speech):
+                        owner = communication_owner(world, bind_speech(frame, speech))
+                        return getattr(owner, "talk_enabled", False) is True
+                    schema.speech_can_talk = can_talk
 
                 def combat_scope(frame=None):
                     frame = frame or perception.body_frame
@@ -374,10 +428,13 @@ async def start(
 
                 schema.appraisal.configure_combat(combat_history, combat_observation)
                 context = Context(state, cap, disclosure=disclosure,
-                                  chat_expressions=getattr(channel, "chat_expressions", ()))
+                                  chat_expressions=getattr(channel, "chat_expressions", ()),
+                                  world_disclosure=getattr(world, "world_disclosure", None))
+                context.prepare_understanding()
                 # Local optional CPU model, no runtime network/download.
-                # Only immutable, explicitly granted projections are prepared,
-                # before ordinary decisions. Missing model leaves lexical recall.
+                # Only immutable, explicitly granted projections are prepared.
+                # The existing Memory writer incrementally prepares new sources;
+                # a missing model leaves immediate lexical recall.
                 if disclosure is not None and getattr(channel,"talk_enabled",False) is True:
                     model_dir = semantic_recall_model_dir or os.environ.get("RELAY_BEKKO_MODEL_DIR")
                     if model_dir:
@@ -443,19 +500,44 @@ async def start(
                 # a genuine audience/floor observation as an endogenous goal.
                 speaking_route = (getattr(channel, "route", None) if disclosure is not None
                                   and getattr(channel, "autonomous_chat", False) is True else None)
+                # This is an authenticated existing communication route, not a
+                # new inference engine or owner. Plain E0 broadcasts stay unchanged.
+                cap.will_channel_route = speaking_route
                 social = SocialSchema(cap.replace, speaking_route=speaking_route,
                                       notify=execution.notice_observation_opportunity,
-                                      talk_strength=schema.talk_strength)
+                                      talk_strength=schema.talk_strength,
+                                      **({"speech_binding": bind_speech, "speech_target": target_speech}
+                                         if route is not None else {}))
                 stack.callback(perception.subscribe_frames(social.observe))
+                execution.on_talk_interrupted = social.pause_topic
+                execution.on_talk_delivery = social.note_topic_delivery
+                if speaking_route is not None and callable(getattr(channel, "open_floor", None)):
+                    def open_topic(topic, *, resume=None):
+                        if stop.is_set() or not perception.presentation_current(perception.body_epoch):
+                            return False
+                        try:
+                            return communication_owner(world).open_floor(
+                                session_id=session_id, topic=topic, resume=resume)
+                        except ValueError:
+                            return False
+
+                    def observe_topic(frame):
+                        social.observe_topic(session_id=frame.session_id, epoch=perception.body_epoch,
+                            sequence=perception.body_sequence, safe=perception.body_available
+                            and not cap.witnessed_danger(), live=context._live_activity(),
+                            open_topic=open_topic)
+
+                    stack.callback(perception.subscribe_frames(observe_topic))
+                    def observe_activity_outcome(operation, outcome):
+                        social.observe_outcome(session_id=session_id, epoch=perception.body_epoch,
+                            operation=operation, outcome=outcome, safe=perception.body_available
+                            and not cap.witnessed_danger(), open_topic=open_topic)
+                    execution.on_activity_outcome = observe_activity_outcome
                 if route is not None:
                     stack.callback(perception.subscribe_interface(social.observe))
                 stack.callback(context.subscribe(
-                    execution.notice_observation_opportunity, recovery_notify=execution.pending.set,
-                ))
-                speech_subscribe = (perception.subscribe_frames if route is None
-                                    else perception.subscribe_interface)
-                stack.callback(speech_subscribe(
-                    lambda frame: schema.observe_speech(frame, execution.notice_observation_opportunity)
+                    execution.notice_observation_opportunity,
+                    recovery_notify=lambda: execution.pending.set("BACKEND_RECOVERY"),
                 ))
                 stack.push_async_callback(backend.close)
                 stack.callback(cognition.release_inputs)
@@ -497,18 +579,24 @@ async def start(
                     for speech in frame.speech:
                         if speech.speaker is None or speech.speaker == state.self_id or speech.route is None:
                             continue
-                        scoped = (disclosure is not None and disclosure.relationship_scope is not None
-                                  and speech.route == disclosure.relationship_scope)
+                        bound = bind_speech(frame, speech) if route is not None else SpeechBinding(frame.session_id, speech)
+                        grant = context.disclosure_for(bound)
+                        scoped = (grant is not None and grant.relationship_scope is not None
+                                  and speech.route == grant.relationship_scope)
                         payload = dict(target=speech.speaker, speech_sequence=speech.sequence,
                                        frame_sequence=frame.sequence, route=speech.route,
                                        response_to=speech.response_to)
+                        if bound.channel is not None:
+                            payload.update(bound.channel.evidence())
+                        if scoped and bound.relationship_actor is not None:
+                            payload["relationship_actor"] = bound.relationship_actor
                         if speech.response_to is not None:
                             payload["text"] = speech.text
                             if scoped:
                                 payload.update(relationship=True, reaction=speech.reaction)
                             state.continuity.record(session_id, "SPEECH_RESPONSE_OBSERVED",
                                                     "Perception", payload)
-                        elif disclosure is not None:
+                        elif grant is not None:
                             # A shared dialogue Body has explicitly established
                             # an audience. Keep ordinary unshared Chat retention
                             # unchanged until it also opts into this contract.
@@ -520,13 +608,17 @@ async def start(
                                 payload.update(relationship=True, reaction=None)
                             state.continuity.record(session_id, "SPEECH_CONTACT_OBSERVED",
                                                     "Perception", payload)
+                        if bound.channel is not None:
+                            speech_orders[(speech.route, bound.channel.generation, speech.sequence)] = state.continuity.sequence
+                            if len(speech_orders) > 256:
+                                speech_orders.pop(next(iter(speech_orders)))
+                    schema.observe_speech(frame, execution.notice_observation_opportunity)
 
                 if route is not None:
                     if "CHAT" not in operations:
                         raise ValueError("presentation capability missing")
                     stack.callback(perception.subscribe_interface(observe_response))
-                else:
-                    stack.callback(perception.subscribe_frames(observe_response))
+                stack.callback(perception.subscribe_frames(observe_response))
                 cap.operations = operations
                 cap.imagine_operations = operations  # The declared body profile outlives a respawn.
                 created = schema.observe_creation(perception, operations)

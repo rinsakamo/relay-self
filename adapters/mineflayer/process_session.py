@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 from adapters.mineflayer.python_protocol import (
@@ -58,6 +60,54 @@ class MineflayerProcessIOError(MineflayerProcessError):
     """Raised when JSONL input cannot be delivered to the child process."""
 
 
+@dataclass(frozen=True, slots=True)
+class NativeShutdownReceipt:
+    """Exact joined owner terminal, independent of any individual effect.
+
+    This is produced by the in-process shutdown exchange, not parsed from a
+    log, guessed from a process exit, or a claim that a block changed.
+    """
+    session_id: str
+    ack_seq: int
+    connection_end_seq: int
+    stdin_close_requested: bool
+    stdout_eof: bool
+    exit_code: int
+    fallback_attempted: bool
+
+    def __post_init__(self):
+        if (type(self.session_id) is not str or not self.session_id
+                or type(self.ack_seq) is not int or type(self.connection_end_seq) is not int
+                or not 0 < self.ack_seq < self.connection_end_seq < 2**53
+                or self.stdin_close_requested is not True or self.stdout_eof is not True
+                or type(self.exit_code) is not int or self.exit_code != 0
+                or self.fallback_attempted is not False):
+            raise ValueError("unconfirmed native shutdown owner")
+
+
+@dataclass(frozen=True, slots=True)
+class NativeDisconnectReceipt:
+    """An abnormal but joined terminal owner; no claim of clean shutdown.
+
+    The accepted stream's connection_end is distinct from a dead actor or
+    a nonzero process status alone. No later row, input, or old process may
+    remain active when this receipt is produced.
+    """
+    session_id: str
+    connection_end_seq: int
+    stdin_closed: bool
+    stdout_eof: bool
+    exit_code: int
+
+    def __post_init__(self):
+        if (type(self.session_id) is not str or not self.session_id
+                or type(self.connection_end_seq) is not int
+                or not 0 < self.connection_end_seq < 2**53
+                or self.stdin_closed is not True or self.stdout_eof is not True
+                or type(self.exit_code) is not int):
+            raise ValueError("unconfirmed disconnected native owner")
+
+
 class MineflayerProcessSession:
     """Own one Node/Mineflayer bridge process without adding Self semantics."""
 
@@ -70,6 +120,10 @@ class MineflayerProcessSession:
         self._decoder = MineflayerStreamDecoder()
         self._started: MineflayerAdapterStarted | None = None
         self._receiving = self._closing = self._closed_cleanly = False
+        self._shutdown_receipt: NativeShutdownReceipt | None = None
+        self._connection_end: MineflayerConnectionEnd | None = None
+        self._disconnect_receipt: NativeDisconnectReceipt | None = None
+        self._trailing_terminal_output = False
         self._body_command = ContextVar("mineflayer_body_command", default=None)
 
     @classmethod
@@ -95,8 +149,15 @@ class MineflayerProcessSession:
             )
 
         try:
+            # Do not allow inherited Node debug/preload options to print
+            # Microsoft account responses or tokens before native redaction.
+            env_options = {}
+            if config.auth == "microsoft":
+                blocked = {"DEBUG", "DEBUG_COLORS", "NODE_DEBUG", "NODE_OPTIONS"}
+                env_options["env"] = {key: value for key, value in os.environ.items() if key not in blocked}
             process = await asyncio.create_subprocess_exec(
                 *config.argv(bridge, node_executable=node_executable),
+                **env_options,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=None,
@@ -127,6 +188,9 @@ class MineflayerProcessSession:
                 "Mineflayer bridge did not produce adapter_started"
             )
 
+        if config.auth == "microsoft" and started.config != config:
+            await session.terminate()
+            raise MineflayerProcessStartError("authenticated Mineflayer launch mismatch")
         session._started = started
         return session
 
@@ -174,7 +238,13 @@ class MineflayerProcessSession:
             raise MineflayerProcessIOError(
                 "Mineflayer bridge emitted non-UTF-8 stdout"
             ) from exc
-        return self._decoder.decode(text)
+        if self._connection_end is not None:
+            self._trailing_terminal_output = True
+            raise MineflayerProcessIOError("Mineflayer output after connection end")
+        row = self._decoder.decode(text)
+        if isinstance(row, MineflayerConnectionEnd):
+            self._connection_end = row
+        return row
 
     async def send_set_control(
         self,
@@ -320,6 +390,10 @@ class MineflayerProcessSession:
             retreat_direction=retreat_direction,
         ))
 
+    @property
+    def shutdown_receipt(self) -> NativeShutdownReceipt | None:
+        return self._shutdown_receipt
+
     async def shutdown(self, *, timeout_s: float = 5.0) -> int:
         """Use the sole reader for a terminal request after normal reads have joined."""
 
@@ -372,12 +446,18 @@ class MineflayerProcessSession:
                     raise MineflayerProcessEnded("Mineflayer did not exit cleanly after shutdown")
                 if evidence["connection_end_seq"] is None:
                     raise MineflayerProcessEnded("Mineflayer connection end unconfirmed")
+                self._shutdown_receipt = NativeShutdownReceipt(
+                    evidence["session_id"], evidence["ack_seq"], evidence["connection_end_seq"],
+                    evidence["stdin_close_requested"], evidence["stdout_eof"], code, evidence["fallback_attempted"],
+                )
                 self._closed_cleanly = True
                 evidence.update(status="CLEAN", stage="complete")
                 return code
         except (Exception, asyncio.CancelledError) as exc:
             if self._process.returncode is None:
                 evidence["fallback_attempted"] = True
+                await self.terminate()
+            elif self._connection_end is not None:
                 await self.terminate()
             if isinstance(exc, TimeoutError):
                 raise MineflayerProcessEnded(
@@ -394,11 +474,43 @@ class MineflayerProcessSession:
             except (OSError, ValueError):
                 pass
 
+    @property
+    def disconnect_receipt(self) -> NativeDisconnectReceipt | None:
+        return self._disconnect_receipt
+
     async def terminate(self) -> int:
         """Terminate the owned child without retrying or launching a replacement."""
 
         self._closing = True
-        return await _terminate_child(self._process)
+        end = self._connection_end
+        # Receipt creation here is restricted to the actual, already accepted
+        # terminal row and the same process instance. Do not infer a terminal
+        # from a signal, socket error, or returncode alone.
+        eligible = (not self._receiving and self._started is not None
+                    and self._shutdown_receipt is None and end is not None
+                    and self._started.session_id == end.session_id == self._decoder.session_id
+                    and self._decoder.next_seq == end.seq + 1
+                    and not self._trailing_terminal_output)
+        stdin_closed = False
+        if eligible:
+            try:
+                self._process.stdin.close()
+                stdin_closed = True
+            except (OSError, RuntimeError):
+                pass
+        code = await _terminate_child(self._process)
+        if eligible and stdin_closed and not self._receiving and self._process.returncode == code:
+            try:
+                # Connection-end is the last permitted typed row. An
+                # unexpected tail is not a new source of physical proof.
+                eof = await asyncio.wait_for(self._process.stdout.readline(), timeout=2.0) == b""
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                eof = False
+            if eof:
+                self._disconnect_receipt = NativeDisconnectReceipt(end.session_id, end.seq, True, True, code)
+            else:
+                self._trailing_terminal_output = True
+        return code
 
     async def send_bound(self, actor: MineflayerActor, send, key, **fields):
         """Bind only the one correlated pipe command in this task."""

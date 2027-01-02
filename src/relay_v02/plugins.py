@@ -292,6 +292,10 @@ class PreDispatchContextOverflow(ContextOverflow):
 class Inference(Protocol):
     # A successful reply includes positive evidence that this inference has stopped.
     # Losing the reply (including an exception) is not evidence of a free slot.
+    # An adapter without active generation cancellation may expose the optional
+    # read-only boolean drain_pending for its dispatched, unresolved handle.
+    # Cognition then holds that handle through the original request's deadline
+    # plus its stop-proof allowance, never through a new inference window.
     @property
     def reply(self) -> asyncio.Future[str]: ...
 
@@ -347,9 +351,14 @@ def activity_owner(world: WorldBody) -> WorldBody:
     return world if binding is None else binding.activity
 
 
-def communication_owner(world: WorldBody) -> WorldBody:
+def communication_owner(world: WorldBody, speech_binding=None) -> WorldBody:
     binding = _body_bindings(world)
-    return world if binding is None else binding.communication
+    if binding is None:
+        return world
+    channel = speech_binding.channel if speech_binding is not None else None
+    if channel is not None and channel.kind == "WORLD":
+        return binding.activity
+    return binding.communication
 
 
 @dataclass
@@ -382,7 +391,7 @@ class MockBackend:
         if request.shared_context:
             if request.binding.talk is not None:
                 return json.dumps({"next": "END",
-                                   "say": {"kind": "OPEN", "refs": [], "speech": "聞いてるよ。",
+                                   "say": {"ground": ["OPEN"], "speech": "聞いてるよ。",
                                            **({"expression": None} if request.chat_expressions else {})},
                                    **({"claim": None} if request.dialogue_claim_enabled else {})})
             return json.dumps({"result": {"purpose": "SOCIAL", "basis": "NONE",

@@ -4,16 +4,20 @@ These are disposable search indexes in the existing Memory database. Neither
 similarity nor a linked name establishes identity, truth, permission, or
 present World state. No network/download or generative inference at runtime.
 """
+import json
 import os
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
-from math import isfinite
+from math import isfinite, log1p
 from pathlib import Path
+from re import findall
 from threading import Lock
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from .experience_confidence import decayed_weight
+from .shared_reply import _ACTION_WORDS
 
 MODEL_REVISION = "c721113d59a1d91b447450324f51c4b3332c924a"
 MODEL_FILES = {
@@ -31,6 +35,52 @@ MIN_ASSOCIATION_WEIGHT = .25
 # Typed item roles already backed by measured EXPERIENCE projections. No
 # game taxonomy, person's name, conversation content or free-text concept ID.
 ITEM_ROLES = frozenset(("item", "material", "product"))
+MAX_RECALL_CUES = 3
+MAX_RECALL_CUE_CHARS = 64
+_KANA_TRANSLATION = {code: code-0x60 for code in range(0x30a1, 0x30f7)}
+
+
+def validate_cues(rows, allowed):
+    """Opaque retrieval hints bound to presented source IDs, never facts."""
+    return (type(rows) is tuple and len(rows) <= len(allowed)
+            and all(type(pair) is tuple and len(pair) == 2 and type(pair[0]) is str
+                    and pair[0] in allowed and type(pair[1]) is tuple
+                    and 1 <= len(pair[1]) <= MAX_RECALL_CUES
+                    and all(type(cue) is str and 0 < len(cue) <= MAX_RECALL_CUE_CHARS
+                            and cue == cue.strip() and any(ch.isalnum() for ch in cue)
+                            and all(category(ch)[0] != "C" for ch in cue)
+                            for cue in pair[1]) and len(set(pair[1])) == len(pair[1])
+                    for pair in rows)
+            and len({pair[0] for pair in rows}) == len(rows))
+
+
+def cue_source_digest(record_id, projection):
+    # Exact immutable source projection fields only: no current state, cue,
+    # source ID aliases, timestamp, or scope inferred from a generated string.
+    evidence = {key: projection.get(key) for key in
+                ("skill", "outcome", "reason", "subject", "observed_types", "changes")}
+    return sha256(json.dumps([record_id, evidence], ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _grams(text):
+    text = normalize("NFKC", text).casefold().translate(_KANA_TRANSLATION)
+    return {word[start:start + size] for word in findall(r"[\w]+", text)
+            for size in (2, 3) for start in range(len(word) - size + 1)}
+
+
+def rare_overlap(query, docs):
+    """Scarce Unicode 2/3-grams across the authorized bounded candidate set.
+    No global statistics, new dictionary, or exact-match authority."""
+    terms = _grams(query)
+    grams = [_grams(text) for text in docs]
+    if not terms:
+        return [0.] * len(grams)
+    frequency = Counter(term for doc in grams for term in doc)
+    weights = {term: log1p((len(grams) - frequency[term] + .5) / (frequency[term] + .5))
+               for term in terms}
+    denominator = sum(weights.values())
+    return [sum(weights[term] for term in terms & doc) / denominator for doc in grams]
 
 
 class BekkoCPU:
@@ -82,13 +132,42 @@ class BekkoCPU:
             return np.asarray(vectors, dtype="<f4")
 
 
+def candidate_type_text(row):
+    """A constant-size facet of the existing typed provenance.
+
+    A query may ask broadly for a source category (e.g. what was learned
+    from guides) rather than name a record subject. The long document's
+    concrete subject can dilute that request; one cached type vector per
+    category retains the meaning without inventing a keyword dictionary.
+    """
+    if row.kind == "EXPERIENCE":
+        return "自分が実際に行った過去の行動、体験。"
+    if row.kind == "KNOWLEDGE":
+        return "手引きから学んだ知識、説明書、教わったこと。"
+    return ""
+
+
 def candidate_text(row):
     """Only fields from an independently granted, typed projection.
 
     No hidden identifier, world detail, actor name, raw event or private
     alias is pulled from another record to enrich a sentence.
     """
+    # Encode the existing typed *meaning* along with literal subjects. These
+    # are type descriptions, not query aliases or evidence of a new event.
+    # The source and optional world/time fields are already in this exact
+    # granted projection; never fetch them from an unshared record.
     components = []
+    if row.kind == "EXPERIENCE":
+        components.extend(("自分が実際に行った過去の行動・体験", "my firsthand past experience"))
+        if row.skill in _ACTION_WORDS:
+            components.extend(_ACTION_WORDS[row.skill])
+    elif row.kind == "KNOWLEDGE":
+        components.extend(("教わった知識・手引き・説明", "knowledge learned from guidance"))
+        components.extend((row.projection.get("source"), row.projection.get("condition"),
+                           row.projection.get("domain")))
+    if row.projection.get("observed_level") is not None:
+        components.append(row.projection["observed_level"])
     for key in row.subjects:
         if key:
             components.append(key.replace("_", " "))
@@ -129,6 +208,9 @@ def create_indexes(db):
         evidence TEXT NOT NULL REFERENCES records(id), level TEXT NOT NULL,
         material TEXT NOT NULL, product TEXT NOT NULL, observed_at TEXT NOT NULL,
         PRIMARY KEY(evidence, level, material, product))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_recall_cues(
+        evidence TEXT NOT NULL REFERENCES records(id), digest TEXT NOT NULL,
+        cue TEXT NOT NULL, PRIMARY KEY(evidence, digest, cue))""")
 
 
 def dream_associations(experience):
@@ -192,6 +274,16 @@ def association_weights(eligible, evidence_rows, at):
 
 def _hint(row, basis):
     return replace(row, projection={**row.projection, "retrieval_basis": basis})
+
+
+def type_supported_score(content, category):
+    # Both signals must qualify: the existing weaker content threshold and
+    # a positive type match. Never rerank already qualified record content
+    # or allow type similarity alone to manufacture an unrelated match.
+    content, category = float(content), float(category)
+    if ASSOCIATION_MIN_SIMILARITY <= content < MIN_SIMILARITY <= category:
+        return min(category, content + SIMILARITY_WINDOW)
+    return content
 
 
 def select_semantic(rows, scores, strengths, *, limit=2):
@@ -279,8 +371,30 @@ class SemanticRecallIndex:
             raise ValueError("zero semantic vector")
         return matrix / norms
 
+    def _cues(self, rows):
+        # Only an exact authorized original, already independently projected,
+        # can contribute. Do not expose the cue itself to Context or let it
+        # create a new source. Context-redacted grants do not use DREAM cues.
+        grants = {candidate_record_id(row): row for row in rows if row.world and candidate_record_id(row)}
+        cues = {}
+        with self.lock:
+            for record_id, row in grants.items():
+                digest = cue_source_digest(record_id, row.projection)
+                stored = self.db.execute(
+                    "SELECT cue FROM memory_recall_cues JOIN experience_index ON experience_index.id=evidence"
+                    " WHERE dream_generation IS NOT NULL AND evidence=? AND digest=? ORDER BY cue LIMIT ?",
+                    (record_id, digest, MAX_RECALL_CUES + 1),
+                ).fetchall()
+                values = tuple(item[0] for item in stored)
+                if values and validate_cues(((record_id, values),), {record_id}):
+                    cues[row.identity] = values
+        return cues
+
     def prepare(self, rows):
-        texts = tuple(dict.fromkeys(candidate_text(row) for row in rows))
+        cues = self._cues(rows)
+        texts = tuple(dict.fromkeys(text for row in rows
+                                    for text in (candidate_text(row), candidate_type_text(row),
+                                                 *cues.get(row.identity, ())) if text))
         found = self._get(texts)
         pending = [text for text in texts if text and self._digest(text) not in found]
         for i in range(0, len(pending), 32):
@@ -296,7 +410,8 @@ class SemanticRecallIndex:
         if type(query) is not str or not query.strip() or not rows:
             return ()
         texts = [candidate_text(row) for row in rows]
-        found = self._get(texts)
+        facets = {row.kind: candidate_type_text(row) for row in rows}
+        found = self._get((*texts, *facets.values()))
         usable = [(row, found[self._digest(text)]) for row, text in zip(rows, texts, strict=True)
                   if text and self._digest(text) in found]
         if not usable:
@@ -304,8 +419,17 @@ class SemanticRecallIndex:
         # Exactly one query embedding for this selected TALK episode.
         vector = self._encode((normalize("NFKC", query)[:512],))[0]
         matrix = self.np.stack([x for _, x in usable])
-        scores = matrix @ vector
+        raw = matrix @ vector
         allowed = tuple(row for row, _ in usable)
+        # Match the existing type facet using the SAME query vector. A type
+        # match can only lift content by the established semantic comparison
+        # window: it cannot rescue arbitrarily unrelated record text.
+        type_scores = {kind: float(found[self._digest(text)] @ vector)
+                       for kind, text in facets.items() if text and self._digest(text) in found}
+        typed = [type_supported_score(score, type_scores.get(row.kind, score))
+                 for row, score in zip(allowed, raw, strict=True)]
+        scores = [float(score) + min(.10, .14 * rare)
+                  for score, rare in zip(typed, rare_overlap(query, [candidate_text(row) for row in allowed]), strict=True)]
         refs = tuple(dict.fromkeys(candidate_record_id(row) for row in allowed
                                    if row.world and candidate_record_id(row)))
         associations = []
@@ -317,4 +441,21 @@ class SemanticRecallIndex:
                         "SELECT evidence,level,material,product,observed_at FROM memory_association_evidence "
                         "JOIN experience_index ON experience_index.id=evidence "
                         "WHERE dream_generation IS NOT NULL AND evidence IN (" + ",".join("?" for _ in batch) + ")", batch))
-        return select_semantic(allowed, scores, association_weights(allowed, associations, at), limit=limit)
+        strengths = association_weights(allowed, associations, at)
+        direct = select_semantic(allowed, scores, strengths, limit=limit)
+        if direct:
+            return direct
+        # A cue cannot displace a direct result. Reuse the already encoded
+        # query and require positive original-content support. A contaminated
+        # cue can at worst nominate an actual, permitted original as a candidate.
+        cues = self._cues(allowed)
+        found_cues = self._get(text for texts in cues.values() for text in texts)
+        for i, row in enumerate(allowed):
+            if raw[i] < .20:
+                continue
+            similarity = [float(found_cues[self._digest(text)] @ vector)
+                          for text in cues.get(row.identity, ()) if self._digest(text) in found_cues]
+            if similarity and max(similarity) >= MIN_SIMILARITY:
+                scores[i] = max(scores[i], min(typed[i] + .16, max(similarity) - .03))
+        selected = select_semantic(allowed, scores, strengths, limit=limit)
+        return tuple(_hint(row, "DREAM_CUE_CANDIDATE") for row in selected)

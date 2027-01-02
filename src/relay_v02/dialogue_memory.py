@@ -1,6 +1,9 @@
 """Typed, attributed viewer self-reports; never observations of factual truth."""
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
+from re import finditer
 
 from .chat import Speech, valid_text
 from .experience_confidence import decayed_weight
@@ -28,6 +31,44 @@ def canonical_dialogue_time(value):
     return stamp.astimezone(UTC).isoformat(timespec="microseconds")
 
 
+def reported_sentence(text, quote):
+    """Reject quotes from an explicitly interrogative source sentence.
+
+    This is a conservative punctuation safeguard, not semantic proof that a
+    declarative sentence is a true self-report. Ordinary mixed self-reports
+    and questions are permitted if the selected quote is in the report.
+    """
+    if not isinstance(text, str) or not isinstance(quote, str) or not quote:
+        return False
+    sentences = tuple(finditer(r"[^。.!?！？]+[。.!?！？]*", text))
+    start = text.find(quote)
+    while start >= 0:
+        end = start + len(quote)
+        containing = tuple(m.group() for m in sentences if m.start() < end and start < m.end())
+        if containing and all(not any(ch in sentence for ch in "?？") for sentence in containing):
+            return True
+        start = text.find(quote, start + 1)
+    return False
+
+
+def has_reported_sentence(text):
+    """Eligible source contains a nonempty non-question span.
+
+    The model may select a bounded verbatim excerpt of a long/multi-sentence
+    report. Exact membership and question boundaries are checked against the
+    immutable accepted source again, not inferred from the generated excerpt.
+    """
+    return isinstance(text, str) and any(
+        match.group().strip() and not any(ch in match.group() for ch in "?？")
+        for match in finditer(r"[^。.!?！？]+[。.!?！？]*", text)
+    )
+
+
+def viewer_fact_views(facts):
+    """Only bounded same-viewer facts, with request-local aliases, never raw IDs."""
+    return [dict(row.recent_view(), ref=f"viewer:{i}") for i, row in enumerate(facts, 1)]
+
+
 def _clean(value, maximum):
     return type(value) is str and 1 <= len(value) <= maximum and value == value.strip() and value.isprintable()
 
@@ -44,7 +85,8 @@ class DialogueClaim:
             raise ValueError("invalid viewer claim")
 
     def validate(self, speech):
-        return type(speech) is Speech and valid_text(speech.text) and self.quote in speech.text
+        return (type(speech) is Speech and valid_text(speech.text)
+                and reported_sentence(speech.text, self.quote))
 
 
 @dataclass(frozen=True)
@@ -99,6 +141,9 @@ def project_dialogue_fact(rows, at, *, route, speaker):
     """Newest exact attribute wins, repeated same value strengthens only HEARD."""
     try:
         current = datetime.fromisoformat(at)
+        # Ignore old records whose own stored quote is explicitly a
+        # question. An invalid newer claim must not erase a valid report.
+        rows = [row for row in rows if reported_sentence(row["quote"], row["quote"])]
         first = rows[0]
         claim = DialogueClaim(first["attribute"], first["value"], first["quote"])
         age = max(0, (current - datetime.fromisoformat(first["accepted_at"])).total_seconds() * 1000)
@@ -122,3 +167,41 @@ def project_dialogue_fact(rows, at, *, route, speaker):
                             canonical_dialogue_time(first["accepted_at"]))
     except (ValueError, IndexError, KeyError, TypeError, OverflowError):
         return None
+
+
+@dataclass(frozen=True)
+class DreamDialogue:
+    """One accepted viewer source, with opaque identity kept out of DREAM wire."""
+    record_id: str
+    review_session: str
+    digest: str
+    text: str
+    claim: DialogueClaim | None = None
+    prior_attributes: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if (type(self.prior_attributes) is not tuple or len(self.prior_attributes) > MAX_DIALOGUE_FACTS
+                or not all(_clean(key, DIALOGUE_ATTRIBUTE_CHARS) for key in self.prior_attributes)
+                or len(set(self.prior_attributes)) != len(self.prior_attributes)):
+            raise ValueError("invalid prior viewer attribute hints")
+        if (not self.record_id or not self.review_session or len(self.digest) != 64
+                or not valid_text(self.text) or self.claim is not None and
+                (type(self.claim) is not DialogueClaim or not reported_sentence(self.text, self.claim.quote))):
+            raise ValueError("invalid DREAM dialogue source")
+
+    def view(self):
+        result = dict(subject="ONE_VIEWER", source="ACCEPTED_VIEWER_SPEECH",
+                      epistemic_status="HEARD", words=self.text)
+        if self.claim is not None:
+            result["existing_report"] = dict(attribute=self.claim.attribute, value=self.claim.value,
+                                             quote=self.claim.quote, interpretation="UNVERIFIED")
+        elif self.prior_attributes:
+            # Only same-viewer earlier property keys. No historical values,
+            # source IDs, other actor information or additional authority.
+            result["prior_attribute_keys"] = list(self.prior_attributes)
+        return result
+
+
+def dialogue_digest(payload):
+    return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":")).encode()).hexdigest()

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from uuid import uuid4
@@ -35,6 +36,7 @@ class Cognition:
         self.slot = asyncio.Lock()
         self.max_chars = 4096
         self.latest = None
+        self.decision_status = "NOT_STARTED"
         self.latest_think = None
         self.dev_prompts = False
         self.mock_fixture = False
@@ -211,13 +213,23 @@ class Cognition:
             # Invalidate the caller's wait, not the backend work or its stop evidence.
             self._waiting.cancel()
 
-    async def _confirm_stop(self, request, view, reason):
+    async def _confirm_stop(self, request, view, reason, inference_deadline):
         self.phase = view["status"] = "STOPPING"
         # Latch before awaiting: an error or another cancellation cannot make the slot usable.
         self._reusable = False
         request.reply.add_done_callback(_discard_reply)
+        # A non-cancellable dispatched request still owns its original
+        # inference allowance. Invalidate its result immediately, but drain
+        # that same handle through its original deadline plus the existing
+        # confirmation window. Cancel-capable/unsent handles need only the
+        # ordinary confirmation window. Neither a second cancellation nor
+        # another observation may renew this absolute cutoff.
+        now = asyncio.get_running_loop().time()
+        drain_pending = getattr(request, "drain_pending", False) is True
+        proof_deadline = (max(now, inference_deadline) if drain_pending else now) + self.stop_timeout
+
         async def prove():
-            async with asyncio.timeout(self.stop_timeout) as budget:
+            async with asyncio.timeout_at(proof_deadline) as budget:
                 stopped = await request.stop()
             return stopped is True and not budget.expired()
 
@@ -237,7 +249,8 @@ class Cognition:
         def record(confirmed, failure=None):
             trace.emit("cognition.stop_confirmation", decision_id=view.get("decision_id"),
                        profile=view.get("profile"), confirmed=confirmed,
-                       caller_cancelled=caller_cancelled, failure_type=failure)
+                       caller_cancelled=caller_cancelled, failure_type=failure,
+                       drain_pending=drain_pending, proof_budget_ms=round((proof_deadline - now) * 1000, 2))
 
         try:
             stopped = proof.result()
@@ -300,22 +313,22 @@ class Cognition:
         if self.dev_prompts and hasattr(request, "on_submission"):
             request.on_submission = submitted.append
         waiting = self._waiting = asyncio.shield(request.reply)
+        inference_deadline = (deadline if deadline is not None else
+                              loop.time() + (self.inference_timeout if timeout is None else timeout))
         try:
             try:
-                timer = (asyncio.timeout_at(deadline) if deadline is not None
-                         else asyncio.timeout(self.inference_timeout if timeout is None else timeout))
-                async with timer:
+                async with asyncio.timeout_at(inference_deadline):
                     answer = await waiting
             finally:
                 self._waiting = None
                 view["inference_ms"] = round((loop.time() - started) * 1000, 2)
         except ContextOverflow as error:
-            await self._confirm_stop(request, view, "CONTEXT_OVERFLOW")
+            await self._confirm_stop(request, view, "CONTEXT_OVERFLOW", inference_deadline)
             if isinstance(error, PreDispatchContextOverflow):
                 view["confirmed_pre_post"] = True
             return None
         except PreparationOutage:
-            await self._confirm_stop(request, view, "UNAVAILABLE")
+            await self._confirm_stop(request, view, "UNAVAILABLE", inference_deadline)
             self._backend_ready = False
             # One verified readiness edge, never an unbounded recompile/retry loop.
             if self.on_backend_outage is None or self._recovered_without_reply:
@@ -325,7 +338,7 @@ class Cognition:
                 self.on_backend_outage()
             return None
         except TimeoutError:
-            await self._confirm_stop(request, view, "TIMEOUT")
+            await self._confirm_stop(request, view, "TIMEOUT", inference_deadline)
             # An idle slot alone does not prove generation was never sent.
             # Only the stopped handle's own explicit pre-dispatch fence does.
             if getattr(request, "stopped_before_dispatch", False) is True:
@@ -336,14 +349,14 @@ class Cognition:
             caller_cancelled = asyncio.current_task().cancelling()
             closing = self.stop.is_set() or epoch != body.body_epoch
             if caller_cancelled or closing:
-                await self._confirm_stop(request, view, "CANCELLED")
+                await self._confirm_stop(request, view, "CANCELLED", inference_deadline)
                 if caller_cancelled:
                     raise
                 return None
-            await self._confirm_stop(request, view, "ERROR")
+            await self._confirm_stop(request, view, "ERROR", inference_deadline)
             raise ConnectionError("Inference reply cancelled by backend") from None
         except Exception:
-            await self._confirm_stop(request, view, "ERROR")
+            await self._confirm_stop(request, view, "ERROR", inference_deadline)
             raise
         if self.stop.is_set() or epoch != body.body_epoch:
             view["status"] = "CANCELLED"
@@ -542,6 +555,17 @@ class Cognition:
                     result = parse(request, raw)
                     if view["status"] == "INFERENCE":
                         view["status"] = "VALID" if result is not None else "INVALID"
+                        if result is None and raw and profile == "DREAM" and request.dialogue_ref is not None:
+                            # The backend settled a malformed result, unlike
+                            # timeout/cancellation/pre-dispatch rejection.
+                            # Keep the exact original pending but let another
+                            # source use a later real REST/SLEEP opening.
+                            defer = getattr(self.context.capability.memory, "defer_invalid_dream_dialogue", None)
+                            if callable(defer):
+                                try:
+                                    defer(request.dialogue_ref)
+                                except (sqlite3.Error, ValueError):
+                                    logging.warning("Viewer DREAM rotation unavailable")
                     if result is not None:
                         if isinstance(result, ReplyResult) and result.shared_utterance is not None:
                             # Operator-side inspection only. This proposal is
@@ -585,25 +609,30 @@ class Cognition:
             self._recoverable_decision = None
         body = cap.perception
         epoch = body.body_epoch
+        self.decision_status = "WAIT_SLOT"
         if pending is not None:
             pending.clear()  # Consume only the initiating edge, before any slot wait.
         async with self.acquired_slot() as acquired:
             if epoch != body.body_epoch:
+                self.decision_status = "BODY_EPOCH_CHANGED"
                 trace.emit("cognition.blocked", decision_id=ident, profile=profile,
                            reason="BODY_EPOCH_CHANGED", sequence=body.sequence)
                 return None  # Do not consume a newly restored body's notification.
             if not acquired or not (body.cognitive_available if pick is None else body.body_available):
+                self.decision_status = "SLOT_TIMEOUT" if not acquired else "BODY_UNAVAILABLE"
                 trace.emit("cognition.blocked", decision_id=ident, profile=profile,
                            reason="SLOT_TIMEOUT" if not acquired else "BODY_UNAVAILABLE",
                            sequence=body.sequence)
                 return None
             try:
                 if not self._reusable:
+                    self.decision_status = "STOP_UNKNOWN"
                     raise BackendStopUnknown("SELECT slot is not reusable")
                 if self.stop.is_set():
                     return None
                 waited = loop.time() - requested
                 if not self._backend_ready:
+                    self.decision_status = "BACKEND_UNAVAILABLE"
                     trace.emit("cognition.blocked", decision_id=ident, profile=profile,
                                reason="BACKEND_UNAVAILABLE", sequence=body.sequence)
                     return None
@@ -617,11 +646,15 @@ class Cognition:
                     if minimum and self._rebuild_remaining(view, epoch, deadline) is None:
                         return None
                     self.phase = "COMPILE"
+                    self.decision_status = "COMPILE"
                     with trace.scope(decision_id=ident, profile=profile):
                         compiled = self.context.compile(
                             max_chars, pick, retry_from=retry_from, minimum=minimum,
                         )
                     if compiled is None:
+                        self.decision_status = (
+                            getattr(self.context, "decision_screens", {}).get("compile", {}).get("reason", "INPUT_NOT_FIT")
+                            if pick is None else "INPUT_NOT_FIT")
                         if not minimum and pick is None:
                             self.context.note_decision_offer({})
                         return None
@@ -674,6 +707,7 @@ class Cognition:
                     if self.mock_fixture:
                         self._inputs["mock"] = prompt
                     self.latest = view
+                    self.decision_status = "INFERENCE"
                     if minimum:
                         timeout = max(0, deadline - loop.time())
                     else:
@@ -735,6 +769,8 @@ class Cognition:
                     return answer, options[answer]
             finally:
                 if view is not None:
+                    if self.decision_status == "INFERENCE":
+                        self.decision_status = view["status"]
                     self._trace_select_result(view, chosen_skill)
                 self.phase = "IDLE" if self._reusable else "STOP_UNKNOWN"
 

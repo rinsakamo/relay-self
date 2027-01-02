@@ -36,6 +36,7 @@ from .schema import (
     CURIOSITY_GOAL,
     EXPERIMENT_GOAL,
     INTRINSIC_QUESTION_GOALS,
+    LONG_GOAL_REVIEW,
     RESUME_GOAL,
     RETREAT_MOTIVE,
     THINK_PRE_DISPATCH_TIMEOUT,
@@ -47,6 +48,7 @@ from .sleep import SleepDreamScope
 from .survival import COMBAT_GOAL, RECOVERY_GOAL
 from .think import CHAT_EPISTEMIC, ImagineInput
 from .walk import ROUTE_START_REFUSALS, frontier_views, valid_route_key
+from .will import WILL_GOAL
 
 
 @dataclass
@@ -99,18 +101,30 @@ class Execution:
         self.cognition = cognition
         self.action = action
         self.continuity = continuity
-        self.pending = trace.PendingEvent() if trace.active() else asyncio.Event()
+        self.pending = trace.PendingEvent()
         self.defers = 0
         self.runs = {}
         self.recognition = asyncio.Lock()
         self.busy = {}
         self._observed_busy = {}
         self._observation_hint = False
+        self.on_talk_interrupted = lambda _binding, _epoch, _sequence: None
+        self.on_activity_outcome = lambda _operation, _outcome: None
+        self.on_talk_delivery = lambda _binding, _epoch: None
         cognition.context.active = self.active
         cognition.context.stream_activities = self.stream_activities
         capability.move_intent_supported = callable(getattr(activity_owner(action.world), "resolve_move_intent", None))
         capability.operation_blocked = self.busy.__contains__
         cognition.context.blocked = self.selection_blocked
+
+    def recognition_diagnostics(self):
+        """Read-only compact current-screen and existing wake statistics."""
+        return dict(screens=dict(self.cognition.context.decision_screens),
+                    admission=self.cognition.decision_status, phase=self.cognition.phase,
+                    unchanged_observations=self.cognition.context.unchanged_opportunity_observations,
+                    pending=self.pending.is_set(), wake_reason=self.pending.last_reason,
+                    wake_counts=dict(self.pending.reasons),
+                    active_runs=len(self.runs), frontier=self.capability.frontier)
 
     def stream_activities(self):
         return tuple(sorted({
@@ -125,6 +139,14 @@ class Execution:
             return
         for run in tuple(self.runs.values()):
             if run.speech is not None and run.speech.talk is not None and not run.cancel_requested:
+                p = self.capability.perception
+                # Remember only an unfinished intent with a live admitted
+                # episode and no uncertain delivery; a future ordinary floor
+                # must establish its own source and current scope.
+                if (run.detail.get("talk_source_consumed")
+                        and not any(row["outcome"] == "UNKNOWN" for row in run.detail.get("talk_segments", ()))
+                        and communication_owner(self.action.world, run.speech).talk_current(run.speech, run.ref)):
+                    self.on_talk_interrupted(run.speech, p.body_epoch, p.body_sequence)
                 # Preserve the existing single proof when a L2 stop is
                 # already underway. Never turn a mere cancellation into a
                 # new slot/physical authority. Delivered segments remain sent.
@@ -153,7 +175,7 @@ class Execution:
             choices, opened = update
             self.cognition.note_decision_opportunity(choices)
             if opened and notify:
-                self.pending.set()
+                self.pending.set("OBSERVATION_OPPORTUNITY")
             return choices
 
     def selection_blocked(self, operation):
@@ -168,7 +190,7 @@ class Execution:
     def selection_block_reason(self, operation, *, reflex_ref=None):
         p = getattr(self.capability, "perception", None) if operation == "CHAT" else None
         if (getattr(p, "interface_route", None) is not None
-                and (not p.interface_ready or p.body_available and self.capability.witnessed_danger())):
+                and (not p.cognitive_available or p.body_available and self.capability.witnessed_danger())):
             return "PRESENTATION_FOCUS_UNAVAILABLE"
         if operation == "CHAT" and any(r.speech is not None and r.speech.talk is not None
                                         for r in self.runs.values()):
@@ -635,21 +657,23 @@ class Execution:
             return self.capability.current_question(candidate) is not None
         binding = candidate.speech
         if binding is not None:
-            if binding.talk is not None and not self.capability.talk_available(binding):
+            if (binding.channel is not None and not self.capability.perception.channel_current(binding)
+                    or binding.talk is not None and not self.capability.talk_available(binding)):
                 return False
             event = binding.speech.sequence
             if (
                 binding.session_id != self.capability.perception.session_id
                 or any(
                     r.speech is not None
-                    and r.speech.session_id == binding.session_id
-                    and r.speech.speech.sequence == event
+                    and r.speech.source_key == binding.source_key
                     for r in self.runs.values()
                 )
                 or any(
                     entry["session_id"] == binding.session_id
                     and entry["event_type"] == "RUN_ENDED"
                     and entry["payload"].get("speech_event") == event
+                    and (binding.channel is None or (entry["payload"].get("speech_route"),
+                        entry["payload"].get("channel_generation")) == (binding.channel.route, binding.channel.generation))
                     and entry["payload"].get("chat_delivery_started", True)
                     for entry in reversed(self.continuity.history)
                 )
@@ -686,6 +710,22 @@ class Execution:
             if scope is not None and scope.invalid and not run.cancel_requested:
                 if self.cognition.phase == "STOPPING" or run.task.cancelling():
                     # Do not interrupt a stop proof already in progress.
+                    run.cancel_requested = True
+                else:
+                    self.cancel(run.ref.run_id)
+
+    def invalidate_channel(self):
+        """Only independently retired speech offers/runs, not the physical owner."""
+        p = self.capability.perception
+        for key, goal in tuple(self.capability.goals.items()):
+            if (goal.speech is not None and goal.speech.channel is not None
+                    and goal.speech.channel.kind == "EXTERNAL" and not p.channel_current(goal.speech)):
+                self.capability.goals.pop(key, None)
+        for run in tuple(self.runs.values()):
+            binding = run.speech
+            if (binding is not None and binding.channel is not None and binding.channel.kind == "EXTERNAL"
+                    and not p.channel_current(binding) and not run.cancel_requested):
+                if self.cognition.phase == "STOPPING" or run.task is None:
                     run.cancel_requested = True
                 else:
                     self.cancel(run.ref.run_id)
@@ -746,7 +786,7 @@ class Execution:
         ):
             return
         if self._release_confirmed():
-            self.pending.set()
+            self.pending.set("BODY_RELEASE")
 
     def observe_busy_release(self, frame):
         """An accepted ordinary Body fact can positively end an external BUSY."""
@@ -811,7 +851,7 @@ class Execution:
                 and observation.frame.sequence > issued
             ):
                 dispose()
-                self.pending.set()
+                self.pending.set("BUSY_READBACK_RELEASE")
 
         # The elapsed wait does not prove that the body released the operation.
         # Keep one bounded subscription per denied operation until positive
@@ -1061,6 +1101,9 @@ class Execution:
             ),
             memory_scope=combat_attribution or (scope if scope == detail.get("_experience_scope") else None),
         )
+        if (result.ref == ref and result.terminal_observed and result.outcome in {"SUCCESS", "FAILED"}
+                and scope is not None and scope == detail.get("_experience_scope")):
+            self.on_activity_outcome(detail["operation"], result.outcome)
 
     async def _hunt(self, run, selected, epoch):
         """One selection owns one observed subject and fresh, settled child effects."""
@@ -1669,7 +1712,7 @@ class Execution:
                 # create a self-authored dialogue history entry. A generated
                 # reply, rejected dispatch, timeout or unmatched receipt cannot.
                 speech = run.speech.speech
-                disclosed = self.cognition.context.disclosure
+                disclosed = self.cognition.context.disclosure_for(run.speech)
                 if (disclosed is not None and result.outcome == "SUCCESS"
                         and result.reason in ("CHAT_SENT", "CHAT_PLAYED")
                         and isinstance(speech, Speech) and speech.speaker is not None and speech.route is not None):
@@ -1677,6 +1720,8 @@ class Execution:
                                    text=reply.text, request_id=ref.request_id)
                     if disclosed.relationship_scope == speech.route:
                         payload["relationship"] = True
+                    if run.speech.channel is not None:
+                        payload.update(run.speech.channel.evidence())
                     self.continuity.record(ref.session_id, "SPEECH_SENT", "Execution", payload)
                 return
             if candidate.question_opening is not None:
@@ -1883,7 +1928,11 @@ class Execution:
                 family = (CREATE_OPERATIONS if skill.operation in CREATE_OPERATIONS else
                           EQUIPMENT_OPERATIONS if skill.operation in EQUIPMENT_OPERATIONS else MENU_OPERATIONS)
                 for operation in family:
-                    self._watch_busy(operation, result.issued_sequence, observed_release=False)
+                    # A later accepted Body frame may carry a verified old
+                    # writer retirement. confirmed_available is still
+                    # false throughout HOLD; a mere healthy frame cannot
+                    # release this suppression or replay the original run.
+                    self._watch_busy(operation, result.issued_sequence)
         except asyncio.CancelledError:
             if run.action_started:
                 reason = "AUTOMATIC_CHILD_UNCONFIRMED" if candidate.hunt_subject is not None else "CANCELLED_AFTER_DISPATCH"
@@ -1901,7 +1950,7 @@ class Execution:
                 self._end(child_ref, child, result)
             if run.speech is not None:
                 run.detail.setdefault("chat_delivery_started", False)
-                decline = getattr(communication_owner(self.action.world), "decline_chat", None)
+                decline = getattr(communication_owner(self.action.world, run.speech), "decline_chat", None)
                 if not run.detail["chat_delivery_started"] and callable(decline):
                     # The Body synchronously retires input authority and owns
                     # any wire completion. Mandatory Run cleanup must never
@@ -2093,7 +2142,7 @@ class Execution:
                     # a new body frame. Cache it before the existing wake so
                     # the next unchanged frame cannot offer it a second time.
                     self.capability.refresh_area()
-                    self.pending.set()
+                    self.pending.set("TERMINAL")
                 elif (
                     alternative_after_unsubmitted and not self.cognition.stop.is_set()
                     and epoch == self.capability.perception.body_epoch
@@ -2103,13 +2152,13 @@ class Execution:
                     # Context excludes the rejected input. Expose an
                     # alternative or an input that materially changed during
                     # preparation, never re-submit the same old request.
-                    self.pending.set()
+                    self.pending.set("INPUT_ALTERNATIVE")
                 elif released and any(
                     c.skill.operation in released for c in self.cognition.context.presentable()
                 ):
                     # A different operation's positive readback is an independent
                     # wake even if this Think/Chat never reached its backend.
-                    self.pending.set()
+                    self.pending.set("TERMINAL_RELEASE")
             if (prior_choices is not None and not self.cognition.stop.is_set()
                     and epoch == p.body_epoch and p.body_available
                     and terminal_scope == self.capability.motive_scope()
@@ -2117,7 +2166,7 @@ class Execution:
                 # A genuine alternative became selectable through retirement;
                 # a failed opening, unchanged DEFER, or unreleased Body gate
                 # is not in itself an authorization to reopen recognition.
-                self.pending.set()
+                self.pending.set("QUIET_TERMINAL_ALTERNATIVE")
             # A matched terminal may change an option without changing the
             # observed Body fields, e.g. a recorded no-effect refusal. Seed
             # the next observation's baseline; terminal wake policy is above.
@@ -2126,7 +2175,7 @@ class Execution:
     async def _execute_talk(self, run, candidate, epoch):
         """One L1, one Body lease and finite sequential L2/segment terminals."""
         ref, binding = run.ref, run.speech
-        world = communication_owner(self.action.world)
+        world = communication_owner(self.action.world, binding)
         p = self.capability.perception
         if not world.begin_talk(binding, ref):
             return Result(ref, "FAILED", "TALK_SOURCE_UNAVAILABLE")
@@ -2135,7 +2184,7 @@ class Execution:
         # The execution owner binds optional meanings to an actual accepted
         # viewer source and selected route. The model supplies no IDs/authority.
         source_event=accepted_dialogue_input(binding,self.continuity.history)
-        disclosed=self.cognition.context.disclosure
+        disclosed=self.cognition.context.disclosure_for(binding)
         recent=None
         if (source_event is not None and disclosed is not None
                 and disclosed.self_id == ref.self_id and disclosed.relationship_scope == binding.speech.route
@@ -2144,6 +2193,8 @@ class Execution:
                         route=binding.speech.route,speaker=binding.speech.speaker,
                         topic=binding.talk.topic.view(),audience=list(binding.talk.audience.actors),
                         body_epoch=epoch,heard=None,replies=[])
+            if binding.channel is not None:
+                recent.update(binding.channel.evidence())
             run.detail["dialogue_recent"]=recent
         prior = ()
         recalled = None
@@ -2152,8 +2203,9 @@ class Execution:
 
         def current():
             return (not run.cancel_requested and not self.cognition.stop.is_set()
-                    and p.body_epoch == epoch and p.body_available == started_available
-                    and p.presentation_current(epoch) and world.talk_current(binding, ref))
+                    and (p.channel_current(binding) if binding.channel is not None else
+                         p.body_epoch == epoch and p.body_available == started_available and p.presentation_current(epoch))
+                    and world.talk_current(binding, ref))
 
         def interrupted():
             # No keyword asserts danger or urgency. A materially stronger,
@@ -2162,8 +2214,10 @@ class Execution:
                 return True
             opening = (binding.speech.sequence if p.interface_route is not None
                        else run.detail["before_sequence"])
-            return any(goal.sequence > opening and goal.strength > candidate.score + 0.15
-                       and goal.speech is not None and goal.speech.talk is not None
+            return any(goal.speech is not None and goal.speech.talk is not None
+                       and (goal.speech.accepted_order > binding.accepted_order
+                            if binding.accepted_order is not None and goal.speech.accepted_order is not None
+                            else goal.sequence > opening) and goal.strength > candidate.score + 0.15
                        and self.capability.talk_available(goal.speech)
                        for goal in self.capability.goals.values())
 
@@ -2235,11 +2289,16 @@ class Execution:
                                text=reply.text, request_id=child.request_id,
                                talk_episode=ref.run_id, segment_index=ordinal,
                                audience_kind=audience.kind, audience_members=list(audience.actors))
-                disclosed = self.cognition.context.disclosure
+                disclosed = self.cognition.context.disclosure_for(binding)
+                if binding.channel is not None:
+                    payload.update(binding.channel.evidence())
                 if (isinstance(speech, Speech) and speech.speaker == actor
                         and disclosed is not None and disclosed.relationship_scope == speech.route):
                     payload["relationship"] = True
-                self.continuity.record(ref.session_id, "SPEECH_SENT", "Execution", payload)
+                delivered_event = self.continuity.record(ref.session_id, "SPEECH_SENT", "Execution", payload)
+                self.on_talk_delivery(binding, epoch)
+                if self.capability.note_talk_delivery(binding, delivered_event, epoch=epoch):
+                    self.notice_observation_opportunity()
                 if recent is not None and reply.recent_replied is not None:
                     recent["replies"].append({"request_id":child.request_id,"note":reply.recent_replied})
                 prior += (reply.text,)
@@ -2318,6 +2377,20 @@ class Execution:
             return Result(ref, "UNKNOWN", "UNMATCHED_THINK")
         state = self.cognition.context.state
         store = state.understanding
+        if source.dialogue_ref is not None:
+            # Isolated private dialog review never updates globally shared
+            # Understanding or treats viewer reports as own experiences.
+            if (reply.evaluated_ids or reply.changes or reply.evaluated_experience_refs or reply.recall_cues
+                    or not cap.memory.review_dream_dialogue(
+                        source.dialogue_ref, p.session_id, state.dream_review_generation,
+                        claim=reply.dialogue_claim, cues=reply.dialogue_cues)):
+                return Result(ref, "FAILED", "DREAM_REJECTED")
+            run.detail["dream_reviewed_dialogue"] = True
+            run.detail["dream_dialogue_claim"] = reply.dialogue_claim is not None
+            run.detail["dream_dialogue_cue_count"] = len(reply.dialogue_cues)
+            return Result(ref, "SUCCESS", "DREAM_REVIEWED")
+        if reply.dialogue_claim is not None or reply.dialogue_cues:
+            return Result(ref, "FAILED", "DREAM_REJECTED")
         experience_refs = dict(source.experience_refs)
         evaluated = reply.evaluated_experience_refs
         if (type(evaluated) is not tuple or not all(type(alias) is str for alias in evaluated)
@@ -2328,6 +2401,11 @@ class Execution:
         # reviewed. Preserve direct original source references in the resulting
         # Understanding; these are historical, not current action authority.
         experiences = tuple(experience_refs[alias] for alias in evaluated)
+        from .semantic_recall import validate_cues
+
+        if not validate_cues(reply.recall_cues, set(experience_refs)):
+            return Result(ref, "FAILED", "DREAM_REJECTED")
+        cues = tuple((experience_refs[alias].record_id, phrases) for alias, phrases in reply.recall_cues)
         provenance = dict(session_id=ref.session_id, run_id=ref.run_id, request_id=ref.request_id,
                           opening_sequence=source.opening_sequence, input_sequence=source.input_sequence)
         if experiences:
@@ -2338,7 +2416,8 @@ class Execution:
                 source.revision, source.presented_ids, reply.evaluated_ids, reply.changes, provenance,
             )
             if experiences and not cap.memory.review_dream_experiences(
-                    experiences, p.session_id, state.dream_review_generation):
+                    experiences, p.session_id, state.dream_review_generation,
+                    **({"recall_cues": cues} if cues else {})):
                 raise ValueError("DREAM evidence no longer eligible")
         except (ValueError, sqlite3.Error):
             # A failed evidence update cannot leave an unbound new understanding.
@@ -2383,7 +2462,9 @@ class Execution:
         if (
             source.ref != ref or source.goal_id != candidate.goal_id
             or source.opening_sequence != candidate.question_opening
-            or not source.opening_sequence <= source.input_sequence <= cap.perception.body_sequence
+            or not source.opening_sequence <= source.input_sequence <= (
+                cap.will_observation_sequence() if source.goal_id in (WILL_GOAL, LONG_GOAL_REVIEW)
+                else cap.perception.body_sequence)
             or source.depth is not candidate.question_depth
             or source.missing_target != candidate.missing_target
             or len(reply.hypotheses) > source.depth.max_hypotheses
@@ -2521,8 +2602,9 @@ class Execution:
         run.detail["dialogue_claim"] = "REJECTED"
         ctx = self.cognition.context
         register = getattr(self.capability.memory, "register_dialogue_claim", None)
+        grant = ctx.disclosure_for(run.speech)
         if (status != "PROPOSED" or reply.dialogue_claim is None or not callable(register)
-                or not reply.source.dialogue_claim_enabled or ctx.disclosure is None
+                or not reply.source.dialogue_claim_enabled or grant is None
                 or reply.source.binding != run.speech
                 or reply.source.ref != (run.ref if expected_ref is None else expected_ref)
                 or (reply.source.ref.self_id, reply.source.ref.session_id, reply.source.ref.run_id)
@@ -2532,7 +2614,7 @@ class Execution:
         if event is None:
             return
         try:
-            if register(run.speech, reply.dialogue_claim, event, disclosure=ctx.disclosure):
+            if register(run.speech, reply.dialogue_claim, event, disclosure=grant):
                 run.detail["dialogue_claim"] = "ACCEPTED"
         except (ValueError, sqlite3.Error):
             # Optional semantic learning does not decide the independent reply.
@@ -2544,6 +2626,8 @@ class Execution:
             run.detail["reply_epistemic"] = reply.reply_epistemic
             run.detail["reply_observation_count"] = len(reply.observation_refs)
             run.detail["reply_purpose"] = reply.reply_purpose
+            if reply.shared_utterance is not None and reply.shared_utterance.viewer_refs:
+                run.detail["reply_viewer_ref_count"] = len(reply.shared_utterance.viewer_refs)
         if reply.delta_status != "PROPOSED":
             return
         ref = run.ref
@@ -2632,16 +2716,15 @@ class Execution:
                                 # fit too. Otherwise a still-identical target's
                                 # changed need can look like an already offered
                                 # opportunity to the observation edge detector.
-                                decline = getattr(communication_owner(self.action.world), "decline_chat", None)
-                                if callable(decline):
-                                    for binding in self.cognition.context.fitted_speech_bindings():
-                                        if decline(binding):
-                                            for key, goal in tuple(self.capability.goals.items()):
-                                                if goal.speech == binding:
-                                                    self.capability.goals.pop(key)
+                                for binding in self.cognition.context.fitted_speech_bindings():
+                                    decline = getattr(communication_owner(self.action.world, binding), "decline_chat", None)
+                                    if callable(decline) and decline(binding):
+                                        for key, goal in tuple(self.capability.goals.items()):
+                                            if goal.speech == binding:
+                                                self.capability.goals.pop(key)
                                 choices = self.observe_decision_opportunities(notify=False, refresh=True)
                                 if choices:
-                                    self.pending.set()
+                                    self.pending.set("DEFER_ALTERNATIVE")
                             continue
                         self.defers = 0
                         presented_skill = candidate.skill
@@ -2693,7 +2776,7 @@ class Execution:
                                 # Wake only for a live alternative; actual compile rechecks it.
                                 # If there is no replacement, leave any independent wake alone.
                                 retry = (epoch, candidate)
-                                self.pending.set()
+                                self.pending.set("RECHECK_ALTERNATIVE")
                             continue
                         if active_target(self.active(), skill):
                             trace.emit("execution.not_applied",
@@ -2717,6 +2800,9 @@ class Execution:
                             detail["automatic_escape_scope"] = candidate.retreat_scope
                         if candidate.speech is not None:
                             detail["speech_event"] = candidate.speech.speech.sequence
+                            if candidate.speech.channel is not None:
+                                detail["speech_route"] = candidate.speech.channel.route
+                                detail.update(candidate.speech.channel.evidence())
                             if candidate.speech.talk is not None:
                                 detail["talk_target"] = candidate.speech.talk.view()
                         if candidate.question_depth is not None:

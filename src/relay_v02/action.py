@@ -31,7 +31,7 @@ from .failure_review import ObservedEffect
 from .look import look_targets
 from .menu import MENU_OPERATIONS
 from .move_evaluation import matched_move_frames, move_evaluation
-from .observations import LIMITS
+from .observations import LIMITS, observed_block_name, observed_entity_kind
 from .observed_effects import measured_menu
 from .perception import Frame, attack_available, gather_available, surface_water
 from .plugins import (
@@ -154,9 +154,10 @@ class Action:
             or ref.session_id != p.session_id
             or ref.self_id != p.self_id
             or route is None
+            or binding.channel is not None and not p.channel_current(binding)
         ):
             return Result(ref, None, "STALE_CHAT_BINDING")
-        channel = communication_owner(self.world)
+        channel = communication_owner(self.world, binding)
         send = getattr(channel, "send_talk_segment" if talk_parent is not None else "send_chat", None)
         if (binding.talk is not None) != (talk_parent is not None):
             return Result(ref, None, "STALE_CHAT_BINDING")
@@ -442,6 +443,7 @@ class Action:
         # Keep the one matched starting frame across a slow consume or rest;
         # later observations may rotate out of the ordinary evidence window.
         preflight = sleeping = reflex_before = None
+        gather_subject = None
         reflex_epoch = p.body_epoch
         menu_before = None
         menu_frames = deque(maxlen=16)
@@ -489,7 +491,7 @@ class Action:
                     experiment_frames.append(frame)
             if inspection is not None and not retreat:
                 inspection_frames.append(frame)
-            nonlocal preflight, sleeping, menu_before
+            nonlocal preflight, sleeping, menu_before, gather_subject
             if menu and frame.body_change is None:
                 if frame.native_probe == f"{ref.request_id}:before":
                     menu_before = frame
@@ -517,6 +519,14 @@ class Action:
                     gather_available(frame, skill.operation, skill.target),
                     skill.target in frame.gather_proofs,
                 ))
+                if frame.native_probe == f"{ref.request_id}:before" and item[1][0]:
+                    # Already accepted positive type for the exact opaque
+                    # target. Food-only offers use their own typed item.
+                    kind = dict(frame.gather_kinds or ()).get(skill.target)
+                    if kind is None and skill.operation == "ACQUIRE":
+                        kind = next((name for name, target in frame.food_drop_offers
+                                     if target == skill.target), None)
+                    gather_subject = (frame.sequence, kind)
             elif brace is not None:
                 # A valid release proof from a different request, body or
                 # World is not this one. Exclude every uncorrelated sample.
@@ -759,11 +769,42 @@ class Action:
                         state_effect = ObservedEffect(edit_scope, cell, skill.operation, skill.target,
                             *transition, edit_before.sequence, edit_after.sequence, edit_after.observed_at,
                             effect_context(edit_before, cell))
+                # Preserve concrete, independently observed types (not the
+                # opaque target token) alongside the existing receipt.
+                # All three paths above already passed the same-run preflight
+                # and terminal corroboration. No unobserved item acquisition.
+                observed_types = ()
+                if receipt.outcome == "SUCCESS":
+                    if skill.operation in {"DIG", "ACQUIRE"}:
+                        kind = (gather_subject[1] if gather_subject is not None
+                                and gather_subject[0] == receipt.before_sequence else None)
+                        if skill.operation == "DIG":
+                            if state_effect is not None and state_effect.after == "air":
+                                if kind is None:
+                                    kind = state_effect.before
+                                elif kind != state_effect.before:
+                                    kind = None  # contradictory witnesses, do not guess
+                            if observed_block_name(kind):
+                                observed_types = (("block", kind),)
+                        elif observed_entity_kind(kind):
+                            observed_types = (("item", kind),)
+                    elif skill.operation == "HARVEST" and observed_block_name(matched.crop):
+                        observed_types = (("crop", matched.crop),)
+                    elif skill.operation == "LOOK":
+                        observed_types = tuple(dict.fromkeys(
+                            [("entity", row.kind) for row in after.entities
+                             if observed_entity_kind(row.kind)]
+                            + [("block", row.block) for row in
+                               (*after.terrain, *((after.front_surface,) if after.front_surface else ()))
+                               if observed_block_name(row.block)]
+                        ))
                 return Result(
                     ref, receipt.outcome, receipt.reason, issued,
                     dict(native_session=receipt.native_session, before=receipt.before_sequence,
                          ack=receipt.ack_sequence, stop=receipt.stop_sequence, after=receipt.sequence,
                          **direction_binding,
+                         **({"observed_types": [list(row) for row in observed_types]}
+                            if observed_types else {}),
                          **({"sleeping": sleeping[0]} if observed is not None else {}),
                          **({"craft_quantities": [list(matched),list(after)]}
                             if skill.operation == "CRAFT" else {}),

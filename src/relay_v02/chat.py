@@ -1,8 +1,9 @@
 """Values crossing the B4 chat path; no conversation service or queue."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
+from .channels import ActorRef, ChannelRef, channel_identity
 from .relationship import REACTIONS
 from .state import nonempty, require, valid_id
 from .talk import Audience, TalkTarget, Topic, surface_words
@@ -23,6 +24,8 @@ class Speech:
     response_to: str | None = None  # Adapter-correlated delivered response in this Session.
     reaction: str | None = None  # Explicit adapter-observed rating, never inferred from text.
     display_name: str | None = None  # Adapter display label, not identity.
+    actor: ActorRef | None = field(default=None, kw_only=True)
+    event_id: str | None = field(default=None, kw_only=True)  # Provider-proven event ID, not text.
 
     def __post_init__(self):
         require(type(self.sequence) is int and self.sequence >= 0, "invalid speech sequence")
@@ -33,6 +36,10 @@ class Speech:
                 "invalid explicit reaction")
         require(self.display_name is None or (self.speaker is not None and nonempty(self.display_name)
                 and len(self.display_name) <= 64), "invalid display label")
+        require(self.actor is None or type(self.actor) is ActorRef and self.speaker is not None,
+                "invalid verified speech actor")
+        require(self.event_id is None or nonempty(self.event_id) and len(self.event_id) <= MAX_CHAT_CHARS,
+                "invalid provider speech id")
         for value in (self.speaker, self.route):
             require(value is None or (nonempty(value) and len(value) <= MAX_CHAT_CHARS))
 
@@ -53,11 +60,12 @@ class SpeakingOpportunity:
     sequence: int
     route: str
     audiences: tuple[Audience, ...] = ()  # Explicit Body floor, no text authority.
+    topic: Topic = field(default_factory=lambda: Topic("OPEN"), kw_only=True)
 
     def __post_init__(self):
         require(type(self.sequence) is int and self.sequence >= 0, "invalid opening sequence")
         require(nonempty(self.route) and len(self.route) <= MAX_CHAT_CHARS, "invalid opening scope")
-        require(type(self.audiences) is tuple and len(self.audiences) <= 4
+        require(type(self.topic) is Topic and type(self.audiences) is tuple and len(self.audiences) <= 4
                 and all(type(a) is Audience for a in self.audiences)
                 and len({(a.kind, a.actors) for a in self.audiences}) == len(self.audiences),
                 "invalid floor audiences")
@@ -77,11 +85,34 @@ class SpeechBinding:
     session_id: str
     speech: Speech | SpeakingOpportunity
     talk: TalkTarget | None = None
+    channel: ChannelRef | None = field(default=None, kw_only=True)
+    accepted_order: int | None = field(default=None, kw_only=True)
+    relationship_actor: str | None = field(default=None, kw_only=True)
+    relationship_aliases: tuple[str, ...] = field(default=(), kw_only=True)
+
+    @property
+    def source_key(self):
+        return channel_identity(self)
 
     def __post_init__(self):
+        require(self.channel is None or type(self.channel) is ChannelRef and self.channel.route == self.speech.route,
+                "invalid speech channel binding")
+        require(self.accepted_order is None or type(self.accepted_order) is int and self.accepted_order >= 0,
+                "invalid accepted speech order")
+        require(self.relationship_actor is None or (isinstance(self.speech, Speech) and self.speech.actor is not None
+                and self.relationship_actor == self.speech.actor.key
+                and type(self.relationship_actor) is str and len(self.relationship_actor) == 64
+                and all(c in "0123456789abcdef" for c in self.relationship_actor)),
+                "invalid verified relationship binding")
+        require(type(self.relationship_aliases) is tuple and len(set(self.relationship_aliases))
+                == len(self.relationship_aliases) <= 8 and all(type(value) is str and len(value) == 64
+                    and all(c in "0123456789abcdef" for c in value) for value in self.relationship_aliases)
+                and (not self.relationship_aliases or self.relationship_actor in self.relationship_aliases),
+                "invalid verified relationship aliases")
         if self.talk is None:
             return
-        require(type(self.talk) is TalkTarget and self.talk.route == self.speech.route,
+        require(type(self.talk) is TalkTarget and self.talk.route == self.speech.route
+                and self.talk.channel == self.channel,
                 "TALK source/scope mismatch")
         if isinstance(self.speech, Speech):
             require(self.talk.audience.kind == "INDIVIDUAL"
@@ -91,7 +122,7 @@ class SpeechBinding:
                     "TALK source does not establish audience/topic")
         else:
             require(self.talk.audience in self.speech.audiences
-                    and self.talk.topic == Topic("OPEN"), "unknown TALK opening")
+                    and self.talk.topic == self.speech.topic, "unknown TALK opening")
 
 
 # A bounded, same-participant projection of actual dialogue events. This is
@@ -176,6 +207,7 @@ def correlated_dialogue_quote(binding, history):
         return None
     found = [e for e in history[-MAX_DIALOGUE_SCAN:] if e.get("session_id") == binding.session_id
              and e.get("event_type") == "SPEECH_SENT" and e.get("source") == "Execution"
+             and e.get("payload", {}).get("channel_generation") == (binding.channel.generation if binding.channel else None)
              and e.get("payload", {}).get("request_id") == speech.response_to]
     if len(found) != 1:
         return None
@@ -304,6 +336,7 @@ def recent_dialogue(binding, history):
         except (TypeError, ValueError):
             event_valid = False
         if (payload.get("route") != speech.route or payload.get("target") != speech.speaker
+                or payload.get("channel_generation") != (binding.channel.generation if binding.channel else None)
                 or type(seq) is not int or not 0 <= seq < speech.sequence
                 or not valid_text(payload.get("text")) or not event_valid):
             continue
@@ -369,6 +402,7 @@ def recent_dialogue(binding, history):
                 or not isinstance(run_id,str) or not valid_id(run_id)
                 or row.get("input_event_id") != old.input_event_id or row.get("speaker") != old.speaker
                 or row.get("route") != old.route or row.get("audience") != [old.speaker]
+                or row.get("channel_generation") != (binding.channel.generation if binding.channel else None)
                 or row.get("topic") != Topic.observed(surface_words(old.viewer_text)).view()
                 or type(row.get("body_epoch")) is not int or row["body_epoch"] < 0):
             continue
@@ -419,6 +453,7 @@ def accepted_dialogue_input(binding, history):
         if (event.get("session_id") == binding.session_id and event.get("source") == "Perception"
                 and event.get("event_type") in ("SPEECH_CONTACT_OBSERVED", "SPEECH_RESPONSE_OBSERVED")
                 and p.get("target") == speech.speaker and p.get("route") == speech.route
-                and p.get("speech_sequence") == speech.sequence and p.get("text") == speech.text):
+                and p.get("speech_sequence") == speech.sequence and p.get("text") == speech.text
+                and p.get("channel_generation") == (binding.channel.generation if binding.channel else None)):
             found.append(event)
     return found[0] if len(found) == 1 else None

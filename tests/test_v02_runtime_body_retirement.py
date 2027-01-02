@@ -155,7 +155,7 @@ def test_real_runtime_retires_only_independently_released_old_authority(
         normal_rpc = v02_move._RPC_S
         if mode == "lost-stop":
             monkeypatch.setattr(v02_move, "_RPC_S", 0.2)
-        stop, worker, session = await started(root, backend, world)
+        stop, worker, session = await started(root, backend, world, explore_regions=False)
         try:
             await until(lambda: len(events(session, "RUN_ENDED")) >= 1)
             first = events(session, "RUN_ENDED")[0]
@@ -232,7 +232,7 @@ def test_repeated_normal_respawn_rebuilds_body_without_duplicate_old_move(tmp_pa
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
         body = LiveBody(CONFIGURED, journal=journal, operations=frozenset({"MOVE"}))
         backend = WalkOnce()
-        stop, worker, session = await started(root, backend, body)
+        stop, worker, session = await started(root, backend, body, explore_regions=False)
         try:
             await until(lambda: len(events(session, "RUN_ENDED")) == 1)
             await until(lambda: len(backend.decisions) >= 2)

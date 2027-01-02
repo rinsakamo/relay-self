@@ -7,12 +7,20 @@ import pytest
 
 from relay_v02.calibration import (
     calibration_inputs,
+    dream_cue_calibration_input,
     move_intent_calibration_inputs,
     question_calibration_inputs,
+    talk_calibration_input,
+    viewer_claim_calibration_input,
 )
 from relay_v02.llama_backend import BUILD, SWA_FIXED_BUILD, LlamaBackend
-from relay_v02.llama_profile import llama_profile_preparation, measure_llama_profile
+from relay_v02.llama_profile import (
+    llama_profile_preparation,
+    measure_llama_profile,
+    probe_viewer_semantics,
+)
 from relay_v02.llama_prompt import COMMON_PREFIX, fixed_prefix_wire
+from relay_v02.llama_talk_prompt import common_talk_system, shared_talk_soul
 from test_v02_b1_llama_profile import RIG, FakeLlama
 
 MODEL = "c088a44859de42a1966851b552ba628c0ff4419b87c4622539d69430f40024ed"
@@ -55,9 +63,13 @@ async def wires(build, cache):
     await f.connect()
     try:
         samples = await measure_llama_profile(f, cfg)
+        assert len(samples.samples) == len(f.wires) == 20
+        rows = []
+        await probe_viewer_semantics(f, rows.append)
+        assert [r["quality"] for r in rows] == ["SOURCE_REFERENCED", "SOURCE_REFERENCED"]
     finally:
         await f.close()
-    assert len(samples.samples) == len(f.wires) == 16
+    assert len(samples.samples) == 20 and len(f.wires) == 22
     return f.wires
 
 
@@ -66,11 +78,22 @@ def test_exact_full_calibration_semantics_and_cache_arms():
         return (await wires(BUILD, False), await wires(SWA_FIXED_BUILD, False),
                 await wires(SWA_FIXED_BUILD, True))
     legacy, off, on = asyncio.run(compare())
+    assert json.loads(legacy[17]["messages"][1]["content"]) == json.loads(dream_cue_calibration_input().prompt)
+    assert "recall_cues" in legacy[17]["response_format"]["schema"]["properties"]["result"]["properties"]
     for old, a, b in zip(legacy, off, on, strict=True):
         assert dict(a, cache_prompt=True) == b
         context, instruction = unpack(a)
         original = json.loads(old["messages"][1]["content"])
-        assert context == original and instruction == old["messages"][0]["content"]
+        if "talk" in original:
+            soul, _ = shared_talk_soul(old["messages"][0]["content"])
+            assert a["messages"][0]["content"] == common_talk_system(old["messages"][0]["content"])
+            assert a["messages"][1]["content"] == old["messages"][1]["content"]
+            expected = (viewer_claim_calibration_input(recall=True) if "viewer_facts" in original else
+                        viewer_claim_calibration_input() if original["speech"]["quote"] == "わたしの名前はミナだよ。"
+                        else talk_calibration_input())
+            assert context == dict(original, soul=soul) == json.loads(expected.prompt)
+        else:
+            assert context == original and instruction == old["messages"][0]["content"]
         assert "soul" not in json.loads(a["messages"][1]["content"])
         for k, v in old.items():
             if k not in ("messages", "cache_prompt", "chat_template_kwargs"):
@@ -125,7 +148,7 @@ def test_all_calibration_contexts_with_larger_souls_preserve_cross_level_prefix(
     selections, replies = calibration_inputs()
     move, route = move_intent_calibration_inputs()
     prompts = [*(p for p,_ in (*selections,move)),*(q.prompt for q in replies),
-               *(q.prompt for q in question_calibration_inputs()),route.prompt]
+               *(q.prompt for q in question_calibration_inputs()),route.prompt,dream_cue_calibration_input().prompt]
     for n in (16,128,512):
         soul = "素直で頑張り屋さん。" * n
         systems = []

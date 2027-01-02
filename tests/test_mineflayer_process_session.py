@@ -422,14 +422,103 @@ def test_clean_shutdown_sends_one_shutdown_and_waits(
             MineflayerLaunchConfig(),
             bridge_path=bridge,
         )
+        assert session.shutdown_receipt is None
         returncode = await session.shutdown()
 
         assert returncode == 0
+        receipt = session.shutdown_receipt
+        assert receipt is not None and receipt.session_id == "session-1"
+        assert (receipt.ack_seq, receipt.connection_end_seq) == (2, 3)
+        assert receipt.stdin_close_requested and receipt.stdout_eof
+        assert receipt.exit_code == 0 and not receipt.fallback_attempted
+        assert await session.shutdown() == 0 and session.shutdown_receipt is receipt
         assert [json.loads(value) for value in process.stdin.writes] == [
             {"type": "shutdown"}
         ]
         assert process.stdin.closed
         assert process.wait_count == 1
         assert process.terminated is False
+
+    asyncio.run(scenario())
+
+def test_unconfirmed_shutdown_does_not_mint_terminal_receipt(monkeypatch, tmp_path: Path):
+    bridge = tmp_path / "bridge.mjs"
+    bridge.write_text("// fixture", encoding="utf-8")
+    process = FakeProcess([started_line()])
+
+    async def fake_create(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create)
+
+    async def scenario():
+        from adapters.mineflayer.process_session import MineflayerProcessError
+        session = await MineflayerProcessSession.launch(MineflayerLaunchConfig(), bridge_path=bridge)
+        with pytest.raises(MineflayerProcessError):
+            await session.shutdown()
+        assert session.shutdown_receipt is None
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("variant", ["disconnected", "no-end", "trailing"])
+def test_abnormal_disconnect_requires_actual_stream_end_and_owned_process_join(monkeypatch, tmp_path, variant):
+    from adapters.mineflayer.process_session import NativeDisconnectReceipt
+    from adapters.mineflayer.python_protocol import MineflayerConnectionEnd
+
+    async def scenario():
+        bridge = tmp_path / "bridge.mjs"
+        bridge.write_text("// fixture")
+        lines = [started_line()]
+        if variant != "no-end":
+            lines.append(terminal_connection_end(1))
+        if variant == "trailing":
+            lines.append(shutdown_ack(2))
+        process = FakeProcess(lines)
+
+        async def spawn(*a, **kw):
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        native = await MineflayerProcessSession.launch(MineflayerLaunchConfig(
+            host="127.0.0.1", port=25565, username="RelayFixture"), bridge_path=bridge)
+        if variant != "no-end":
+            end = await native.receive()
+            assert isinstance(end, MineflayerConnectionEnd)
+        else:
+            with pytest.raises(MineflayerProcessEnded):
+                await native.receive()
+        assert native.disconnect_receipt is None and native.shutdown_receipt is None
+        process.returncode = 3
+        assert await native.terminate() == 3
+        assert native.shutdown_receipt is None
+        if variant == "disconnected":
+            receipt = native.disconnect_receipt
+            assert receipt == NativeDisconnectReceipt("session-1", 1, True, True, 3)
+            assert process.stdin.closed and process.wait_count > 0
+        else:
+            assert native.disconnect_receipt is None
+
+    asyncio.run(scenario())
+
+
+def test_actual_owned_child_disconnect_terminal_reap_and_eof(tmp_path):
+    import sys
+
+    async def scenario():
+        bridge = tmp_path / "terminal_fixture.py"
+        bridge.write_text("import sys\nsys.stdout.buffer.write(" + repr(started_line() + terminal_connection_end(1))
+                          + ")\nsys.stdout.flush()\nsys.exit(3)\n")
+        session = await MineflayerProcessSession.launch(MineflayerLaunchConfig(
+            host="127.0.0.1", port=25565, username="RelayFixture"),
+            node_executable=sys.executable, bridge_path=bridge)
+        assert (await session.receive()).seq == 1
+        # The real child may already exit or be signalled while exiting;
+        # we attest its actual status only, not a synthetic clean shutdown.
+        code = await session.terminate()
+        assert session.shutdown_receipt is None and session.process_returncode == code
+        receipt = session.disconnect_receipt
+        assert receipt is not None and receipt.session_id == "session-1"
+        assert receipt.connection_end_seq == 1 and receipt.exit_code == code
+        assert receipt.stdin_closed and receipt.stdout_eof
 
     asyncio.run(scenario())

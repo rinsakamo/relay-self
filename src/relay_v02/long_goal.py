@@ -1,162 +1,31 @@
 """Bounded L2 intention book. Facts advance conditions; this never runs a Skill."""
 import re
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 
-from .agro import AGRO_EFFECTS, CROPS, HOES, agro_views, valid_cell
-from .observations import observed_block_name
-from .prerequisites import item_name
-from .walk import WalkDestination
+from .goal_conditions import (
+    CONDITION_TYPES,
+    TalkDeliveryCondition,
+    channel_scope,
+    physical_scope,
+    restore_condition,
+    restore_condition_view,
+    valid_condition_scope,
+)
+from .goal_conditions import LongGoalCondition as LongGoalCondition
+from .goal_conditions import valid_scope as valid_scope
 
 MAX_PLANS = 3
 MAX_CONDITIONS = 12
-KINDS = frozenset(("inventory", "fixture", "terrain", "tilled", "sown", "harvested", "location"))
-_AGRO = {"tilled": "TILL", "sown": "SOW", "harvested": "HARVEST"}
-_SCOPE_LEVEL = re.compile(r"[a-z0-9_.:/-]{1,128}")
 _ID = re.compile(r"lg:[1-9][0-9]{0,11}")
 _STATES = frozenset(("ACTIVE", "WAITING_OBSERVATION", "REVIEW_REQUIRED", "COMPLETED", "PURPOSE_ONLY"))
 WILL_STRENGTH = {"LOW": .20, "MID": .35, "HIGH": .50}
 
 
-def valid_scope(scope):
-    return (type(scope) is tuple and len(scope) == 4
-            and type(scope[0]) is str and 0 < len(scope[0]) <= 128
-            and type(scope[1]) is int and 0 <= scope[1] < 2**53
-            and type(scope[2]) is str and _SCOPE_LEVEL.fullmatch(scope[2]) is not None
-            and type(scope[3]) is int and 0 < scope[3] < 2**53)
-
-
-@dataclass(frozen=True)
-class LongGoalCondition:
-    kind: str
-    subject: str
-    minimum: int | None = None
-    cell: tuple[int, int, int] | None = None
-
-    def __post_init__(self):
-        if (self.kind not in KINDS or not item_name(self.subject)
-                or self.subject in {"unknown", "entity", "player"}
-                or self.kind == "location" and self.subject == "descent"
-                or (self.kind == "inventory" and (
-                    type(self.minimum) is not int or not 1 <= self.minimum <= 36 * 64 or self.cell is not None))
-                or (self.kind != "inventory" and self.minimum is not None)
-                or (self.kind not in {"inventory", "fixture"} and not valid_cell(self.cell))
-                or (self.cell is not None and not valid_cell(self.cell))
-                or (self.kind == "terrain" and self.subject != "air" and not observed_block_name(self.subject))
-                or (self.kind in _AGRO and self.subject not in CROPS)):
-            raise ValueError("invalid long goal condition")
-
-    def view(self):
-        result = {"kind": self.kind, "subject": self.subject}
-        if self.minimum is not None:
-            result["minimum"] = self.minimum
-        if self.cell is not None:
-            result["cell"] = list(self.cell)
-        return result
-
-    def _inventory(self, frame):
-        # Complete carried stock gives true zero if absent. A partial frame or
-        # a cached old observation never does. Conflicting witnesses stay unknown.
-        values = [s.value for s in frame.percepts
-                  if s.type == "Inventory" and s.subject == self.subject]
-        if frame.carried_stock is not None:
-            values.append(frame.carried_stock.count(self.subject))
-        if not values or any(v is None or type(v) is not int for v in values) or len(set(values)) != 1:
-            return None
-        return values[0] >= self.minimum
-
-    def truth(self, frame, scope):
-        """Only current positive evidence proves completion. None means unreadable."""
-        if not valid_scope(scope) or frame.session_id != scope[0] or frame.body_change == "DIED":
-            return None
-        if self.kind == "inventory":
-            return self._inventory(frame)
-        raw_scope = scope[2:]
-        objects = frame.observed_objects
-        if objects is not None and objects.scope != raw_scope:
-            return None
-        readback = frame.terrain_readback
-        if readback is not None and readback.key[:2] != raw_scope:
-            return None
-        if self.kind == "fixture":
-            if (readback is not None and readback.kind == self.subject
-                    and (self.cell is None or readback.key[2:] == self.cell)):
-                return True
-            seen = [r.block for r in objects.blocks
-                    if self.cell is None or (r.x, r.y, r.z) == self.cell] if objects else []
-            geom = frame.shelter_geometry
-            if geom is not None and geom.scope == raw_scope:
-                seen.extend(block for cell, _, block in geom.fixtures
-                            if self.cell is None or cell == self.cell)
-            if self.subject in seen:
-                return True
-            # A positively observed placement at the requested cell may establish
-            # availability, never an inference that an unseen fixture vanished.
-            for fact in frame.percepts:
-                if fact.type != "PlaceCell" or fact.value != 0:
-                    continue
-                base, _, material = fact.subject.partition("#")
-                if material != self.subject:
-                    continue
-                if self.cell is None or base == f"{raw_scope[0]}@{raw_scope[1]}:" + ":".join(map(str, self.cell)):
-                    return False
-            return False if self.cell is not None and seen else None
-        if self.kind == "location":
-            # The accepted cell is an intention, not a safety/route claim.
-            # Current body position alone may witness arrival in the already
-            # attributed scope using the same fixed-destination radius.
-            if not any(s.type == "PositionX" and s.subject == "self" for s in frame.percepts):
-                return None
-            position = tuple(next((s.value for s in frame.percepts
-                                   if s.type == "Position" + axis and s.subject == "self"), None)
-                             for axis in "XYZ")
-            if not all(type(value) is int for value in position):
-                return None
-            return WalkDestination(frame.sequence, *self.cell, "nearby", self.subject).reached(position)
-        if self.kind == "terrain":
-            if readback is not None and readback.key[2:] == self.cell:
-                return readback.kind == self.subject
-            for r in objects.current_blocks if objects else ():
-                if (r.x, r.y, r.z) == self.cell:
-                    return r.block == self.subject
-            for row in frame.environment_cells:
-                if row.key == (*raw_scope, *self.cell):
-                    return row.kind == self.subject if row.kind == "air" or self.subject == "air" else None
-            # A current PLACE cell is an explicit position observation, not a
-            # proof that a particular block already occupies it.
-            base = f"{raw_scope[0]}@{raw_scope[1]}:" + ":".join(map(str,self.cell))
-            if any(s.type == "PlaceCell" and s.value == 0 and s.subject.split("#")[0] == base
-                   for s in frame.percepts):
-                return self.subject == "air"
-            return None
-        # Agriculture event milestones use the accepted native readback tied
-        # to its probe. A mature crop is not evidence of past harvest, and an
-        # offered sow is not evidence of sowing.
-        for row in agro_views(frame.agro):
-            if row.scope != raw_scope or row.crop != self.subject:
-                continue
-            proof = row.readback
-            operation = _AGRO[self.kind]
-            if (proof is not None and proof.effect == AGRO_EFFECTS[operation]
-                    and proof.cell == self.cell and proof.crop == self.subject
-                    and frame.native_probe is not None and frame.native_probe.startswith(proof.witness[:-7] + ":after:")):
-                return True
-            if row.cell(operation) == self.cell:
-                return False
-            # Body.prepare is produced only from a currently seen reachable
-            # soil/seed plot. It proves the requested operation is still a
-            # prerequisite when the tool/seed is present but not selected.
-            prepare = row.prepare
-            if prepare is not None and prepare.cell == self.cell and (
-                    operation == "TILL" and prepare.item in HOES or
-                    operation == "SOW" and prepare.item == CROPS[row.crop]["seed"]):
-                return False
-        return None
-
-
 @dataclass(frozen=True)
 class LongGoalProposal:
     purpose: str
-    conditions: tuple[LongGoalCondition, ...]
+    conditions: tuple[LongGoalCondition | TalkDeliveryCondition, ...]
     maintain: tuple[str, ...] = ()
     replace_id: str | None = None
     reason: str | None = None
@@ -174,7 +43,7 @@ class LongGoalProposal:
                     or type(self.importance) is not str or self.importance not in WILL_STRENGTH
                     or (self.will_mode == "PLAN") != bool(self.conditions)
                     or self.will_mode in ("WITHDRAW", "COMPLETE") and self.replace_id is None))
-                or any(type(c) is not LongGoalCondition for c in self.conditions)
+                or any(type(c) not in CONDITION_TYPES for c in self.conditions)
                 or type(self.maintain) is not tuple or len(self.maintain) > 3
                 or any(type(s) is not str or not s.strip() or len(s) > 64 for s in self.maintain)
                 or len(set(self.maintain)) != len(self.maintain)
@@ -203,6 +72,7 @@ class _Plan:
     state: str = "WAITING_OBSERVATION"
     last_sequence: int = -1
     used_proofs: set = field(default_factory=set)
+    progress: list = field(default_factory=list)
 
     @property
     def current(self):
@@ -218,7 +88,8 @@ class LongGoalBook:
         self._next = 1
 
     def accept(self, proposal, scope):
-        if type(proposal) is not LongGoalProposal or not valid_scope(scope):
+        if (type(proposal) is not LongGoalProposal or not valid_scope(scope)
+                or any(not valid_condition_scope(c, scope) for c in proposal.conditions)):
             return None
         # Replacing explicitly is a new L2 proposal; old milestones never carry
         # forward into an unobserved body or world, nor does merely restoring.
@@ -287,7 +158,9 @@ class LongGoalBook:
                     old.state = "WAITING_OBSERVATION"
                 return key
         state = "PURPOSE_ONLY" if proposal.will_mode == "PURPOSE" else "WAITING_OBSERVATION"
-        self._plans[key] = _Plan(key, proposal, scope, state=state)
+        prior = self._plans.get(key)
+        progress = list(prior.progress) if prior is not None else []
+        self._plans[key] = _Plan(key, proposal, scope, state=state, progress=progress)
         return key
 
     def reconsider(self, plan_id):
@@ -315,6 +188,8 @@ class LongGoalBook:
                 continue
             if plan.state == "PURPOSE_ONLY":
                 continue  # Having no known method is not completion.
+            if not physical_scope(scope):
+                continue  # Channel milestones require actual delivery, not a Body sample.
             if frame.sequence <= plan.last_sequence:
                 continue
             plan.last_sequence = frame.sequence
@@ -331,27 +206,81 @@ class LongGoalBook:
                 # single observed event never satisfies successive identical events.
                 observations = set()
                 while (condition := plan.current) is not None:
-                    truth = condition.truth(frame, scope)
-                    event = condition.kind in _AGRO and frame.agro is not None and frame.agro.readback
-                    identity = (event.witness, event.effect, event.cell) if event else None
+                    truth, identity, witness = condition.observed(frame, scope)
                     if truth is True and condition not in observations and (
-                            identity is None or identity not in plan.used_proofs):
+                            identity is None or (identity not in plan.used_proofs
+                                and not any(tuple(row["scope"]) == scope and row["witness"] == witness
+                                            for row in plan.progress))):
                         if identity is not None:
                             plan.used_proofs.add(identity)
                         observations.add(condition)
-                        plan.index += 1
+                        self._advance(plan, condition, witness)
                         continue
                     plan.state = "ACTIVE" if truth is False else "WAITING_OBSERVATION"
                     break
-                if plan.current is None:
-                    # An observed intermediate sequence is evidence for
-                    # reflection, not necessarily the end of an open-ended
-                    # Will. Ordinary legacy Long Goals keep their contract.
-                    plan.state = "REVIEW_REQUIRED" if plan.proposal.will_mode == "PLAN" else "COMPLETED"
+                self._finish_steps(plan)
             # Free-text maintain hints are never machine conditions. Completed
             # intentions do not revive solely because an intermediate was consumed.
             changed |= before != (plan.index,plan.state)
         return changed
+
+    @staticmethod
+    def _advance(plan, condition, witness, *, episode=None):
+        # Compact durable historical witness. Never reconstruct an authority
+        # from these saved references. Keep a bounded tail across replanning.
+        plan.progress.append(dict(scope=list(plan.scope), condition=condition.view(),
+                                  witness=witness, **({"episode":episode} if episode else {})))
+        plan.progress[:] = plan.progress[-MAX_CONDITIONS:]
+        plan.index += 1
+
+    @staticmethod
+    def _finish_steps(plan):
+        if plan.current is None:
+            plan.state = "REVIEW_REQUIRED" if plan.proposal.will_mode == "PLAN" else "COMPLETED"
+
+    def observe_channel(self, scope, available):
+        """Current qualified offers prove a method, not that speech was sent."""
+        if not channel_scope(scope):
+            raise ValueError("invalid channel observation")
+        changed = False
+        for plan in self._plans.values():
+            before = plan.state
+            if plan.state not in ("REVIEW_REQUIRED", "COMPLETED"):
+                if plan.scope != scope:
+                    plan.state = "REVIEW_REQUIRED"
+                elif plan.current is not None:
+                    plan.state = "ACTIVE" if plan.current in available else "WAITING_OBSERVATION"
+            changed |= before != plan.state
+        return changed
+
+    def observe_delivery(self, scope, condition, episode, witness, sequence):
+        """Only Execution's correlated successful send reaches this path.
+
+        Multiple segments in a TALK episode are one milestone. A later
+        observation or retry cannot use a previously consumed episode.
+        """
+        if (not channel_scope(scope) or type(condition) is not TalkDeliveryCondition
+                or type(sequence) is not int or sequence < 0
+                or not all(type(value) is str and 0 < len(value) <= 128
+                           for value in (episode, witness))):
+            return False
+        changed = False
+        for plan in self._plans.values():
+            if (plan.scope != scope or plan.state not in ("ACTIVE", "WAITING_OBSERVATION")
+                    or plan.current != condition or episode in plan.used_proofs
+                    or any(tuple(row["scope"]) == scope and
+                           (row.get("episode") == episode or row["witness"] == witness)
+                           for row in plan.progress)):
+                continue
+            plan.used_proofs.add(episode)
+            plan.last_sequence = sequence
+            self._advance(plan, condition, witness, episode=episode)
+            self._finish_steps(plan)
+            changed = True
+        return changed
+
+    def progress_history(self, plan_id):
+        return tuple(deepcopy(self._plans[plan_id].progress)) if plan_id in self._plans else ()
 
     def active_conditions(self, scope=None):
         return tuple(dict.fromkeys(p.current for p in self._plans.values()
@@ -395,21 +324,24 @@ class LongGoalBook:
                 for key in ("reason", "importance", "will_mode"):
                     data.pop(key)
             return data
-        return {"format":1,"next":self._next,"max_plans":self.max_plans,
+        return {"format":2,"next":self._next,"max_plans":self.max_plans,
                 "plans":[{"id":p.id,"proposal":saved(p.proposal),"scope":p.scope,
-                          "index":p.index,"state":p.state} for p in self._plans.values()]}
+                          "index":p.index,"state":p.state,"progress":deepcopy(p.progress)}
+                         for p in self._plans.values()]}
 
     @classmethod
     def restore(cls, payload):
         if (type(payload) is not dict or set(payload) != {"format","next","max_plans","plans"}
-                or payload["format"] != 1 or type(payload["next"]) is not int
+                or type(payload["format"]) is not int or payload["format"] not in (1, 2)
+                or type(payload["next"]) is not int
                 or not 1 <= payload["next"] < 10**12 or type(payload["plans"]) not in (list,tuple)):
             raise ValueError("invalid long goal snapshot")
         book = cls(payload["max_plans"])
         if len(payload["plans"]) > book.max_plans:
             raise ValueError("invalid long goal snapshot count")
         for row in payload["plans"]:
-            if (type(row) is not dict or set(row) != {"id","proposal","scope","index","state"}
+            if (type(row) is not dict or set(row) != ({"id","proposal","scope","index","state","progress"} if payload["format"] == 2
+                                     else {"id","proposal","scope","index","state"})
                     or type(row["id"]) is not str or _ID.fullmatch(row["id"]) is None
                     or row["id"] in book._plans or int(row["id"][3:]) >= payload["next"]
                     or row["state"] not in _STATES or type(row["scope"]) not in (list,tuple)
@@ -419,8 +351,9 @@ class LongGoalBook:
             fields = {"purpose","conditions","maintain","replace_id"}
             if type(data) is not dict or set(data) not in (fields, fields | {"reason","importance","will_mode"}):
                 raise ValueError("invalid saved proposal")
-            conditions = tuple(LongGoalCondition(**(c | {"cell":tuple(c["cell"]) if c["cell"] is not None else None}))
-                               for c in data["conditions"])
+            conditions = tuple(restore_condition(c) for c in data["conditions"])
+            if any(not valid_condition_scope(c, tuple(row["scope"])) for c in conditions):
+                raise ValueError("saved condition has wrong observation scope")
             proposal = LongGoalProposal(data["purpose"], conditions, tuple(data["maintain"]), data["replace_id"],
                                         data.get("reason"), data.get("importance"), data.get("will_mode"))
             if (proposal.will_mode in ("WITHDRAW", "COMPLETE")
@@ -432,6 +365,22 @@ class LongGoalBook:
                     or row["state"] in ("ACTIVE","WAITING_OBSERVATION") and row["index"] == len(conditions)):
                 raise ValueError("invalid saved step")
             state = "COMPLETED" if row["state"] == "COMPLETED" else "REVIEW_REQUIRED"
-            book._plans[row["id"]] = _Plan(row["id"],proposal,tuple(row["scope"]),row["index"],state)
+            progress = row.get("progress", [])
+            if (type(progress) is not list or len(progress) > MAX_CONDITIONS
+                    or any(type(item) is not dict
+                           or set(item) not in ({"scope","condition","witness"}, {"scope","condition","witness","episode"})
+                           or type(item["scope"]) is not list or not valid_scope(tuple(item["scope"]))
+                           or type(item["condition"]) is not dict
+                           or type(item["witness"]) is not str or not 0 < len(item["witness"]) <= 128
+                           or ("episode" in item and (not channel_scope(tuple(item["scope"]))
+                               or type(item["episode"]) is not str or not 0 < len(item["episode"]) <= 128))
+                           for item in progress)):
+                raise ValueError("invalid historical progress")
+            for item in progress:
+                condition = restore_condition_view(item["condition"])
+                if not valid_condition_scope(condition, tuple(item["scope"])):
+                    raise ValueError("invalid historical condition scope")
+            book._plans[row["id"]] = _Plan(row["id"],proposal,tuple(row["scope"]),row["index"],state,
+                                          progress=deepcopy(progress))
         book._next = payload["next"]
         return book

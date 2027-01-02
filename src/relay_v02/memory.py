@@ -31,6 +31,7 @@ from .classification_profiles import (
 )
 from .creation import corroborates_creation, placement_product
 from .dialogue_memory import (
+    DIALOGUE_ATTRIBUTE_CHARS,
     DIALOGUE_KIND,
     DIALOGUE_SOURCE,
     DIALOGUE_WHERE,
@@ -38,12 +39,15 @@ from .dialogue_memory import (
     MAX_DIALOGUE_FACTS,
     MAX_DIALOGUE_SOURCE_HISTORY,
     DialogueClaim,
+    DreamDialogue,
     canonical_dialogue_time,
+    dialogue_digest,
     project_dialogue_fact,
+    reported_sentence,
 )
-from .disclosure import SharedContext
+from .disclosure import MAX_SHARED_EXPERIENCES, SharedContext
 from .display_names import DisplayName, valid_display_names
-from .dream_experience import DreamExperience, dream_projection
+from .dream_experience import DreamExperience, dream_projection, related_outcome_pair
 from .experience_confidence import (
     combat_weight,
     complete_condition,
@@ -56,11 +60,23 @@ from .home_knowledge import HistoricalBed, witnessed_bed_cell
 from .long_goal import LongGoalProposal
 from .menu import FOOD_CARRY_RESERVE
 from .move_evaluation import move_stop_class
-from .observations import LIMITS, observed_block_name, observed_entity_kind, valid_observed_objects
+from .observations import (
+    LIMITS,
+    ObservedBlock,
+    observed_block_name,
+    observed_entity_kind,
+    valid_observed_objects,
+)
 from .observed_effects import measured_effect
 from .prerequisites import item_name
 from .relationship import RELATIONSHIP_LIMIT, relationship_view
-from .semantic_recall import SemanticRecallIndex, create_indexes, dream_associations
+from .semantic_recall import (
+    SemanticRecallIndex,
+    create_indexes,
+    cue_source_digest,
+    dream_associations,
+    validate_cues,
+)
 from .shared_reply import observed_changes
 from .state import now, require, valid_id
 from .survival import FOOD_RESERVE_GOAL, HUNGER_GOAL
@@ -226,6 +242,18 @@ def _analogy_query_values(probe):
     return (*exact[:5], *exact[7:])
 
 
+# Related historical evidence never changes same-scope action/write authority.
+_RELATED_VERIFICATION_KEYS = tuple(
+    f"json_extract(payload,'$.evidence.{field}')"
+    for field in ("self_id", "level", "predicate", "operation", "subject")
+)
+_RELATED_VERIFICATION_QUERY = (
+    f"SELECT id,payload FROM records WHERE {_KNOWN_WHERE} AND "
+    + " AND ".join(f"({key})=?" for key in _RELATED_VERIFICATION_KEYS)
+    + " ORDER BY json_extract(payload,'$.evidence.observed_at') DESC,id DESC LIMIT 8"
+)
+
+
 def _stored_action_prediction(observation):
     row = observation.get("action_prediction")
     if row is None:
@@ -307,6 +335,18 @@ def _question_review_focus(review):
     if isinstance(review, WorldMismatch):
         return ["mismatch", *review.expected.key, *review.observed.key]
     return None
+
+
+_Q_VERIFIED = ("kind='QUESTION' AND source='Execution' AND json_valid(payload) "
+               "AND json_extract(payload,'$.source.skill_id')='QUESTION' AND ("
+               + " OR ".join(
+                   f"json_extract(payload,'$.result.hypotheses[{i}].status') IN ('SUPPORTED','REFUTED')"
+                   for i in range(3)) + ")")
+_RELATED_INSPECTION_QUERY = (
+    f"SELECT id,payload FROM records WHERE {_Q_VERIFIED} AND ({_Q_TOPIC})=? "
+    "AND json_extract(payload,'$.source.self_id')=? "
+    "ORDER BY json_extract(payload,'$.updated_at') DESC,id DESC LIMIT 8"
+)
 
 
 def _question_recall_query():
@@ -573,8 +613,14 @@ class Memory:
         self._dream_generation = None
         self._lock = Lock()
         self._semantic_recall = None
+        self._semantic_grant = None
+        self._semantic_session = None
+        self._semantic_pending = set()
         self._judgement_cache = OrderedDict()
         self._dialogue_sources = OrderedDict()
+        # Per-process rotation after proven malformed terminal reviews; no
+        # durable rejection/claim or fabricated forgetting is recorded.
+        self._dialogue_dream_failed = OrderedDict()
         self._display_seen = OrderedDict()
         self.queue = asyncio.Queue(maxsize=64)
         self.dropped = 0
@@ -619,7 +665,8 @@ class Memory:
             # Synchronous trusted Continuity subscription: retain exact source
             # evidence only for bounded currently accepted claims, not arbitrary LLM text.
             key = (event["session_id"], event["payload"]["speech_sequence"],
-                   event["payload"]["target"], event["payload"]["route"])
+                   event["payload"]["target"], event["payload"]["route"],
+                   event["payload"].get("channel_generation"))
             self._dialogue_sources[key] = json.dumps(event, sort_keys=True, ensure_ascii=False)
             self._dialogue_sources.move_to_end(key)
             while len(self._dialogue_sources) > MAX_DIALOGUE_SOURCE_HISTORY:
@@ -689,15 +736,22 @@ class Memory:
                  for row in event["names"])
             )
 
-    def _display_subject_labels(self, origin, kinds):
+    def _display_subject_labels(self, origin, kinds, observed_types=()):
         # This helper is called only after exact experience-grant verification.
         # Do not read another session, guess a subject role, or grant the
         # Knowledge record itself. Conflicting provenance is omitted.
-        output = {}
-        for role, subject in kinds.items():
-            if role not in {"item", "material", "product"}:
-                continue
-            key = self._display_key(origin, "item", subject)
+        output, conflicts = {}, set()
+        # Kind is obtained from the correlated observation, not a label
+        # guessed from the string. Crop display uses the observed block.
+        bindings = {("item", subject) for role, subject in kinds.items()
+                    if role in {"item", "material", "product"}}
+        bindings |= {("block" if role == "crop" else role, subject)
+                     for role, subject in observed_types}
+        # The crop type may also have a positively observed carried/drop
+        # item name. It changes no claim about harvesting or inventory gain.
+        bindings |= {("item", subject) for role, subject in observed_types if role == "crop"}
+        for kind, subject in sorted(bindings):
+            key = self._display_key(origin, kind, subject)
             rows = self._db.execute(
                 "SELECT id,payload FROM records WHERE kind='KNOWLEDGE' AND source='WorldBodyDisplay'"
                 " AND target_type=? LIMIT 17", (key,)).fetchall()
@@ -708,7 +762,7 @@ class Memory:
                 try:
                     payload = json.loads(raw)
                     name = DisplayName(**payload["name"])
-                    if (payload["session_id"] != origin or (name.kind, name.subject) != ("item", subject)
+                    if (payload["session_id"] != origin or (name.kind, name.subject) != (kind, subject)
                             or ident != self._display_record_id(origin, name)
                             or type(payload["sequence"]) is not int or payload["sequence"] < 0
                             or type(payload["observed_at"]) is not int or payload["observed_at"] < 0):
@@ -726,12 +780,19 @@ class Memory:
             forms = {language: next(iter(values)) for language, values in sorted(by_lang.items())[:4]
                      if len(values) == 1}
             if forms:
-                output[subject] = forms
-        return output
+                previous = output.get(subject, {})
+                # Conflicting labels for a registry spelling do not merge
+                # two types; keep only mutually compatible forms.
+                conflicts.update((subject, lang) for lang in previous.keys() & forms.keys()
+                                 if previous[lang] != forms[lang])
+                output[subject] = {lang: name for lang, name in {**previous, **forms}.items()
+                                   if (subject, lang) not in conflicts}
+        return {subject: forms for subject, forms in output.items() if forms}
 
     def _store(self, event, scope=None):
         if event.get("event_type") == "DISPLAY_NAMES_OBSERVED":
             self._store_display_names(event)
+            self._refresh_semantic_safely(event, scope)
             return
         key = event["session_id"] + ":" + event["event_id"]
         projection = _index_values(event, scope) if self._owned_scope(scope) else None
@@ -754,6 +815,7 @@ class Memory:
                 self._index_combat_judgement(key, event, scope)
         trace.emit("memory.write", kind="EXPERIENCE", event_id=event["event_id"],
                    record_id=key, session_id=event["session_id"])
+        self._refresh_semantic_safely(event, scope, indexed=projection is not None)
 
     def _index_subject_judgement(self, key, event, scope):
         # This projection is derived only from the exact recorded observed
@@ -1012,10 +1074,10 @@ class Memory:
                          self._db.execute(self._historical_query(exclude), params))
 
     def relationship(self, binding, *, disclosure, recent=()):
-        """Only a bounded same-actor/route history; never retrieve raw speech.
+        """Bounded contacts, same route or explicitly verified account linkage.
 
-        Current speech is not a prior encounter. The bounded accepted ledger
-        tail covers the async writer lag without waiting or rereading all history.
+        Identity linking authorizes no memory transfer: the destination's
+        relationship_scope must independently permit these bounded counts.
         """
         speech = binding.speech
         speaker = speech.speaker
@@ -1025,34 +1087,63 @@ class Memory:
                 or speech.route != disclosure.relationship_scope or speaker is None
                 or speaker == self._self_id):
             return None
+        generation = binding.channel.generation if binding.channel is not None else None
+        aliases = binding.relationship_aliases
+        source = self._dialogue_sources.get((binding.session_id, speech.sequence, speaker, speech.route, generation))
+        # An accepted current source fixes the total order even across route
+        # generations with independently numbered streams.
+        current_order = json.loads(source)["sequence"] if source is not None else None
+        if aliases:
+            actor_query = "(json_extract(payload,'$.payload.relationship_actor') IN (" + ",".join("?" for _ in aliases) + ") OR (target_type=? AND json_extract(payload,'$.payload.route')=? AND json_extract(payload,'$.payload.relationship_actor') IS NULL))"
+            actor_params = (*aliases, speaker, speech.route)
+        else:
+            actor_query = "target_type=? AND json_extract(payload,'$.payload.route')=?"
+            actor_params = (speaker, speech.route)
+        if current_order is not None:
+            order_query = "(json_extract(payload,'$.session_id') != ? OR json_extract(payload,'$.sequence') < ?)"
+            order_params = (binding.session_id, current_order)
+        elif binding.channel is None:
+            order_query = "(json_extract(payload,'$.session_id') != ? OR json_extract(payload,'$.payload.speech_sequence') < ?)"
+            order_params = (binding.session_id, speech.sequence)
+        else:
+            # Called on newly accepted stimulus before its Continuity write.
+            # Earlier accepted events on other routes are already witnesses.
+            order_query = ("(json_extract(payload,'$.session_id') != ? OR "
+                           "json_extract(payload,'$.payload.route') != ? OR "
+                           "json_extract(payload,'$.payload.channel_generation') IS NOT ? OR "
+                           "json_extract(payload,'$.payload.speech_sequence') < ?)")
+            order_params = (binding.session_id, speech.route, generation, speech.sequence)
         with self._lock:
             rows = self._db.execute(
                 "SELECT id,json_extract(payload,'$.session_id'), json_extract(payload,'$.accepted_at'), "
                 "json_extract(payload,'$.sequence'),json_extract(payload,'$.payload.response_to'), "
-                "json_extract(payload,'$.payload.reaction') "
-                "FROM records WHERE " + _RELATIONSHIP_WHERE +
-                " AND target_type=? AND json_extract(payload,'$.payload.route')=? "
-                "AND (json_extract(payload,'$.session_id') != ? "
-                "OR json_extract(payload,'$.payload.speech_sequence') < ?) "
-                "ORDER BY json_extract(payload,'$.accepted_at') DESC, "
+                "json_extract(payload,'$.payload.reaction') FROM records WHERE " + _RELATIONSHIP_WHERE +
+                " AND " + actor_query + " AND " + order_query +
+                " ORDER BY json_extract(payload,'$.accepted_at') DESC, "
                 "json_extract(payload,'$.sequence') DESC,id DESC LIMIT ?",
-                (speaker, speech.route, binding.session_id, speech.sequence, RELATIONSHIP_LIMIT),
+                (*actor_params, *order_params, RELATIONSHIP_LIMIT),
             ).fetchall()
         evidence = {key: (session, at, seq, response, reaction)
                     for key, session, at, seq, response, reaction in rows}
         included = 0
-        # The single-writer Continuity has an already bounded chronological
-        # history. Its tail may contain contacts still queued or dropped by
-        # Memory. Do not expose their raw messages, or count duplicates twice.
         for event in reversed(recent):
             if event.get("event_type") not in ("SPEECH_RESPONSE_OBSERVED", "SPEECH_CONTACT_OBSERVED"):
                 continue
             payload = event["payload"]
             session = event["session_id"]
-            if (event["source"] != "Perception" or payload.get("relationship") is not True
-                    or payload.get("target") != speaker or payload.get("route") != speech.route
-                    or session == binding.session_id and payload["speech_sequence"] >= speech.sequence):
+            same_route = payload.get("target") == speaker and payload.get("route") == speech.route
+            account = payload.get("relationship_actor")
+            matched = (account in aliases or same_route and account is None) if aliases else same_route
+            if event["source"] != "Perception" or payload.get("relationship") is not True or not matched:
                 continue
+            if session == binding.session_id:
+                if current_order is not None:
+                    if event["sequence"] >= current_order:
+                        continue
+                elif (binding.channel is None or payload.get("route") == speech.route
+                      and payload.get("channel_generation") == generation):
+                    if payload["speech_sequence"] >= speech.sequence:
+                        continue
             key = session + ":" + event["event_id"]
             evidence[key] = (session, event["accepted_at"], event["sequence"],
                              payload.get("response_to"), payload.get("reaction"))
@@ -1076,14 +1167,15 @@ class Memory:
                 return None
         except (TypeError, ValueError):
             return None
-        return binding.session_id, binding.speech.sequence, binding.speech.speaker, binding.speech.route
+        return (binding.session_id, binding.speech.sequence, binding.speech.speaker, binding.speech.route,
+                binding.channel.generation if binding.channel is not None else None)
 
     def register_dialogue_claim(self, binding, claim, event, *, disclosure):
         """Register a model-selected lexical self-report only from actual accepted speech."""
         key = self._dialogue_scope(binding, disclosure)
         if key is None or type(claim) is not DialogueClaim or not claim.validate(binding.speech):
             return False
-        session, sequence, actor, route = key
+        session, sequence, actor, route, generation = key
         accepted = self._dialogue_sources.get(key)
         try:
             if (accepted is None or type(event) is not dict
@@ -1097,25 +1189,201 @@ class Memory:
             accepted_at = canonical_dialogue_time(event["accepted_at"])
         except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
             return False
-        # One claim at most per accepted speech sequence, even on repeated registration.
-        ident = f"dialogue:{session}:{sequence}"
+        if event["payload"].get("relationship_actor") != binding.relationship_actor:
+            return False
+        return self._insert_dialogue_claim(event, claim, accepted_at)
+
+    @staticmethod
+    def _claim_id(event):
+        payload = event["payload"]
+        return (f"dialogue:{event['session_id']}:{payload['speech_sequence']}"
+                if payload.get("channel_generation") is None else
+                f"dialogue:{event['session_id']}:{event['event_id']}")
+
+    def _insert_dialogue_claim(self, event, claim, accepted_at, *, locked=False):
+        # One immutable claim per actual accepted source, independent of how
+        # it was interpreted (selected TALK or subsequent private DREAM).
+        source = event["payload"]
+        ident = self._claim_id(event)
         payload = dict(type=DIALOGUE_KIND, epistemic_status="HEARD", self_id=self._self_id,
-                       actor=actor, route=route, session_id=session, speech_sequence=sequence,
-                       event_id=event["event_id"], accepted_at=accepted_at, sequence=event["sequence"],
-                       attribute=claim.attribute, value=claim.value, quote=claim.quote, interpretation="UNVERIFIED")
-        with self._lock:
-            inserted = self._db.execute(
+                       actor=source["target"], route=source["route"], session_id=event["session_id"],
+                       speech_sequence=source["speech_sequence"], event_id=event["event_id"],
+                       accepted_at=accepted_at, sequence=event["sequence"], attribute=claim.attribute,
+                       value=claim.value, quote=claim.quote, interpretation="UNVERIFIED")
+        if source.get("channel_generation") is not None:
+            payload["channel_generation"] = source["channel_generation"]
+        if source.get("relationship_actor") is not None:
+            payload["verified_account"] = source["relationship_actor"]
+
+        def insert():
+            return self._db.execute(
                 "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                (ident, actor, DIALOGUE_SOURCE, json.dumps(payload, ensure_ascii=False)),
-            )
-        return inserted.rowcount == 1
+                (ident, source["target"], DIALOGUE_SOURCE, json.dumps(payload, ensure_ascii=False)),
+            ).rowcount == 1
+        if locked:
+            return insert()
+        with self._lock:
+            return insert()
+
+    def _dialogue_dream_projection(self, record_id, raw, session_id):
+        """Exact accepted viewer source and optional existing self-report."""
+        try:
+            event = json.loads(raw)
+            source = event["payload"]
+            if (event["source"] != "Perception"
+                    or event["event_type"] not in ("SPEECH_CONTACT_OBSERVED", "SPEECH_RESPONSE_OBSERVED")
+                    or source.get("relationship") is not True
+                    or source["target"] == self._self_id
+                    or not valid_id(event["session_id"]) or not valid_id(event["event_id"])
+                    or record_id != event["session_id"] + ":" + event["event_id"]
+                    or type(event["sequence"]) is not int or event["sequence"] < 1):
+                return None
+            # Validate actual accepted text and binding shape; no display
+            # name, utterance content or DREAM cue may supply actor identity.
+            Speech(source["speech_sequence"], source["text"], source["target"], source["route"],
+                   source.get("response_to"), source.get("reaction"))
+            if not source["target"] or not source["route"]:
+                return None
+            at = canonical_dialogue_time(event["accepted_at"])
+            ident = self._claim_id(event)
+            stored = self._db.execute("SELECT payload FROM records WHERE id=? AND " + DIALOGUE_WHERE,
+                                      (ident,)).fetchone()
+            claim = None
+            claim_payload = None
+            if stored is not None:
+                claim_payload = json.loads(stored[0])
+                if (claim_payload["self_id"], claim_payload["actor"], claim_payload["route"],
+                        claim_payload["event_id"], claim_payload["accepted_at"],
+                        claim_payload.get("verified_account")) != (
+                        self._self_id, source["target"], source["route"], event["event_id"], at,
+                        source.get("relationship_actor")):
+                    return None
+                claim = DialogueClaim(*(claim_payload[k] for k in ("attribute", "value", "quote")))
+            prior_attributes = ()
+            if claim is None:
+                # Same original actor/route/account scope and actual source
+                # time, not time of DREAM. Reuse property keys on correction.
+                prior = self._db.execute(
+                    "SELECT json_extract(payload,'$.attribute') AS attribute FROM records WHERE " + DIALOGUE_WHERE +
+                    " AND json_extract(payload,'$.self_id')=? AND target_type=? AND json_extract(payload,'$.actor')=?"
+                    " AND json_extract(payload,'$.route')=? AND json_extract(payload,'$.verified_account') IS ?"
+                    " AND json_extract(payload,'$.accepted_at')<=?"
+                    " AND (json_extract(payload,'$.session_id')<>? OR json_extract(payload,'$.sequence')<?)"
+                    " GROUP BY attribute ORDER BY MAX(json_extract(payload,'$.accepted_at')) DESC, attribute LIMIT ?",
+                    (self._self_id, source["target"], source["target"], source["route"], source.get("relationship_actor"), at,
+                     event["session_id"], event["sequence"], MAX_DIALOGUE_FACTS)).fetchall()
+                prior_attributes = tuple(row[0] for row in prior if isinstance(row[0], str)
+                                         and 1 <= len(row[0]) <= DIALOGUE_ATTRIBUTE_CHARS
+                                         and row[0].isprintable() and row[0] == row[0].strip())
+            row = DreamDialogue(record_id, session_id, dialogue_digest([event, claim_payload]), source["text"],
+                                claim, prior_attributes)
+            return row, event, ident
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            return None
+
+    def dream_dialogue_candidates(self, session_id, generation):
+        if not self._self_id or not self._valid_dream_session(session_id, generation):
+            return ()
+        with self._lock:
+            if not self._prepare_dream_review(session_id, generation):
+                return ()
+            # Try other pending originals before a malformed terminal's
+            # source again. Once all have had an opportunity, start a new
+            # cycle. Raw evidence and its review eligibility remain intact.
+            def pending(exclude):
+                filter_sql = (" AND id NOT IN (" + ",".join("?" for _ in exclude) + ")") if exclude else ""
+                return self._db.execute(
+                    "SELECT id,payload FROM records WHERE " + _RELATIONSHIP_WHERE +
+                    " AND json_type(payload,'$.payload.text')='text' AND length(json_extract(payload,'$.payload.text'))>0"
+                    " AND NOT EXISTS (SELECT 1 FROM dialogue_dream_review WHERE evidence=records.id)" +
+                    filter_sql + " ORDER BY json_extract(payload,'$.accepted_at'),json_extract(payload,'$.sequence'),id LIMIT 8",
+                    tuple(exclude)).fetchall()
+
+            for excluding in (tuple(self._dialogue_dream_failed), ()):
+                for record_id, raw in pending(excluding):
+                    result = self._dialogue_dream_projection(record_id, raw, session_id)
+                    if result is not None:
+                        if not excluding:
+                            self._dialogue_dream_failed.clear()
+                        return (result[0],)
+                if not excluding:
+                    break
+        return ()
+
+    def defer_invalid_dream_dialogue(self, expected):
+        """Rotate an exact original only after its submitted terminal failed parsing."""
+        if type(expected) is not DreamDialogue:
+            return False
+        with self._lock:
+            if expected.review_session != self._dream_session:
+                return False
+            original = self._db.execute("SELECT payload FROM records WHERE id=? AND " + _RELATIONSHIP_WHERE,
+                                        (expected.record_id,)).fetchone()
+            actual = self._dialogue_dream_projection(expected.record_id, original[0], expected.review_session) if original else None
+            if actual is None or actual[0] != expected:
+                return False
+            self._dialogue_dream_failed[expected.record_id] = expected.digest
+            self._dialogue_dream_failed.move_to_end(expected.record_id)
+            while len(self._dialogue_dream_failed) > MAX_DIALOGUE_SOURCE_HISTORY:
+                self._dialogue_dream_failed.popitem(last=False)
+        return True
+
+    def review_dream_dialogue(self, expected, session_id, generation, *, claim=None, cues=()):
+        """Bind tags and optionally a missed HEARD claim to exactly one original."""
+        if (not self._valid_dream_session(session_id, generation)
+                or type(expected) is not DreamDialogue or expected.review_session != session_id
+                or claim is not None and (type(claim) is not DialogueClaim or expected.claim is not None
+                    or not reported_sentence(expected.text, claim.quote))
+                or type(cues) is not tuple
+                or cues and ((claim is None and expected.claim is None)
+                    or not validate_cues(((expected.record_id, cues),), {expected.record_id}))):
+            return False
+        with self._lock:
+            if self._dream_session != session_id or generation < self._dream_generation:
+                return False
+            original = self._db.execute("SELECT payload FROM records WHERE id=? AND " + _RELATIONSHIP_WHERE,
+                                        (expected.record_id,)).fetchone()
+            if original is None:
+                return False
+            row = self._dialogue_dream_projection(expected.record_id, original[0], session_id)
+            if row is None or row[0] != expected or self._db.execute(
+                    "SELECT 1 FROM dialogue_dream_review WHERE evidence=?", (expected.record_id,)).fetchone():
+                return False
+            _, event, claim_id = row
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN")
+            self._db.execute("SAVEPOINT dialogue_review")
+            try:
+                if claim is not None and not self._insert_dialogue_claim(
+                        event, claim, canonical_dialogue_time(event["accepted_at"]), locked=True):
+                    self._db.execute("ROLLBACK TO dialogue_review")
+                    return False
+                if cues:
+                    raw = self._db.execute("SELECT payload FROM records WHERE id=? AND " + DIALOGUE_WHERE,
+                                           (claim_id,)).fetchone()
+                    if raw is None:
+                        self._db.execute("ROLLBACK TO dialogue_review")
+                        return False
+                    digest = dialogue_digest(json.loads(raw[0]))
+                    self._db.executemany("INSERT OR IGNORE INTO memory_recall_cues VALUES (?,?,?)",
+                                         ((claim_id, digest, cue) for cue in cues))
+                self._db.execute("INSERT INTO dialogue_dream_review VALUES (?,?,?,?,?)",
+                                 (expected.record_id, claim_id if (claim or expected.claim) else None,
+                                  int(claim is not None), generation + 1, session_id))
+            except (sqlite3.Error, ValueError, TypeError):
+                self._db.execute("ROLLBACK TO dialogue_review")
+                return False
+            finally:
+                self._db.execute("RELEASE dialogue_review")
+            self._dialogue_dream_failed.pop(expected.record_id, None)
+        return True
 
     def dialogue_facts(self, binding, *, disclosure, limit=MAX_DIALOGUE_FACTS):
         """Bounded typed same-actor self-reports. Exclude current/future same-session speech."""
         key = self._dialogue_scope(binding, disclosure)
         if key is None or type(limit) is not int or not 1 <= limit <= MAX_DIALOGUE_FACTS:
             return ()
-        session, sequence, actor, route = key
+        session, sequence, actor, route, generation = key
         accepted = self._dialogue_sources.get(key)
         if accepted is None:
             return ()
@@ -1130,25 +1398,59 @@ class Memory:
         except (ValueError, TypeError, KeyError, OverflowError):
             return ()
         where = (DIALOGUE_WHERE + " AND target_type=? AND json_extract(payload,'$.route')=? "
-                 "AND (json_extract(payload,'$.session_id')<>? OR json_extract(payload,'$.speech_sequence')<?) "
+                 "AND (json_extract(payload,'$.session_id')<>? OR json_extract(payload,'$.sequence')<?) "
                  "AND json_extract(payload,'$.accepted_at')<=?")
-        params = actor, route, session, sequence, current_at
+        params = actor, route, session, current_event["sequence"], current_at
+        if binding.relationship_actor is not None:
+            where += " AND (json_extract(payload,'$.verified_account') = ? OR json_extract(payload,'$.verified_account') IS NULL)"
+            params += (binding.relationship_actor,)
+        else:
+            where += " AND json_extract(payload,'$.verified_account') IS NULL"
         with self._lock:
             current = self._db.execute(
-                "SELECT attribute FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
-                "json_extract(payload,'$.accepted_at') AS at,json_extract(payload,'$.sequence') AS seq,id,"
+                "SELECT attribute,quote,id,payload FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
+                "json_extract(payload,'$.quote') AS quote,json_extract(payload,'$.accepted_at') AS at,json_extract(payload,'$.sequence') AS seq,id,payload,"
                 "ROW_NUMBER() OVER (PARTITION BY json_extract(payload,'$.attribute') ORDER BY "
                 "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) AS rank "
                 "FROM records WHERE " + where + ") WHERE rank=1 ORDER BY at DESC,seq DESC,id DESC LIMIT ?",
-                (*params, limit),
+                (*params, MAX_DIALOGUE_SOURCE_HISTORY),
             ).fetchall()
+            # Scope/accepted source are checked *before* this bounded topic rank.
+            # Four newer unrelated self-reports must not bury an older requested
+            # attribute. No user name/actor is inferred from text.
+            from .understanding_recall import ranked_dialogue_attributes
+            topic = binding.talk.topic.terms if binding.talk is not None else ()
+            ranked = []
+            cue_keys = {}
+            for attribute, quote, ident, raw in current:
+                if not isinstance(attribute, str):
+                    continue
+                try:
+                    cue_keys[ident] = dialogue_digest(json.loads(raw))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                ranked.append((attribute, quote, ident))
+            # Same scope-bounded candidate IDs only; one tag lookup rather
+            # than a new DB/semantic pass per viewer attribute.
+            tags = {}
+            if cue_keys:
+                cue_rows = self._db.execute(
+                    "SELECT evidence,digest,cue FROM memory_recall_cues WHERE evidence IN (" +
+                    ",".join("?" for _ in cue_keys) + ") ORDER BY evidence,cue",
+                    tuple(cue_keys)).fetchall()
+                for ident, digest, cue in cue_rows:
+                    if cue_keys.get(ident) == digest and len(tags.setdefault(ident, [])) < 3:
+                        tags[ident].append(cue)
+            ranked = [(attribute, quote, tuple(tags.get(ident, ()))) for attribute, quote, ident in ranked]
+            selected = ranked_dialogue_attributes(
+                tuple(ranked), (binding.speech.text, *topic), limit=limit)
             evidence = [self._db.execute(
                 "SELECT payload FROM records WHERE " + where
                 + " AND json_extract(payload,'$.attribute')=? "
                   "ORDER BY json_extract(payload,'$.accepted_at') DESC, "
                   "json_extract(payload,'$.sequence') DESC,id DESC LIMIT ?",
                 (*params, attribute, MAX_DIALOGUE_EVIDENCE),
-            ).fetchall() for (attribute,) in current]
+            ).fetchall() for attribute in selected]
         results = []
         for rows in evidence:
             try:
@@ -1162,9 +1464,9 @@ class Memory:
                 results.append(fact)
         return tuple(results)
 
-    def _disclosed_experience(self, origin, event_id, session_id):
-        """Internal projection only, never the raw record."""
-        if origin == session_id:
+    def _disclosed_experience(self, origin, event_id, session_id, *, same_session=False):
+        """Internal projection only; an exact same-session grant is still historical."""
+        if origin == session_id and not same_session:
             return None
         record_id = f"{origin}:{event_id}"
         index = self._db.execute(
@@ -1182,7 +1484,9 @@ class Memory:
             return None
         view = dict(skill=projection.skill, outcome=projection.outcome,
                     reason=projection.reason, epistemic_status="REMEMBERED",
-                    scope_relationship="PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN")
+                    scope_relationship=projection.scope_relationship)
+        if projection.observed_types:
+            view["observed_types"] = [list(row) for row in projection.observed_types]
         kinds = {key: value for key, value in projection.target
                  if key in ("item", "material", "product", "kind") and observed_entity_kind(value)}
         if kinds:
@@ -1269,22 +1573,40 @@ class Memory:
         except (ValueError, TypeError, KeyError):
             return None
 
-    def _shared_recall_candidates(self, kind, disclosure, session_id):
-        # Caller holds the same Memory lock. Every row must pass the existing
-        # exact grant/projection check before becoming a lexical candidate.
+    def _shared_experience_refs(self, disclosure, session_id):
+        refs = disclosure.experience_refs
+        if disclosure.session_experiences and len(refs) < MAX_SHARED_EXPERIENCES:
+            # Only the exact current session's accepted physical records,
+            # with a bounded explicit owner opt-in. Never a dialogue grant.
+            recent = self._db.execute(
+                "SELECT session_id,event_id FROM experience_index WHERE session_id=?"
+                " AND json_valid(scope) AND json_extract(scope,'$[0]')=?"
+                " AND outcome IN ('SUCCESS','FAILED') ORDER BY at DESC,id DESC LIMIT ?",
+                (session_id, self._self_id, MAX_SHARED_EXPERIENCES),
+            ).fetchall()
+            refs = tuple(dict.fromkeys((*refs, *recent)))[:MAX_SHARED_EXPERIENCES]
+        return refs
+
+    def _shared_recall_candidates(self, kind, disclosure, session_id, *, experience_refs=None):
+        # Caller holds Memory's lock. Only a subset of the same exact grant
+        # may be prepared incrementally, never an ungranted replacement.
         if kind == "EXPERIENCE":
-            for origin, event_id in disclosure.experience_refs:
-                if origin == session_id:
+            refs = self._shared_experience_refs(disclosure, session_id)
+            for origin, event_id in refs:
+                if experience_refs is not None and (origin, event_id) not in experience_refs:
                     continue
-                row = self._disclosed_experience(origin, event_id, session_id)
+                row = self._disclosed_experience(origin, event_id, session_id, same_session=True)
                 if row is None:
                     view = self._disclosed_lifecycle(origin, event_id)
                     if view is None:
                         continue
                     topic, subjects, world = "body", (), None
+                    if origin == session_id:
+                        view["scope_relationship"] = "EARLIER_ACTION_CURRENT_STATE_UNVERIFIED"
                 else:
                     view, topic, projection = row
-                    subjects = tuple(view.get("subject", {}).values())
+                    subjects = tuple(dict.fromkeys((*view.get("subject", {}).values(),
+                                                    *(name for _, name in projection.observed_types))))
                     world = projection.observed_level if disclosure.experience_context else None
                     view.update(kind="EXPERIENCE", temporal_scope="HISTORICAL",
                                 observed_at=projection.at, observed_level=projection.observed_level)
@@ -1294,9 +1616,17 @@ class Memory:
                 if not disclosure.experience_context:
                     view.pop("observed_at", None)
                     view.pop("observed_level", None)
-                names = self._display_subject_labels(origin, view.get("subject", {}))
+                names = self._display_subject_labels(origin, view.get("subject", {}),
+                                                   view.get("observed_types", ()))
                 if names:
-                    view["display_names"] = {"source": "WorldBodyDisplay", "subjects": names}
+                    # Context's existing localized-name budget is eight
+                    # forms. Keep all validated aliases for retrieval only.
+                    visible = {}
+                    for subject, language, label in tuple((subject, language, label)
+                            for subject, forms in sorted(names.items())
+                            for language, label in sorted(forms.items()))[:8]:
+                        visible.setdefault(subject, {})[language] = label
+                    view["display_names"] = {"source": "WorldBodyDisplay", "subjects": visible}
                 yield RecallCandidate("EXPERIENCE", view, (topic,), subjects,
                     skill=view["skill"], world=world, outcome=view["outcome"],
                     timestamp=timestamp, identity=(origin, event_id),
@@ -1315,7 +1645,7 @@ class Memory:
             return tuple(row for kind in ("EXPERIENCE", "KNOWLEDGE")
                          for row in self._shared_recall_candidates(kind, disclosure, session_id))
 
-    def prepare_semantic_recall(self, candidates, encoder, *, session_id=None, generation=None):
+    def prepare_semantic_recall(self, candidates, encoder, *, session_id=None, generation=None, disclosure=None):
         # A session's explicit disclosure is prepared once before cognition;
         # raw Memory need not be scanned or embedded. Existing vectors are
         # reusable by normalized content digest, never a grant.
@@ -1326,7 +1656,45 @@ class Memory:
         index = SemanticRecallIndex(self._db, self._lock, encoder)
         added = index.prepare(candidates)
         self._semantic_recall = index
+        if isinstance(disclosure, SharedContext) and disclosure.self_id == self._self_id:
+            self._semantic_grant, self._semantic_session = disclosure, session_id
         return added
+
+    def _refresh_semantic_safely(self, event, scope, *, indexed=False):
+        try:
+            self._refresh_semantic(event, scope, indexed=indexed)
+        except (sqlite3.Error, ValueError, TypeError, RuntimeError, OSError, KeyError):
+            # Optional derived index failure must never corrupt writer progress.
+            pass
+
+    def _refresh_semantic(self, event, scope, *, indexed=False):
+        """The existing FIFO writer prepares only newly relevant digest keys.
+        Raw insert is complete even when the optional CPU index fails."""
+        index, grant, session = self._semantic_recall, self._semantic_grant, self._semantic_session
+        if index is None or grant is None:
+            return
+        origin = event["session_id"]
+        kind = event["event_type"]
+        ref = (origin, event["event_id"])
+        # Only dirty authorized records or a newly accepted label. DREAM
+        # reviews only mark pending source IDs; their next terminal drains it.
+        with self._lock:
+            pending = self._semantic_pending
+            if kind == "DISPLAY_NAMES_OBSERVED":
+                dirty = {pair for pair in grant.experience_refs if pair[0] == origin}
+                dynamic_labels = grant.session_experiences and origin == session
+            else:
+                dirty = {ref} if ref in grant.experience_refs or (
+                    grant.session_experiences and indexed and origin == session and self._owned_scope(scope)) else set()
+                dynamic_labels = False
+            if not (dirty or pending or dynamic_labels):
+                return
+            dirty |= pending
+            if dynamic_labels:
+                dirty.update(ref for ref in self._shared_experience_refs(grant, session) if ref[0] == origin)
+            rows = tuple(self._shared_recall_candidates("EXPERIENCE", grant, session, experience_refs=dirty))
+            self._semantic_pending = set()
+        index.prepare(rows)
 
     @property
     def semantic_recall_ready(self):
@@ -1377,8 +1745,21 @@ class Memory:
                     "DELETE FROM memory_association_evidence WHERE evidence IN "
                     "(SELECT id FROM experience_index" + predicate + ")", parameters)
                 self._db.execute(
+                    "DELETE FROM memory_recall_cues WHERE evidence IN "
+                    "(SELECT id FROM experience_index" + predicate + ")", parameters)
+                self._db.execute(
                     "UPDATE experience_index SET dream_generation=NULL,dream_session=NULL" + predicate,
                     parameters)
+                pending = ("SELECT claim FROM dialogue_dream_review WHERE generation>? AND session<>?")
+                self._db.execute(
+                    "DELETE FROM memory_recall_cues WHERE evidence IN (" + pending + ")",
+                    (generation, session_id))
+                self._db.execute(
+                    "DELETE FROM records WHERE id IN (" + pending + " AND generated=1)",
+                    (generation, session_id))
+                self._db.execute("DELETE FROM dialogue_dream_review WHERE generation>? AND session<>?",
+                                 (generation, session_id))
+
             except sqlite3.Error:
                 self._db.execute("ROLLBACK TO dream_recover")
                 raise
@@ -1392,11 +1773,12 @@ class Memory:
         return True
 
     @staticmethod
-    def _dream_query():
+    def _dream_query(*, recent=False):
+        priority = "" if recent else "CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END, "
         return (
             "SELECT id,scope,topic,at,skill,outcome,reason,session_id,event_id FROM experience_index"
             " WHERE json_valid(scope) AND json_extract(scope,'$[0]')=? AND dream_generation IS NULL"
-            " ORDER BY CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END, at DESC,id DESC LIMIT ?"
+            f" ORDER BY {priority}at DESC,id DESC LIMIT ?"
         )
 
     def _dream_projection(self, index, session_id, *, include_derived_context=True):
@@ -1513,6 +1895,29 @@ class Memory:
             return projection
         if evidence.get("predicate") == "ACTION_OBSERVED_OUTCOME":
             return self._dream_linked_outcome(projection, detail, scope, fact, evidence, link, native)
+        if evidence.get("predicate") in (None, "BLOCK_NAME", "BODY_METER", "INVENTORY_COUNT"):
+            if (projection.operation != "MOVE" or projection.outcome != "SUCCESS"
+                    or projection.reason not in {"OBSERVED_PROGRESS","OBSERVED_ARRIVAL"}
+                    or (evidence.get("session_id"),evidence.get("body_epoch"),
+                        evidence.get("level"),evidence.get("native_epoch")) != (
+                            scope.session_id,scope.body_epoch,scope.level,scope.native_epoch)
+                    or (evidence.get("run_id"),evidence.get("request_id")) != (
+                        detail.get("run_id"),detail.get("request_id"))
+                    or fact.get("question_id") != link.get("question_id")
+                    or fact.get("hypothesis_index") != link.get("hypothesis_index")
+                    or fact.get("verification_status") != link.get("status")
+                    or type(evidence.get("observed_sequence")) is not int
+                    or type(detail.get("before_sequence")) is not int
+                    or type(detail.get("after_sequence")) is not int
+                    or not detail["before_sequence"] < evidence["observed_sequence"] <= detail["after_sequence"]):
+                return projection
+            view = self._verified_inspection(link["knowledge_id"],fact)
+            if view is None:
+                return projection
+            view["knowledge_id"] = view.pop("record_id")
+            view["predicate"] = view.get("predicate","BLOCK_KIND")
+            view["subject"] = view.get("subject",view.get("meter",view.get("expected_block",view.get("expected_kind"))))
+            return replace(projection, verification=tuple(view.items()))
         before, after, actual, expected = (evidence.get(k) for k in (
             "before_count", "after_count", "observed_delta", "expected_delta"))
         issued, prior, observed = (evidence.get(k) for k in (
@@ -1549,7 +1954,10 @@ class Memory:
         # CRAFT and PLACE may already expose independently proved details.
         return replace(projection,
                        target=projection.target or (("item", subject),) + context,
-                       facts=tuple(dict((*projection.facts, *measured)).items()))
+                       facts=tuple(dict((*projection.facts, *measured)).items()),
+                       verification=(("knowledge_id", link["knowledge_id"]), ("predicate", evidence["predicate"]),
+                                     ("subject", subject), ("verification_status", link["status"]),
+                                     ("expected_delta", expected), ("observed_delta", actual)))
 
     def _dream_linked_outcome(self, projection, detail, scope, fact, evidence, link, native):
         # An exact experimental terminal is historical, not a current route,
@@ -1596,7 +2004,9 @@ class Memory:
             cell=tuple(cell), subject=evidence["subject"], expected_outcome=expected,
             observed_outcome=actual, verification_status=link["status"],
             basis="SINGLE_OBSERVED_ACTION_CURRENT_UNVERIFIED",
-        )),))
+        )),), verification=(("knowledge_id", link["knowledge_id"]), ("predicate", evidence["predicate"]),
+                             ("subject", evidence["subject"]), ("verification_status", link["status"]),
+                             ("expected_outcome", expected), ("observed_outcome", actual)))
 
     def _dream_confirm_prediction(self, detail, scope, fact, evidence, link):
         """Correlate both durable copies and the newly qualified execution probe."""
@@ -1649,20 +2059,36 @@ class Memory:
             # old payloads without marking them reviewed or scanning history.
             # A corrupt entire top window fails closed rather than guessing.
             rows = self._db.execute(self._dream_query(), (self._self_id, 8)).fetchall()
+            # A dense failure stream must not hide a recent supported or
+            # refuted experiment simply because its physical action succeeded.
+            recent = self._db.execute(self._dream_query(recent=True), (self._self_id, 8)).fetchall()
+            rows = tuple(dict.fromkeys((*rows, *recent)))
             results = []
             for row in rows:
                 if (projection := self._dream_projection(row, session_id)) is not None:
-                    results.append(projection)
-                    if len(results) == RETRIEVED_LIMIT:
-                        break
-            return tuple(results)
+                    results.append((row[1], projection))
+            results.sort(key=lambda item: not bool(item[1].verification))
+            if not results:
+                return ()
+            scope, first = results[0]
+            # Prefer a distinct opposite result with the same validated typed
+            # target and original scope from this already bounded window.
+            # The projected pair remains historical and does not prove equal
+            # tools/environment or a universal causal relation.
+            opposite = next((item for other_scope, item in results[1:]
+                             if other_scope == scope and related_outcome_pair(first, item)), None)
+            if opposite is not None:
+                return first, opposite
+            return tuple(item for _,item in results[:RETRIEVED_LIMIT])
 
-    def review_dream_experiences(self, experiences, session_id, generation):
+    def review_dream_experiences(self, experiences, session_id, generation, *, recall_cues=()):
         """Mark only the exact still-pending presented records after a validated DREAM."""
         if (not self._valid_dream_session(session_id, generation)
                 or type(experiences) is not tuple or not 1 <= len(experiences) <= RETRIEVED_LIMIT
                 or any(type(row) is not DreamExperience or row.review_session != session_id for row in experiences)
                 or len({r.record_id for r in experiences}) != len(experiences)):
+            return False
+        if not validate_cues(recall_cues, {row.record_id for row in experiences}):
             return False
         with self._lock:
             if self._dream_session != session_id or generation < self._dream_generation:
@@ -1695,11 +2121,27 @@ class Memory:
                         "INSERT OR IGNORE INTO memory_association_evidence VALUES (?,?,?,?,?)",
                         dream_associations(expected),
                     )
+                    # Cues are derived metadata only. Digest binds the
+                    # exact shareable projection, not a new source/claim.
+                    cues = dict(recall_cues).get(expected.record_id, ())
+                    if cues:
+                        origin, event_id = expected.record_id.split(":", 1)
+                        raw = self._disclosed_experience(origin, event_id, session_id, same_session=True)
+                        if raw is None:
+                            continue
+                        view, _, _ = raw
+                        digest = cue_source_digest(expected.record_id, view)
+                        self._db.executemany(
+                            "INSERT OR IGNORE INTO memory_recall_cues VALUES (?,?,?)",
+                            ((expected.record_id, digest, cue) for cue in cues),
+                        )
             except sqlite3.Error:
                 self._db.execute("ROLLBACK TO dream_review")
                 raise
             finally:
                 self._db.execute("RELEASE dream_review")
+            if self._semantic_grant is not None:
+                self._semantic_pending.update(tuple(record_id.split(":", 1)) for record_id, _ in recall_cues)
         return True
 
     def historical_beds(self, scope):
@@ -1780,6 +2222,7 @@ class Memory:
             raise ValueError("invalid external knowledge batch")
         normalized = tuple(external.normalize(row, self._self_id) for row in rows)
         ids = tuple(external.record_key(row) for row in normalized)
+        inserted_ids = []
         with self._lock:
             if not self._db.in_transaction:
                 self._db.execute("BEGIN")
@@ -1794,6 +2237,7 @@ class Memory:
                         (ident, row["source"], json.dumps(payload, ensure_ascii=False)),
                     )
                     if inserted.rowcount == 1:
+                        inserted_ids.append(ident)
                         scope = json.dumps(row["scope"], separators=(",", ":")) if "scope" in row else ""
                         self._db.executemany("INSERT INTO external_knowledge_index VALUES (?,?,?,?,?,?,?)", (
                             (ident, row["domain"], scope, row.get("level", ""), subject, row["topic"], stamp)
@@ -1804,6 +2248,17 @@ class Memory:
                 raise
             finally:
                 self._db.execute("RELEASE external_import")
+        # Operator import is not on ordinary cognition. Prepare only newly
+        # inserted claims that are already explicitly allowed by this grant.
+        index, grant = self._semantic_recall, self._semantic_grant
+        if index is not None and grant is not None and inserted_ids:
+            try:
+                with self._lock:
+                    rows = tuple(row for ident in inserted_ids if ident in grant.knowledge_refs
+                                 if (row := self._recall_knowledge(ident)) is not None)
+                index.prepare(rows)
+            except (sqlite3.Error, ValueError, TypeError, RuntimeError, OSError, KeyError):
+                pass
         return ids
 
     def retrieve_external_knowledge(self, domain, scope, topic, subjects):
@@ -1980,6 +2435,10 @@ class Memory:
                             and prior["payload"]["source"].get("self_id") == ref.self_id
                             and prior["payload"]["source"].get("thought_scope") == list(source.long_goal_scope)):
                         identity["prior_question_id"] = recent["record_id"]
+            if historical_refs := getattr(source, "prior_verified_measurement_refs", ()):
+                # Actual fitted input provenance only; never a writable
+                # knowledge reference or a new observation.
+                identity["prior_verified_measurement_refs"] = list(historical_refs)
             if external_refs := getattr(source, "external_knowledge_refs", ()):
                 if self.knowledge_domain is None:
                     raise ValueError("unbound external knowledge domain")
@@ -2411,6 +2870,159 @@ class Memory:
                 if len(found) == RETRIEVED_LIMIT:
                     break
         return tuple(found.values())
+
+    def _verified_inspection(self, ident, fact):
+        """Resolve one measured inspection against the original typed QUESTION."""
+        try:
+            evidence = fact["evidence"]
+            index = fact["hypothesis_index"]
+            question_id = fact["question_id"]
+            row = self._db.execute(
+                "SELECT payload FROM records WHERE id=? AND kind='QUESTION' AND source='Execution'",
+                (question_id,)).fetchone()
+            if row is None or type(index) is not int or not 0 <= index < 3:
+                return None
+            question = json.loads(row[0])
+            observation = question["observation"]
+            body = observation.get("body_prediction")
+            check = body or observation["block_prediction"]
+            anchor = check["anchor"]
+            hypothesis = question["result"]["hypotheses"][index]
+            source = question["source"]
+            cell = evidence["cell"]
+            if (ident != f"{question_id}:{'body' if body else 'block'}-prediction:{index}"
+                    or source["self_id"] != self._self_id or check["self_id"] != self._self_id
+                    or source["request_id"] != question_id or source["session_id"] != evidence["session_id"]
+                    or anchor["body_epoch"] != evidence["body_epoch"]
+                    or anchor["level_scope"] != [evidence["level"], evidence["native_epoch"]]
+                    or cell != [anchor["block"][axis] for axis in "xyz"]
+                    or check["hypothesis_index"] != index
+                    or hypothesis["evidence"] != evidence or hypothesis["status"] != fact["verification_status"]
+                    or fact["epistemic_status"] != "OBSERVED"
+                    or fact["verification_status"] not in {"SUPPORTED","REFUTED"}
+                    or not observation["input_sequence"] < evidence["observed_sequence"]):
+                return None
+            if body:
+                meter, subject = check["meter"], check.get("subject","self")
+                expected, actual = check["expected_value"], evidence["observed_value"]
+                limit = LIMITS["Inventory"] if meter == "Inventory" else 20
+                if (not (meter == "Inventory" and observed_entity_kind(subject)
+                         or meter in {"BodyHealth","BodyHunger"} and subject == "self")
+                        or meter != evidence["meter"] or subject != evidence.get("subject","self")
+                        or expected != evidence["expected_value"]
+                        or evidence["predicate"] != ("INVENTORY_COUNT" if meter == "Inventory" else "BODY_METER")
+                        or type(actual) is not int or type(expected) is not int
+                        or not 0 <= actual <= limit or not 0 <= expected <= limit):
+                    return None
+            else:
+                expected_block = check.get("expected_block")
+                if not observed_block_name(evidence["observed_block"]):
+                    return None
+                observed = ObservedBlock(*cell,evidence["observed_block"])
+                expected = expected_block if expected_block is not None else check["expected_kind"]
+                actual = observed.block if expected_block is not None else observed.kind
+                if (expected_block != evidence.get("expected_block")
+                        or check["expected_kind"] != evidence["expected_kind"]):
+                    return None
+            if fact["verification_status"] != ("SUPPORTED" if actual == expected else "REFUTED"):
+                return None
+            return self._verification_view(ident, fact)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+
+    def related_verified_inspections(self, scope, observation):
+        """Typed-question history; never treat the inspection cell as a current fact."""
+        topic = question_topic(observation)
+        if not self._owned_scope(scope) or topic is None:
+            return ()
+        results = []
+        with self._lock:
+            for key, raw in self._db.execute(_RELATED_INSPECTION_QUERY,(topic,self._self_id)):
+                question = json.loads(raw)
+                obs = question["observation"]
+                if question_topic(obs) != topic:
+                    continue
+                kind = "body" if "body_prediction" in obs else "block" if "block_prediction" in obs else None
+                if kind is None:
+                    continue
+                for index,hypothesis in enumerate(question["result"]["hypotheses"]):
+                    if hypothesis.get("status") not in {"SUPPORTED","REFUTED"}:
+                        continue
+                    ident = f"{key}:{kind}-prediction:{index}"
+                    row = self._db.execute(
+                        "SELECT payload FROM records WHERE id=? AND kind='KNOWLEDGE' AND source='Execution'",
+                        (ident,)).fetchone()
+                    if row is None:
+                        continue
+                    fact = json.loads(row[0])
+                    if not isinstance(fact, dict) or not isinstance(evidence := fact.get("evidence"), dict) \
+                            or evidence.get("level") != scope.level:
+                        continue
+                    if (view := self._verified_inspection(ident,fact)) is not None:
+                        results.append(dict(view, evidence_scope="HISTORICAL_INSPECTION_CURRENT_UNVERIFIED",
+                                            scope_relationship="PAST_READING_CURRENT_CONDITIONS_UNVERIFIED"))
+                        if len(results) >= RETRIEVED_LIMIT:
+                            return tuple(results)
+        return tuple(results)
+
+    def related_verified_actions(self, scope, probes):
+        """Bounded historical measurements for qualified related actions, read-only."""
+        if not self._owned_scope(scope):
+            return ()
+        current_scope = (scope.self_id, scope.session_id, scope.body_epoch, (scope.level, scope.native_epoch))
+        current = tuple(dict.fromkeys(probe for probe in probes if type(probe) is ActionProbe
+                                      and probe.scope == current_scope))[:16]
+        with self._lock:
+            for probe in current:
+                matched = []
+                for ident, raw in self._db.execute(_RELATED_VERIFICATION_QUERY, (
+                        scope.self_id, scope.level, probe.predicate, probe.operation, probe.subject)):
+                    fact = json.loads(raw)
+                    evidence = fact["evidence"]
+                    try:
+                        historical = action_prediction_from_record(dict(
+                            hypothesis_index=fact["hypothesis_index"], expected_delta=evidence["expected_delta"],
+                            probe=evidence["action_probe"],
+                        )).probe
+                        old = self._db.execute(
+                            "SELECT payload FROM records WHERE id=? AND kind='QUESTION' AND source='Execution'",
+                            (fact["question_id"],)).fetchone()
+                        if old is None:
+                            continue
+                        question = json.loads(old[0])
+                        prediction = _stored_action_prediction(question["observation"])
+                        h = question["result"]["hypotheses"][fact["hypothesis_index"]]
+                        if (ident != f"{fact['question_id']}:action-prediction:{fact['hypothesis_index']}"
+                                or prediction is None or prediction.hypothesis_index != fact["hypothesis_index"]
+                                or prediction.expected_delta != evidence["expected_delta"]
+                                or not equivalent_action_probe(prediction.probe, historical)
+                                or h["status"] != fact["verification_status"] or h["evidence"] != evidence
+                                or question["source"]["self_id"] != scope.self_id
+                                or question["source"]["session_id"] != historical.scope[1]
+                                or question["source"]["request_id"] != fact["question_id"]
+                                or historical.scope != (evidence["self_id"], evidence["session_id"],
+                                      evidence["body_epoch"], (evidence["level"], evidence["native_epoch"]))
+                                or historical.transfer_role != probe.transfer_role
+                                or (historical.predicate, historical.operation, historical.subject) != (
+                                    probe.predicate, probe.operation, probe.subject)
+                                or (historical.basis, historical.heading) != (probe.basis, probe.heading)):
+                            continue
+                    except (IndexError, KeyError, TypeError, ValueError):
+                        continue
+                    row = dict(self._action_verification_view(ident, fact),
+                               evidence_scope="HISTORICAL_RELATED_ACTION_CURRENT_UNVERIFIED",
+                               scope_relationship=("SAME_BODY_PAST_CONDITIONS_UNVERIFIED"
+                                                   if historical.scope == current_scope else
+                                                   "PAST_BODY_OR_SESSION_CURRENT_UNVERIFIED"))
+                    matched.append(row)
+                if matched:
+                    first = matched[0]
+                    # Prefer contrary measurements to repeating the same
+                    # hypothesis status; neither proves identical conditions.
+                    other = next((row for row in matched[1:]
+                                  if row["verification_status"] != first["verification_status"]), None)
+                    return (first, other) if other is not None else tuple(matched[:RETRIEVED_LIMIT])
+        return ()
 
     def related_understanding(self, entries, probes):
         """Bounded, read-only L2 context from durable notes' real provenance.
@@ -3028,6 +3640,8 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
             id TEXT PRIMARY KEY REFERENCES records(id), scope TEXT NOT NULL, topic TEXT NOT NULL,
             at TEXT NOT NULL, skill TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL,
             session_id TEXT NOT NULL, event_id TEXT NOT NULL)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS experience_session_recent
+                      ON experience_index(session_id, at DESC, id DESC)""")
         db.execute("""CREATE INDEX IF NOT EXISTS experience_scope_topic_recent
                       ON experience_index(scope, topic, at DESC, id DESC)""")
         # One SQLite migration on already attributed rows only; no historical
@@ -3044,6 +3658,9 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
                       ON experience_index(json_extract(scope,'$[0]'),
                         CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END,
                         at DESC,id DESC) WHERE json_valid(scope) AND dream_generation IS NULL""")
+        db.execute("""CREATE INDEX IF NOT EXISTS dream_pending_recent
+                      ON experience_index(json_extract(scope,'$[0]'), at DESC,id DESC)
+                      WHERE json_valid(scope) AND dream_generation IS NULL""")
         db.execute("""CREATE INDEX IF NOT EXISTS dream_review_recovery
                       ON experience_index(json_extract(scope,'$[0]'),dream_generation)
                       WHERE json_valid(scope) AND dream_generation IS NOT NULL""")
@@ -3087,10 +3704,18 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
         db.execute(f"CREATE INDEX IF NOT EXISTS question_topic_unresolved_recent_v2 "
                    f"ON records(({_Q_TOPIC}),json_extract(payload,'$.created_at') DESC,id DESC) "
                    f"WHERE {_Q_OPEN}")
+        db.execute(f"CREATE INDEX IF NOT EXISTS question_topic_verified_recent "
+                   f"ON records(({_Q_TOPIC}),json_extract(payload,'$.source.self_id'),"
+                   "json_extract(payload,'$.updated_at') DESC,id DESC) "
+                   f"WHERE {_Q_VERIFIED}")
         db.execute("CREATE INDEX IF NOT EXISTS pending_action_exact ON records("
                    + ",".join(f"({key})" for key in _PENDING_KEYS) + f",id) WHERE {_PENDING_WHERE}")
         db.execute("CREATE INDEX IF NOT EXISTS known_action_exact ON records("
                    + ",".join(f"({key})" for key in _KNOWN_KEYS) + f") WHERE {_KNOWN_WHERE}")
+        db.execute("CREATE INDEX IF NOT EXISTS related_verification_recent ON records("
+                   + ",".join(f"({key})" for key in _RELATED_VERIFICATION_KEYS)
+                   + ",json_extract(payload,'$.evidence.observed_at') DESC,id DESC)"
+                   + f" WHERE {_KNOWN_WHERE}")
         db.execute("CREATE INDEX IF NOT EXISTS action_analogy_recent ON records("
                    + ",".join(f"({key})" for key in _ANALOGY_KEYS)
                    + ",json_extract(payload,'$.evidence.observed_sequence') DESC,id DESC)"
@@ -3112,6 +3737,15 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
                    "target_type,json_extract(payload,'$.route'),json_extract(payload,'$.attribute'),"
                    "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) "
                    "WHERE " + DIALOGUE_WHERE)
+        db.execute("CREATE INDEX IF NOT EXISTS dialogue_dream_pending ON records("
+                   "json_extract(payload,'$.accepted_at'),json_extract(payload,'$.sequence'),id) WHERE "
+                   + _RELATIONSHIP_WHERE)
+        db.execute("""CREATE TABLE IF NOT EXISTS dialogue_dream_review(
+            evidence TEXT PRIMARY KEY REFERENCES records(id), claim TEXT,
+            generated INTEGER NOT NULL CHECK(generated IN (0,1)),
+            generation INTEGER NOT NULL, session TEXT NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS relationship_verified_actor ON records(json_extract(payload,'$.payload.relationship_actor'))"
+                   " WHERE " + _RELATIONSHIP_WHERE)
         db.execute("CREATE INDEX IF NOT EXISTS display_names_target ON records(target_type)"
                    " WHERE kind='KNOWLEDGE' AND source='WorldBodyDisplay'")
         external.create_index(db)

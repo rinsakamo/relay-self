@@ -259,16 +259,31 @@ def test_actual_phone_dialogue_and_durable_correction(tmp_path, monkeypatch, inp
         from test_v02_b4_chat import running
         from test_v02_c2_dream import DreamBackend, RestBody, dream_end
 
-        dream_body, dream_backend = RestBody(), DreamBackend(choose_rest=True, result="unchanged")
+        class PrivateReview(DreamBackend):
+            def _http(self, path, payload=None):
+                if path == "/v1/chat/completions" and "grammar" not in payload:
+                    data = json.loads(payload["messages"][1]["content"])
+                    if "dialogue" in data:
+                        self.requests.append(payload)
+                        return {"model": self.model, "choices": [{"finish_reason": "stop", "message": {
+                            "role": "assistant", "content": json.dumps({"result": {"ref": "dialogue:1",
+                            "claim": None, "cues": ["呼び名"]}}, ensure_ascii=False)}}],
+                            "usage": {"prompt_tokens": 3, "completion_tokens": 30}}
+                return super()._http(path, payload)
+
+        dream_body, dream_backend = RestBody(), PrivateReview(choose_rest=True, result="unchanged")
         stop, worker, physical = await running(root, dream_backend, dream_body)
         try:
             await until(lambda: dream_end(physical) is not None)
-            assert dream_end(physical)["reason"] == "DREAM_UNCHANGED"
-            assert all(
-                "リノ" not in json.dumps(req, ensure_ascii=False)
-                and "ケン" not in json.dumps(req, ensure_ascii=False)
-                for req in dream_backend.requests
-            )
+            assert dream_end(physical)["reason"] == "DREAM_REVIEWED"
+            assert dream_end(physical)["dream_reviewed_dialogue"]
+            assert dream_end(physical)["dream_dialogue_cue_count"] == 1
+            request, = dream_backend.requests
+            data = json.loads(request["messages"][1]["content"])
+            assert data["subjects"] == [] and "experiences" not in data
+            assert list(data["dialogue"]) == ["dialogue:1"]
+            assert "リノ" not in json.dumps(data, ensure_ascii=False)
+            assert "ケン" not in json.dumps(data, ensure_ascii=False)
         finally:
             dream_body.allow_rest_end.set()
             stop.set()

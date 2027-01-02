@@ -36,8 +36,7 @@ def talk_request(*, observations=(), prior=()):
 
 
 def reply_wire(basis="HEARD", *, speech="ナツだったかな？", refs=(), **extra):
-    payload = dict(kind="PAST_SELF" if basis == "OBSERVED" else "OPEN",
-                   refs=list(refs), speech=speech)
+    payload = dict(ground=list(refs) if basis == "OBSERVED" else ["OPEN", *refs], speech=speech)
     payload.update(extra)
     return json.dumps(dict(next="END", say=payload), ensure_ascii=False)
 
@@ -82,15 +81,15 @@ def test_talk_speech_is_exact_without_grounding_phrase(basis, language, text):
 def test_new_wire_shape_and_fail_closed_provenance():
     source = talk_request(observations=(observed(),))
     schema = reply_payload(source, model="mock", max_tokens=256)
-    variants = schema["response_format"]["schema"]["anyOf"][0]["properties"]["say"]["anyOf"]
-    for row in variants:
-        properties = row["properties"]
-        assert set(properties) == set(row["required"]) == {"kind","refs","speech"}
-        assert properties["speech"]["minLength"] == 1
-        assert properties["speech"]["maxLength"] == 96
+    row = schema["response_format"]["schema"]["anyOf"][0]["properties"]["say"]
+    properties = row["properties"]
+    assert set(properties) == set(row["required"]) == {"ground","speech"}
+    assert properties["speech"]["minLength"] == 1
+    assert properties["speech"]["maxLength"] == 128
+    assert properties["ground"]["enum"] == [["exp:1"], ["UNKNOWN_PAST"], ["OPEN"]]
     instructions = schema["messages"][0]["content"]
     assert "full original input" in instructions and "WAIT" in instructions
-    assert "Only speech is spoken unchanged" in instructions
+    assert "Only the completed speech itself is spoken" in instructions
     assert "no fixed phrasing" in instructions
     assert "grounding_voice" not in instructions and "host renders" not in instructions
     for raw in (
@@ -241,13 +240,13 @@ def test_actual_viewer_read_authority_survives_continuation_without_second_write
                     with pytest.raises(ValueError):
                         replace(request, dialogue_claim_enabled=True)
                     # A proposed write on the second segment is not a valid wire.
-                    bad=dict(next="END",say=dict(kind="OPEN",refs=[],speech="継続",expression=None),
+                    bad=dict(next="END",say=dict(ground=["OPEN"],speech="継続",expression=None),
                              claim={"attribute":"known","value":"続き","quote":speech})
                     assert parse_reply(request,json.dumps(bad)) is None
             elif request.binding.speech.speaker is None:
                 assert not request.dialogue_read_enabled and not request.dialogue_claim_enabled and not request.viewer_facts
             assert PRIVATE not in request.prompt
-            result=dict(kind="OPEN",refs=[],
+            result=dict(ground=["OPEN"],
                         speech="続けようね。" if not request.talk_prior else "また話そうね。",expression=None)
             more=speech=="続きも教えて？" and not request.talk_prior
             payload=dict(next="CONTINUE" if more else "END",say=result)
@@ -314,7 +313,7 @@ def test_actual_runtime_natural_recollection_and_unknown_are_sent_verbatim(tmp_p
         async def reply(self, request):
             self.replies.append(request)
             text=request.binding.speech.text
-            doc=dict(next="END",say=dict(kind="OPEN",refs=[],
+            doc=dict(next="END",say=dict(ground=["OPEN"],
                      speech="教えてくれてありがとう！",expression=None))
             if request.dialogue_claim_enabled:
                 doc["claim"]=None
@@ -367,7 +366,7 @@ def test_actual_observed_talk_prose_never_updates_physical_evidence(tmp_path, di
             assert PRIVATE not in request.prompt
             assert not request.recall_available
             assert bool(request.shared_observations) == disclose
-            result=dict(kind="PAST_SELF" if disclose else "OPEN", refs=["exp:1"] if disclose else [],
+            result=dict(ground=["exp:1"] if disclose else ["OPEN"],
                         speech="パンは食べなかったよ。" if disclose else "前のこと、もう一度教えて？",
                         expression=None)
             doc=dict(next="END",say=result,**({"claim":None} if request.dialogue_claim_enabled else {}))

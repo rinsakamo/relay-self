@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from unicodedata import category
 
+from .channels import ChannelRef
 from .state import nonempty, require
 
 MAX_MEMBERS = 8
@@ -101,20 +102,28 @@ class TalkTarget:
     topic: Topic
     audience: Audience
     route: str
+    channel: ChannelRef | None = None
 
     def __post_init__(self):
-        require(type(self.topic) is Topic and type(self.audience) is Audience
+        require((self.channel is None or type(self.channel) is ChannelRef and self.channel.route == self.route)
+                and type(self.topic) is Topic and type(self.audience) is Audience
                 and nonempty(self.route) and len(self.route) <= 512, "invalid TALK target")
 
     def view(self, *, minimum=False):
         topic = self.topic.view()
         if minimum:
             topic["surface_terms"] = [t[:8] for t in self.topic.terms[:2]]
-        return {"topic": topic, "audience": self.audience.view(minimum=minimum),
-                "visibility": {"route": _alias(self.route), "kind": "SHARED_STUDIO"}}
+        result = {"topic": topic, "audience": self.audience.view(minimum=minimum),
+                  "visibility": {"route": _alias(self.route), "kind": (
+                      self.channel.visibility if self.channel is not None else "SHARED_STUDIO")}}
+        if self.channel is not None:
+            result["channel"] = self.channel.view()
+        return result
 
     def key(self, sequence):
         key = repr((self.audience.kind, self.audience.actors))
+        if self.channel is not None:
+            key = repr((self.channel.route, self.channel.generation, key))
         return f"talk:{sequence:016d}:{_alias(key)}"
 
 

@@ -101,6 +101,7 @@ _OBSERVATION_KINDS = frozenset(
         "respawn",
     }
 )
+PASSIVE_EFFECT_RELEASE_KINDS = _OBSERVATION_KINDS - {"probe", "spawn", "death", "respawn"}
 _EFFECTS = frozenset(
     {
         "set_control",
@@ -148,6 +149,7 @@ class MineflayerLaunchConfig:
     agro: bool = False
     menu: bool = False
     menu_extended: bool = False
+    auth: str = "offline"
 
     def __post_init__(self) -> None:
         _require_text("host", self.host)
@@ -155,6 +157,12 @@ class MineflayerLaunchConfig:
         _require_text("username", self.username)
         if self.version is not None:
             _require_text("version", self.version)
+        if self.auth not in ("offline", "microsoft") or self.auth == "microsoft" and (
+            self.host != "127.0.0.1" or self.port < 1024 or self.port == 25565
+            or self.version != "1.21.8" or not re.fullmatch(r"[A-Za-z0-9_]{3,16}", self.username)
+            or self.life_view == PAPER_HOME_RETURN_VIEW
+        ):
+            raise MineflayerAdapterProtocolError("invalid isolated Microsoft authentication mode")
         if self.chat != "off" and (
             self.chat not in ("receive", "reply_public")
             or self.host != "127.0.0.1"
@@ -244,6 +252,8 @@ class MineflayerLaunchConfig:
         ]
         if self.version is not None:
             values.extend(["--version", self.version])
+        if self.auth == "microsoft":
+            values.extend(["--auth", "microsoft"])
         if self.chat != "off":
             values.extend(["--chat", self.chat])
         if self.move != "off":
@@ -778,6 +788,14 @@ class MineflayerSnapshot:
                     allowed.update(("item", row.item) for row in objects.drops if row.item)
             if objects is not None:
                 allowed.update(("block", row.block) for row in objects.current_blocks)
+            focus = self.look_focus
+            if focus is not None and focus.witness is not None:
+                allowed.update(("entity", row.kind) for row in focus.entities
+                               if row.kind not in ("player", "item"))
+                allowed.update(("block", row.block) for row in focus.terrain
+                               if row.block not in ("air", "cave_air", "void_air"))
+                if focus.front_surface is not None:
+                    allowed.add(("block", focus.front_surface.block))
             if (not valid_display_names(self.display_names) or self.actor is None or self.health <= 0
                     or any((row.kind, row.subject) not in allowed for row in self.display_names)):
                 raise MineflayerAdapterProtocolError("unobserved public display name")
@@ -961,7 +979,9 @@ class MineflayerObservation(MineflayerMessage):
         effect_release = self.snapshot.effect_release
         if effect_release is not None:
             base, _, effect = effect_release.action_id.rpartition(":")
-            if (self.kind != "probe" or self.request_id != base + ":effect_release:" + effect
+            exact_probe = self.kind == "probe" and self.request_id == base + ":effect_release:" + effect
+            passive = self.kind in PASSIVE_EFFECT_RELEASE_KINDS and self.request_id is None
+            if (not (exact_probe or passive)
                     or self.snapshot.health <= 0 or not effect_release.actor.spawn_seq < self.seq < 2**53):
                 raise MineflayerAdapterProtocolError("effect release outside linked live probe")
         retired = self.snapshot.retired_body
@@ -2317,8 +2337,10 @@ def _decode_launch_config(value: object) -> MineflayerLaunchConfig:
     _require_exact_keys(
         "adapter config",
         payload,
-        {"host", "port", "username", "version"} | (payload.keys() & {"chat", "move", "life_view", "creation", "gather", "sleep", "release", "equipment", "look", "agro", "menu", "menu_extended"}),
+        {"host", "port", "username", "version"} | (payload.keys() & {"chat", "move", "life_view", "creation", "gather", "sleep", "release", "equipment", "look", "agro", "menu", "menu_extended", "auth"}),
     )
+    if "auth" in payload and payload["auth"] not in ("offline", "microsoft"):
+        raise MineflayerAdapterProtocolError("unexpected explicit authentication mode")
     if "move" in payload and payload["move"] not in _MOVE_MODES:
         raise MineflayerAdapterProtocolError("invalid MOVE startup mode")
     if "life_view" in payload and payload["life_view"] not in _LIFE_VIEWS:
@@ -2356,6 +2378,7 @@ def _decode_launch_config(value: object) -> MineflayerLaunchConfig:
         look=payload.get("look", False),
         agro=payload.get("agro", False),
         menu=payload.get("menu", False), menu_extended=payload.get("menu_extended", False),
+        auth=payload.get("auth", "offline"),
     )
 
 

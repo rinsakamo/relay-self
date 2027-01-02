@@ -170,7 +170,8 @@ def test_threat_interrupted_static_move_only_returns_as_fresh_choice(tmp_path, m
 
     async def run():
         backend = ControlledBackend()
-        stop, worker, session = await started(root, backend, world)
+        # The test models a static short MOVE and its exact DEFER identifier.
+        stop, worker, session = await started(root, backend, world, explore_regions=False)
         try:
             await until(lambda: len(backend.requests) == 1)
             p, cap = session.perception, session.execution.capability

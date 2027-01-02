@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -9,12 +10,16 @@ from pathlib import Path
 from .budget import STRUCTURED_QUESTION_SECONDS, STRUCTURED_QUESTION_TOKENS, THINK_DEV_TOKENS
 from .calibration import (
     calibration_inputs,
+    dream_cue_calibration_input,
     move_intent_calibration_inputs,
     question_calibration_inputs,
+    talk_calibration_input,
+    viewer_claim_calibration_input,
+    viewer_dream_calibration_input,
 )
 from .llama_backend import BUILD, CONTEXT, SWA_FIXED_BUILD, validate_engine
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
-from .think import parse_question, parse_reply
+from .think import inspect_dialogue_dream, parse_dream, parse_question, parse_reply
 
 
 async def _sample(handle):
@@ -76,12 +81,87 @@ async def measure_llama_profile(backend, configuration):
     await question_sample(route_question)
     selections = (*selections, move_selection)
 
+    # Append the typed TALK protocol, not a new runtime recognition call.
+    talk = talk_calibration_input()
+    raw, usage = await _sample(backend.begin_reply(talk, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_reply(talk, raw)
+    if parsed is None or parsed.shared_utterance is None:
+        raise ValueError("invalid calibration TALK result")
+    record("THINK", talk.prompt, usage)
+
+    # The eighteenth probe exercises a real fitted DREAM with source-bound
+    # recall cues, not a new ordinary recognition or recall-time LLM call.
+    dream = dream_cue_calibration_input()
+    raw, usage = await _sample(backend.begin_dream(dream, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_dream(dream, raw)
+    if parsed is None or not parsed.recall_cues:
+        raise ValueError("invalid calibration DREAM cue result")
+    record("THINK", dream.prompt, usage)
+
+    # The original 18 probes remain in order. Qualify the new existing-L2
+    # self-report and viewer-only DREAM wires without an extra runtime call.
+    viewer = viewer_claim_calibration_input()
+    raw, usage = await _sample(backend.begin_reply(viewer, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_reply(viewer, raw)
+    if (parsed is None or parsed.dialogue_claim_status != "PROPOSED"
+            or parsed.dialogue_claim.value != "ミナ" or parsed.shared_utterance is None):
+        raise ValueError("invalid calibration viewer claim result")
+    record("THINK", viewer.prompt, usage)
+    viewer_dream = viewer_dream_calibration_input()
+    raw, usage = await _sample(backend.begin_dream(viewer_dream, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
+    parsed, diagnostic = inspect_dialogue_dream(viewer_dream, raw)
+    if parsed is None:
+        raise ValueError(f"invalid calibration viewer DREAM cue result: {diagnostic}")
+    # This profile measures structural compatibility and budget, not whether
+    # the model chooses a useful optional tag. Keep this distinct from the
+    # positive semantic DREAM experiment and never treat an empty tag as one.
+    if not parsed.dialogue_cues:
+        logging.getLogger(__name__).warning(
+            "Viewer DREAM calibration structurally valid; cue production unverified: %s", diagnostic)
+    else:
+        logging.getLogger(__name__).info("Viewer DREAM calibration cue output: %s", diagnostic)
+    record("THINK", viewer_dream.prompt, usage)
+
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
     # Only report labels actually boundary-checked by these probes. Each later
     # SELECT independently validates its own complete label set at dispatch.
     identifiers = tuple(dict.fromkeys(label for _, ids in selections for label in ids))
     return Measurements(observed_span, identifiers, tuple(samples), question_span)
+
+
+async def probe_viewer_semantics(backend, observe):
+    """Explicit synthetic study, not a boot/profile validity dependency.
+
+    The caller owns connection/terminal proof and stores any synthetic raw
+    output independently of Self, Memory, and performance measurements.
+    A malformed or unqualified model response is an observed study failure,
+    not a qualified answer or permission to use the result in production.
+    """
+    viewer = viewer_claim_calibration_input(recall=True)
+    raw, _ = await _sample(backend.begin_reply(viewer, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_reply(viewer, raw)
+    utterance = parsed.shared_utterance if parsed else None
+    claim_status = parsed.dialogue_claim_status if parsed else None
+    valid = bool(parsed and claim_status != "REJECTED"
+                 and (utterance is not None or parsed.talk_next == "WAIT"))
+    bound = bool(valid and utterance and utterance.viewer_refs == ("viewer:1",))
+    observe(dict(probe=21, raw_synthetic_output=raw, parsed=parsed is not None,
+                 valid=valid, claim_status=claim_status,
+                 talk_kind=utterance.talk_kind if utterance else None,
+                 viewer_ref_count=len(utterance.viewer_refs) if utterance else 0,
+                 expected_value_present=bool(utterance and "ミナ" in utterance.text),
+                 quality="SOURCE_REFERENCED" if bound else "UNQUALIFIED" if valid else "INVALID"))
+
+    recovery = viewer_dream_calibration_input(recover=True)
+    raw, _ = await _sample(backend.begin_dream(recovery, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
+    parsed, diagnostic = inspect_dialogue_dream(recovery, raw)
+    bound = bool(parsed and parsed.dialogue_claim is not None
+                 and parsed.dialogue_claim.value == "ボルダリング")
+    observe(dict(probe=22, raw_synthetic_output=raw, parsed=parsed is not None,
+                 valid=parsed is not None, expected_value_present=bound,
+                 quality="SOURCE_REFERENCED" if bound else "UNQUALIFIED" if parsed else "INVALID",
+                 **diagnostic))
 
 
 def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine_build=BUILD, cache_prompt=False):
@@ -117,7 +197,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v21-brace-crisis:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v29-talk-ground-20-required:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     if engine_build == SWA_FIXED_BUILD:

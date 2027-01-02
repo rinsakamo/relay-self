@@ -33,7 +33,10 @@ def test_exact_grants_and_order_independent_typed_recall(tmp_path):
         row,=db.recall_shared(replace(q,world=None),restricted,session_id=current)
         assert row["temporal_scope"]=="HISTORICAL" and "observed_at" not in row and "observed_level" not in row
         assert not db.recall_shared(replace(q,world="example:world"),grant,session_id=current)
-        assert not db.recall_shared(q,grant,session_id=origin)
+        same_session, = db.recall_shared(q,grant,session_id=origin)
+        assert same_session["scope_relationship"] == "EARLIER_ACTION_CURRENT_STATE_UNVERIFIED"
+        assert same_session["subject"] == {"item":"apple"}
+        assert not db.recall_shared(q,replace(grant,experience_refs=refs[:2]),session_id=origin)
         assert not db.recall_shared(q,replace(grant,self_id=str(uuid4())),session_id=current)
         assert sid not in str(row) and origin not in str(row)
 

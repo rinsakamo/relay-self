@@ -258,3 +258,16 @@ def test_uncertain_effect_cancel_or_result_read_uses_only_exact_release(tmp_path
             stop.set()
             await asyncio.wait_for(worker, 3)
     asyncio.run(scenario())
+
+def test_passive_release_wire_requires_same_live_body_and_no_probe_request():
+    from test_v02_destination_move_wire import parse, wire
+    row=wire(key="run:effect_release:place_oak_plank")
+    row["snapshot"]["effect_release"]={"action_id":"run:place_oak_plank","actor":row["snapshot"]["actor"]}
+    row.pop("request_id")
+    row["kind"]="inventory"
+    assert parse(row).snapshot.effect_release.action_id=="run:place_oak_plank"
+    for kind in ("spawn","respawn","death","probe"):
+        with pytest.raises(MineflayerAdapterProtocolError):
+            parse(dict(row,kind=kind))
+    with pytest.raises(MineflayerAdapterProtocolError):
+        parse(dict(row,request_id="wrong:effect_release:place_oak_plank"))

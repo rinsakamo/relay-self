@@ -1,6 +1,7 @@
 """Structured results for the ordinary shared THINK path."""
 
 import json
+import logging
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -18,8 +19,15 @@ from .chat import (
     recent_note,
     valid_text,
 )
-from .dialogue_memory import DialogueClaim, DialogueFact
+from .dialogue_memory import (
+    DialogueClaim,
+    DialogueFact,
+    DreamDialogue,
+    reported_sentence,
+    viewer_fact_views,
+)
 from .failure_review import FailureEvidence
+from .goal_conditions import CONDITION_TYPES, TalkDeliveryCondition, valid_condition_scope
 from .imagine import IMAGINE_MAX_HYPOTHESES, IdleLandmark
 from .long_goal import MAX_PLANS, LongGoalCondition, LongGoalProposal, valid_scope
 from .look import LookInterest
@@ -170,8 +178,7 @@ class ReplyInput:
                         talk_perspective(talk, self.binding.speech.speaker)))
                     or (self.recent_dialogue and data["recent_dialogue"] != [
                         row.recent_view() if talk is not None else row.view() for row in self.recent_dialogue])
-                    or (self.viewer_facts and data["viewer_facts"] != [
-                        row.recent_view() if talk is not None else row.view() for row in self.viewer_facts])
+                    or (self.viewer_facts and data["viewer_facts"] != (viewer_fact_views(self.viewer_facts) if talk is not None else [row.view() for row in self.viewer_facts]))
                     or (self.dialogue_quote is not None and data["dialogue_evidence"] != self.dialogue_quote.view())
                     or (self.chat_expressions and data["available_expressions"] != list(self.chat_expressions))
                     or (self.shared_relationship is not None and (
@@ -307,13 +314,14 @@ class QuestionInput:
     next_goal_refs: tuple[tuple[str, RequirementOption | TerrainChoice], ...] = ()
     action_refs: tuple[tuple[str, ActionProbe], ...] = ()
     recalled_hypotheses: int = 0
-    long_goal_options: tuple[tuple[str, LongGoalCondition], ...] = ()
+    long_goal_options: tuple[tuple[str, LongGoalCondition | TalkDeliveryCondition], ...] = ()
     long_goal_plan_ids: tuple[str, ...] = ()
     long_goal_scope: tuple | None = None
     analogy_ref: tuple[str, ActionProbe] | None = None
     will_enabled: bool = False
     will_plan_ids: tuple[str, ...] = ()
     external_knowledge_refs: tuple[str, ...] = ()
+    prior_verified_measurement_refs: tuple[str, ...] = ()
 
     def __post_init__(self):
         # External hints are read-only provenance, not verification references.
@@ -322,6 +330,20 @@ class QuestionInput:
                 or not all(type(key) is str and nonempty(key) and len(key) <= 128 for key in external)
                 or len(set(external)) != len(external) or set(external) & set(self.knowledge_refs)):
             raise ValueError("invalid bound external knowledge references")
+        prior = self.prior_verified_measurement_refs
+        if (type(prior) is not tuple or len(prior) > 2
+                or not all(type(key) is str and nonempty(key) and len(key) <= 256 for key in prior)
+                or len(set(prior)) != len(prior) or set(prior) & (
+                    set(self.knowledge_refs) | set(self.external_knowledge_refs))):
+            raise ValueError("invalid prior measurement references")
+        if prior or '"prior_verified_measurements":' in self.prompt:
+            try:
+                rows = json.loads(self.prompt, object_pairs_hook=_object, parse_constant=_constant)[
+                    "prior_verified_measurements"]
+                if type(rows) is not list or tuple(row["record_id"] for row in rows) != prior:
+                    raise ValueError("prior measurements not presented")
+            except (KeyError,TypeError,ValueError) as error:
+                raise ValueError("invalid presented prior measurements") from error
         if external or '"external_knowledge":' in self.prompt:
             try:
                 context = json.loads(self.prompt, object_pairs_hook=_object, parse_constant=_constant)
@@ -431,7 +453,7 @@ class QuestionInput:
         if (
             type(options) is not tuple or len(options) > len(LONG_GOAL_ALIASES)
             or not all(type(pair) is tuple and len(pair) == 2
-                       and pair[0] in LONG_GOAL_ALIASES and type(pair[1]) is LongGoalCondition
+                       and pair[0] in LONG_GOAL_ALIASES and type(pair[1]) in CONDITION_TYPES
                        for pair in options)
             or len(dict(options)) != len(options)
             or type(ids) is not tuple or len(ids) > MAX_PLANS
@@ -440,7 +462,8 @@ class QuestionInput:
         ):
             raise ValueError("invalid bound QUESTION long-goal references")
         if (scope is not None and (not valid_scope(scope) or scope[0] != self.ref.session_id)
-                or scope is None and (options or ids)):
+                or scope is None and (options or ids)
+                or any(not valid_condition_scope(condition, scope) for _, condition in options)):
             raise ValueError("invalid bound QUESTION long-goal scope")
         from .will import WILL_GOAL
         if (type(self.will_enabled) is not bool or type(self.will_plan_ids) is not tuple
@@ -556,8 +579,13 @@ class DreamInput:
     presented_ids: frozenset[str]
     prompt: str
     experience_refs: tuple[tuple[str, "DreamExperience"], ...] = ()
+    dialogue_ref: DreamDialogue | None = None
 
     def __post_init__(self):
+        if self.dialogue_ref is not None and (type(self.dialogue_ref) is not DreamDialogue
+                or self.dialogue_ref.review_session != self.ref.session_id
+                or self.presented_ids or self.experience_refs):
+            raise ValueError("invalid isolated DREAM dialogue source")
         refs = self.experience_refs
         if type(refs) is not tuple or len(refs) > len(DREAM_EXPERIENCE_ALIASES):
             raise ValueError("invalid bound DREAM experience references")
@@ -579,6 +607,9 @@ class DreamResult:
     evaluated_ids: tuple[str, ...]
     changes: tuple[UnderstandingDelta, ...]
     evaluated_experience_refs: tuple[str, ...] = ()
+    recall_cues: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    dialogue_claim: DialogueClaim | None = None
+    dialogue_cues: tuple[str, ...] = ()
 
 
 def _object(pairs):
@@ -670,9 +701,11 @@ def parse_reply(source, raw):
         utterance = parse_shared_utterance(
             main, source.shared_observations, handles=handles, expressions=source.chat_expressions,
             autonomous=isinstance(source.binding.speech, SpeakingOpportunity),
-            talk=source.binding.talk is not None,
+            talk=source.binding.talk is not None, viewer_facts=source.viewer_facts,
+            viewer_read=source.dialogue_read_enabled,
         )
-        if utterance is not None and source.dialogue_claim_enabled and len(utterance.model_speech) > 96:
+        if (utterance is not None and source.binding.talk is None
+                and source.dialogue_claim_enabled and len(utterance.model_speech) > 96):
             utterance = None
         # A claim is optional, independent of the natural reply; its value
         # must be grounded in the current viewer's exact words. It cannot edit
@@ -699,7 +732,7 @@ def parse_reply(source, raw):
                 heard = recent_note(recent["heard"],original,words,handles=handles)
                 if heard and _protocol_echo(heard,(),handles):
                     heard=None
-            if utterance is not None:
+            if utterance is not None and utterance.text == utterance.model_speech:
                 replied=recent_note(recent["replied"],original,words,handles=handles)
                 if replied and _protocol_echo(replied,(),handles):
                     replied=None
@@ -1021,7 +1054,70 @@ def _parse_hypotheses(source, raw, limit, inspection_refs):
         return None
 
 
+def inspect_dialogue_dream(source, raw):
+    """One viewer DREAM parser; return the result and content-free diagnostics.
+
+    The status distinguishes an invalid response from a valid no-op, new
+    report, or cue-producing review. Diagnostics are never memory or authority.
+    """
+    from .semantic_recall import validate_cues
+
+    diagnostic = dict(status="INVALID_OUTPUT", claim_shape="UNKNOWN",
+                      proposed_cues=None, accepted_cues=0)
+    if source.dialogue_ref is None or not isinstance(raw, str) or len(raw) > MAX_OUTPUT_CHARS:
+        return None, diagnostic
+
+    def reject(reason):
+        diagnostic["status"] = reason
+        return None, diagnostic
+
+    try:
+        doc = json.loads(raw, object_pairs_hook=_object, parse_constant=_constant)
+    except (ValueError, TypeError, RecursionError):
+        return reject("INVALID_JSON")
+    if not isinstance(doc, dict) or set(doc) != {"result"} or type(doc["result"]) is not dict:
+        return reject("INVALID_ROOT")
+    main = doc["result"]
+    if "claim" in main:
+        diagnostic["claim_shape"] = ("NULL" if main["claim"] is None else
+                                     "OBJECT" if type(main["claim"]) is dict else "OTHER")
+    if type(main.get("cues")) is list:
+        diagnostic["proposed_cues"] = len(main["cues"])
+    if set(main) != {"ref", "claim", "cues"} or main["ref"] != "dialogue:1":
+        return reject("INVALID_BINDING")
+    if type(main["cues"]) is not list:
+        return reject("INVALID_CUE_TYPE")
+    raw_claim = main["claim"]
+    claim = None
+    if raw_claim is not None:
+        if source.dialogue_ref.claim is not None:
+            return reject("EXISTING_CLAIM_REPLACEMENT")
+        if type(raw_claim) is not dict or set(raw_claim) != {"attribute", "value", "quote"}:
+            return reject("INVALID_CLAIM_SHAPE")
+        try:
+            claim = DialogueClaim(**raw_claim)
+        except (ValueError, TypeError):
+            return reject("INVALID_CLAIM_VALUE")
+        if not reported_sentence(source.dialogue_ref.text, claim.quote):
+            return reject("CLAIM_NOT_SOURCE_BOUND")
+    cues = tuple(main["cues"])
+    if cues and source.dialogue_ref.claim is None and claim is None:
+        return reject("CUES_WITHOUT_REPORT")
+    if cues and not validate_cues((("dialogue:1", cues),), {"dialogue:1"}):
+        return reject("INVALID_CUES")
+    diagnostic.update(status="CUES_VALID" if cues else "CLAIM_ONLY" if claim else "NO_OP",
+                      accepted_cues=len(cues))
+    return DreamResult(source, (), (), dialogue_claim=claim, dialogue_cues=cues), diagnostic
+
+
 def parse_dream(source, raw):
+    if source.dialogue_ref is not None:
+        result, diagnostic = inspect_dialogue_dream(source, raw)
+        logging.getLogger(__name__).log(
+            logging.INFO if result is not None else logging.WARNING,
+            "Viewer DREAM result: %s", diagnostic,
+            extra={"viewer_dream_diagnostic": diagnostic})
+        return result
     if not isinstance(raw, str) or len(raw) > MAX_OUTPUT_CHARS:
         return None
     try:
@@ -1033,7 +1129,7 @@ def parse_dream(source, raw):
         fields = {"evaluated_ids", "changes"}
         if experience:
             fields.add("evaluated_experience_refs")
-        if not isinstance(main, dict) or set(main) != fields:
+        if not isinstance(main, dict) or not fields <= set(main) <= fields | ({"recall_cues"} if experience else set()):
             return None
         ids, changes = main["evaluated_ids"], main["changes"]
         if (
@@ -1050,6 +1146,17 @@ def parse_dream(source, raw):
         operations = tuple(_operation(op, review=True) for op in changes)
         if experience and any(op.op != "ADD" and op.entry_id not in source.presented_ids for op in operations):
             return None
-        return DreamResult(source, tuple(ids), operations, tuple(aliases))
+        # Optional bounded metadata in the already existing DREAM L2 result.
+        # Old saved/fixture results with no cues remain valid.
+        from .semantic_recall import validate_cues
+
+        cues = main.get("recall_cues", [])
+        if (type(cues) is not list or not all(type(row) is dict and set(row) == {"ref", "cues"}
+                and type(row["ref"]) is str and type(row["cues"]) is list for row in cues)):
+            return None
+        cues = tuple((row["ref"], tuple(row["cues"])) for row in cues)
+        if not validate_cues(cues, set(experience)):
+            return None
+        return DreamResult(source, tuple(ids), operations, tuple(aliases), cues)
     except (ValueError, TypeError, RecursionError):
         return None

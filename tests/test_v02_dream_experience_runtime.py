@@ -103,7 +103,7 @@ class RawDream(SleepBackend):
                     answer = {"result": {"evaluated_ids": ids, "evaluated_experience_refs": refs, "changes": [
                         {"op": "ADD", "text": "以前の前進探索は途中で止まった。別の経路の成否や現在の地形は未確認。",
                          "epistemic_status": "REMEMBERED", "lenses": ["WORLD"]},
-                    ]}}
+                    ], "recall_cues": [{"ref": refs[0], "cues": ["前進探索が途中で止まった"]}]}}
                 return {"model": MODEL, "choices": [{"finish_reason": "stop", "message": {
                     "role": "assistant", "content": json.dumps(answer, ensure_ascii=False)}}],
                     "usage": {"prompt_tokens": 3, "completion_tokens": 70}}
@@ -185,6 +185,11 @@ def test_raw_experience_dream_to_restored_normal_select(tmp_path, monkeypatch):
             with memory(root, saved.self_id) as db:
                 assert db.inspect(candidate.record_id) == old_record
                 remaining = db.dream_candidates("post-restore-" + label, saved.generation)
+                cues = db._db.execute("SELECT evidence,cue FROM memory_recall_cues").fetchall()
+                if label == "dream" and answer is None:
+                    assert cues == [(candidate.record_id, "前進探索が途中で止まった")]
+                elif label != "dream":
+                    assert cues == []
             result["remaining"] = [e.view() for e in remaining]
             record_ids = {e.record_id for e in remaining}
             if label in ("dream", "noop"):
