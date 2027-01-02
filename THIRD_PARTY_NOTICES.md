@@ -39,3 +39,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Optional E13 semantic recall
+The optional local embedding adapter supports hotchpotch's
+[bekko-embedding-v1-a8m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m)
+(MIT; the separately obtained pinned model assets are not redistributed).
+OpenVINO and Hugging Face Tokenizers are optional separately installed
+runtime dependencies. No third-party TrailMem source was copied.

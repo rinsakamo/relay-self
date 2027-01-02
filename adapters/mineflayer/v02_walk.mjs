@@ -29,7 +29,6 @@ function trackable (bot, cue) {
   return !registry || registry[e.entityType]?.name === name
 }
 
-const approachFrames = 64
 const approachMs = 20000
 const radius = 0.46 // A legacy straight pulse allows up to .10 off-axis drift.
 const adaptiveRadius = .325
@@ -45,6 +44,7 @@ const braking = 0.5 // Forward thrust always reserves a verified stopping strip.
 const groundCoast = velocity => 2.55 * velocity
 const position = p => [p?.x, p?.y, p?.z].every(Number.isFinite)
 const equal = (a, b) => position(a) && position(b) && a.x === b.x && a.y === b.y && a.z === b.z
+const REFLEX_PROPOSAL_MS = 500
 const FRONTIER_DISTANCE = 16
 const FRONTIER_BRAKE_AT = 15.35
 // A vertical edge begins slowly. Reserve a complete landing cell plus
@@ -112,22 +112,6 @@ function occupied (entity, site, self) {
 
 }
 
-// Contact already exists in the starting safety footprint. A short retreat
-// may only reduce it: find an axis on which every possible swept centre
-// remains on the original side and the requested movement recedes strictly.
-// A newly met entity, coincident centre or unknown shape is not an exception.
-function recedingContact(entity,site) {
-  const p=site.origin,q=entity.position,sweep=site.sweep
-  if(!site.directRead || !sweep || !Number.isFinite(entity.width) || entity.width<=0 ||
-      !Number.isFinite(entity.height) || entity.height<=0)return false
-  const width=entity.width/2+radius
-  const offset=[p.x-q.x,p.z-q.z]
-  if(offset.some(v=>Math.abs(v)>width+1e-9))return false
-  return offset.some((v,j)=>Math.abs(v)>1e-9 &&
-    Math.sign(v)*(j===0?site.dx:site.dz)>1e-9 &&
-    sweep.points.every(point=>Math.sign(v)*(point[j]-(j===0?p.x:p.z))>=-1e-9))
-}
-
 function registryAssessment (bot, site) {
   const all = bot.entities
   if (!all || typeof all !== 'object' || Array.isArray(all) ||
@@ -142,19 +126,15 @@ function registryAssessment (bot, site) {
     // Server-typed item entities have no blocking collision with the player.
     if (entity.name === 'item' && Number.isSafeInteger(bot.registry?.entitiesByName?.item?.id) &&
         entity.entityType === bot.registry.entitiesByName.item.id) continue
-    if (occupied(entity, site, bot.entity) && !recedingContact(entity,site)) blocked = true
+    if (occupied(entity, site, bot.entity)) blocked = true
   }
   return blocked ? 'BLOCKED' : 'CLEAR'
 }
 
 const registryClear = (bot, site) => registryAssessment(bot, site) === 'CLEAR'
 
-function standingFailure (map, cell) {
-  const floor = map.cell(cell.offset(0,-1,0)), foot = map.cell(cell), head = map.cell(cell.offset(0,1,0))
-  return [floor,foot,head].includes(null) ? 'TERRAIN_UNKNOWN' :
-    !floor || floor === 'air' || floor === 'blocked' ? 'SUPPORT' :
-    foot !== 'air' ? 'FOOT_CLEARANCE' : 'HEAD_CLEARANCE'
-}
+const sweepFailureStatus = reason =>
+  ['TERRAIN_UNKNOWN','MODEL_UNSUPPORTED'].includes(reason) ? 'UNKNOWN' : 'BLOCKED'
 
 // A grounded actor may legitimately stand with part of its footprint over
 // air. It may recover inward across that existing lip without inventing
@@ -188,9 +168,9 @@ function readCells (p,map,bounds,sweep,failed) {
     for (let z = front; z <= back; z++) {
       if (sweep && !intersectsSweep(sweep,x,x+1,z,z+1)) continue
       const cell = p.floored().offset(x - Math.floor(p.x), 0, z - Math.floor(p.z))
-      const signature = map.standing(cell)
+      const {signature,reason} = map.assessStanding(cell)
       if (!signature && !recedingLip(p,map,cell,sweep)) {
-        if (failed) failed(standingFailure(map,cell))
+        if (failed) failed(reason)
         return null
       }
       cells.push({ cell, signature })
@@ -239,22 +219,6 @@ function adaptiveLane (p,map,direction,reach,velocity,failed = null) {
   return readCells(p,map,bounds,{points,axes},failed)
 }
 
-// A reflex is a single bounded input, not a destination/route. Reserve the
-// entire ordinary short-pulse envelope plus all existing horizontal coast;
-// unlike ordinary route selection, the actor need not already be stationary.
-function reflexLane(p,map,direction,velocity) {
-  const dx=direction.dx*overrun,dz=direction.dz*overrun
-  // The just-landing flag may leave one air-drag tick before normal
-  // ground friction applies. 3.3 exceeds 1 + .91/(1-.546).
-  const vx=3.3*velocity.x,vz=3.3*velocity.z
-  const points=[[p.x,p.z],[p.x+dx,p.z+dz],[p.x+vx,p.z+vz],[p.x+dx+vx,p.z+dz+vz]]
-  const axes=[[1,0],[0,1],[-dz,dx]]
-  if(Math.hypot(vx,vz)>1e-9)axes.push([-vz,vx])
-  const xs=points.map(q=>q[0]),zs=points.map(q=>q[1])
-  return readCells(p,map,[Math.min(...xs)-radius,Math.max(...xs)+radius,
-    Math.min(...zs)-radius,Math.max(...zs)+radius],{points,axes,radius},null)
-}
-
 function readNearby (snapshot, base, bot) {
   const objects = snapshot.observed_objects
   const drops = new Map((objects?.level === base.level && objects.epoch === base.epoch ? objects.drops : [])
@@ -301,7 +265,7 @@ export function observedSteps (
   let status = null
   let site = null, retired = null, closed = false, last = 0, focus = null, previous = null
   let drive = null
-  let qualification = null
+  let qualification = null, directRefusal = null
   const qualify = (seq, reason, intents = []) => {
     qualification = Object.freeze({seq, reason, ...(intents.length ? {intents:Object.freeze(intents)} : {})})
   }
@@ -316,6 +280,25 @@ export function observedSteps (
       landHistory.clear(bot);return
     }
     landHistory.observe(bot,columns,e.position,{start:true})
+  }
+
+  // A collection is not a location receipt or an inventory count.
+  function noteCollection(fact,duplicate=false) {
+    const run=drive, grant=run?.grant, dest=run?.destination, ref=grant?.approachRef
+    const collector=bot.entity, proof=fact?.collection
+    if (!run || closed || grant.move.stopped || !proof ||
+        dest?.kind!=='item' || !dest.identity || !dest.subject || !ref ||
+        (run.reason!==null && run.reason!=='ARRIVED' && run.reason!=='TARGET_LOST') ||
+        fact.collector_id!==grant.id || fact.body_spawn!==grant.spawn ||
+        fact.level!==grant.level || fact.epoch!==grant.epoch ||
+        grant.body!==collector || collector?.id!==grant.id || collector.uuid!==grant.uuid ||
+        bot.entities?.[grant.id]!==collector || bot.health<=0 ||
+        grant.world!==bot.world || grant.dimension!==bot.game?.dimension ||
+        grant.level!==columns.level() || grant.epoch!==columns.epoch() ||
+        proof.entity_id!==dest.subject.entity_id || proof.born_seq!==dest.subject.born_seq ||
+        proof.item!==ref.item || bot.entities?.[proof.entity_id]!==ref.entity ||
+        incarnation(ref.entity)!==ref.birth) return
+    run.collection=!duplicate && run.collection===undefined ? proof : null
   }
 
   function stopDrive (reason, cause = null) {
@@ -453,7 +436,7 @@ export function observedSteps (
   function guardedLane (map, p, direction, reach, run) {
     const lane = adaptiveLane(p, map, direction, reach, bot.entity.velocity,
       why => { run.path.failure = why })
-    if (!lane) return run.path.failure === 'TERRAIN_UNKNOWN' ? 'UNKNOWN' : 'BLOCKED'
+    if (!lane) return sweepFailureStatus(run.path.failure)
     const clearance = registryAssessment(bot, { ...lane, origin: p })
     if (clearance !== 'CLEAR') {
       run.path.failure = clearance === 'UNKNOWN' ? 'ENTITY_UNKNOWN' : 'ENTITY_OCCUPIED'
@@ -546,7 +529,7 @@ export function observedSteps (
       if (centerDistance(p,from)>launchCenter || check !== 'CLEAR') lane = aim(from)
       else lane = adaptiveLane(p,map,{dx:0,dz:0},0,velocity,why=>{ current.failure=why })
     } else lane = aim(to,true)
-    if (!lane) return {status:current.failure==='TERRAIN_UNKNOWN'?'UNKNOWN':'BLOCKED',cause:current.failure}
+    if (!lane) return {status:sweepFailureStatus(current.failure),cause:current.failure}
     const registry = registryAssessment(bot,{...lane,origin:p})
     if (registry !== 'CLEAR') return {status:registry,cause:registry==='UNKNOWN'?'ENTITY_UNKNOWN':'ENTITY_OCCUPIED'}
     if (!band) return {status:'CLEAR',envelope:{...lane,bottom:p.y-1,top:p.y+2}}
@@ -1121,18 +1104,18 @@ export function observedSteps (
       bot._client.on('start_configuration', close)
       bot._client.on('position', () => { landHistory.clear(bot);invalidate() })
       bot._client.on('player_rotation', () => invalidate())
-      bot._client.on('entity_velocity', packet => { if (site?.id === packet.entityId) invalidate() })
+      bot._client.on('entity_velocity', packet => { if (site?.id === packet.entityId && !site.directRead) invalidate() })
     })
     bot.on('forcedMove', () => { landHistory.clear(bot);invalidate() })
     bot.on('death', () => { landHistory.clear(bot);invalidate() })
     bot.on('respawn', () => landHistory.clear(bot))
-    bot.on('game', () => { if (site && (drive?.path ? !scoped(site, { yaw: drive.path.yaw, air: !!drive.path.leg?.takeoff, aquatic:!!drive.path.aquatic }) : !scoped(site))) invalidate() })
+    bot.on('game', () => { if (site && (drive?.path ? !scoped(site, { yaw: drive.path.yaw, air: !!drive.path.leg?.takeoff, aquatic:!!drive.path.aquatic }) : site.directRead ? !reflexScope(site) : !scoped(site))) invalidate() })
     bot.on('entityAttributes', entity => {
-      if (site && bot.entity === entity && !ordinarySpeed(bot)) invalidate()
+      if (site && !site.directRead && bot.entity === entity && !ordinarySpeed(bot)) invalidate()
     })
-    bot.on('entityEffect', entity => { if (site && entity === bot.entity) invalidate() })
+    bot.on('entityEffect', entity => { if (site && !site.directRead && entity === bot.entity) invalidate() })
     for (const event of ['entityMoved', 'entitySpawn']) {
-      bot.on(event, entity => { if (site && occupied(entity, drive?.path?.protected ? { ...drive.path.protected, origin: bot.entity.position } : site, bot.entity)) invalidate(true) })
+      bot.on(event, entity => { if (site && !site.directRead && occupied(entity, drive?.path?.protected ? { ...drive.path.protected, origin: bot.entity.position } : site, bot.entity)) invalidate(true) })
     }
     bot.on('chunkColumnUnload', corner => {
       const protectedCells = drive?.path?.protected?.cells ?? site?.cells.map(r => r.cell)
@@ -1153,13 +1136,17 @@ export function observedSteps (
       if (drive) { advanceDrive(); return }
       if (closed || !site?.move || !pulse.active()) return
       try {
-        if (!scoped(site,{air:!!site.directRead}) || !movingWithin(site)) invalidate()
+        if(site.directRead) {
+          if(!reflexScope(site))invalidate()
+          else if(reflexUnsafe(site))invalidate(true)
+        }
+        else if (!scoped(site) || !movingWithin(site)) invalidate()
         else if (!unchanged(site, terrain(bot, p => columns.has(p), true))) invalidate(true)
       } catch { invalidate() }
     })
   }
 
-  function stance (snapshot, seq, observing = false, reflex = false) {
+  function stance (snapshot, seq, observing = false) {
     const body = bot.entity, p = body?.position, actor = snapshot?.actor
     const coverage = snapshot?.nearby_entities_coverage
     const level = currentScope(), epoch = columns.epoch()
@@ -1178,7 +1165,7 @@ export function observedSteps (
       spawn: actor.spawn_seq, world: bot.world, dimension: bot.game.dimension, level, epoch,
       aquatic: body.isInWater===true && swimWire(bot,columns)?.submerged===false
     }
-    return scoped(value,{aquatic:value.aquatic,air:reflex}) ? value : null
+    return scoped(value,{aquatic:value.aquatic}) ? value : null
   }
 
   function quiet () {
@@ -1187,25 +1174,73 @@ export function observedSteps (
       !bot.jumpQueued && movement.every(control => bot.getControlState(control) === false)
   }
 
-  // Native motion is not an owner. An exact grounded height, finite normal
-  // coast and verified support still must exist, including a just-landing
-  // actor whose onGround flag has not yet synchronized. No airborne jump,
-  // falling, swimming, special motion, or held controls are authorized.
-  function reflexStance(snapshot,seq) {
-    const s=stance(snapshot,seq,false,true),v=bot.entity?.velocity
-    if (!s || s.aquatic || !Number.isSafeInteger(s.origin.y) || !position(v) ||
-        v.y < -.09 || v.y > 0 || Math.hypot(v.x,v.z) > .25 ||
-        bot.jumpQueued || movement.some(control=>bot.getControlState(control)!==false)) return null
-    return s
+  // Reflex input is not a walking grant. Physics owns collision and motion;
+  // only the present, independently released body may accept a short pulse.
+  function reflexScope(s) {
+    const b=bot.entity
+    return !!b && s.body===b && s.id===b.id && s.uuid===b.uuid &&
+      bot.entities?.[s.id]===b && bot.world===s.world && bot.game?.dimension===s.dimension &&
+      currentScope()===s.level && columns.epoch()===s.epoch &&
+      position(b.position) && position(b.velocity) && Math.abs(b.position.y)<=2048 &&
+      Math.max(Math.abs(b.position.x),Math.abs(b.position.z))<=29999980 && b.yaw===s.yaw &&
+      bot.game?.gameMode==='survival' && bot._client?.state==='play' &&
+      bot.physicsEnabled===true && bot.health>0 && !bot.vehicle && !bot.isSleeping && !b.elytraFlying
   }
 
-  function reflexClearance(base,direction) {
-    const map=terrain(bot,p=>columns.has(p),true)
-    // A clear destination cell without positively verified support at the
-    // actual starting height is never an excuse to jump or fall.
-    if(!map.standing(base.origin.floored()))return null
-    const lane=reflexLane(base.origin,map,direction,bot.entity.velocity)
-    return lane && registryClear(bot,{...base,...lane,dx:direction.dx,dz:direction.dz,directRead:true}) ? lane : null
+  function reflexBody(snapshot,seq) {
+    const b=bot.entity,p=b?.position,a=snapshot?.actor
+    const level=currentScope(),epoch=columns.epoch()
+    if(!b || !position(p) || !equal(p,snapshot?.position) || !Number.isFinite(b.yaw) ||
+        b.type!=='player' || a?.entity_id!==b.id || !Number.isSafeInteger(a.spawn_seq) ||
+        a.spawn_seq<1 || a.spawn_seq>seq || !bot.world || !bot.game?.dimension ||
+        typeof level!=='string' || !level || !Number.isSafeInteger(epoch) || epoch<1 ||
+        snapshot.health!==bot.health || !controlsReleased(bot,pulse)) return null
+    const s={body:b,id:b.id,uuid:b.uuid,spawn:a.spawn_seq,origin:p.offset(0,0,0),yaw:b.yaw,
+      source:seq,world:bot.world,dimension:bot.game.dimension,level,epoch}
+    return reflexScope(s)?s:null
+  }
+
+  // Only positively observed immediate severe geometry vetoes an input.
+  // Unknown cells, partial collision shapes, airborne/swimming posture and
+  // existing momentum remain physics facts, not a route approval obligation.
+  function reflexUnsafe(s) {
+    const body=bot.entity,p=body.position,v=body.velocity
+    const map=terrain(bot,c=>columns.has(c),true,true)
+    const here=p.floored()
+    // Approximate short (200ms / four physics ticks) input sweep, with
+    // observed forward momentum and actual body footprint, rather than
+    // looking at fixed distant points. Reassess on every owned physics tick.
+    // This is not a predicted safe path, and unobserved geometry stays unknown.
+    const speedToward=Math.max(0,v.x*s.dx+v.z*s.dz)
+    const distance=Math.min(1.15,.55+2.55*speedToward)
+    const radius=Number.isFinite(body.width)&&body.width>0 ? Math.min(.5,body.width/2+.025) : adaptiveRadius
+    const far=p.offset(s.dx*distance,0,s.dz*distance)
+    const sweep={points:[[p.x,p.z],[far.x,far.z]],axes:[[1,0],[0,1],[-s.dz,s.dx]],radius}
+    let obstruction=false,drop=false
+    const top=Math.floor(p.y+(Number.isFinite(body.height)&&body.height>0?Math.min(2,body.height):1.8)-1e-8)
+    for(let x=Math.floor(Math.min(p.x,far.x)-radius);x<=Math.floor(Math.max(p.x,far.x)+radius);x++){
+      for(let z=Math.floor(Math.min(p.z,far.z)-radius);z<=Math.floor(Math.max(p.z,far.z)+radius);z++){
+        if(!intersectsSweep(sweep,x,x+1,z,z+1))continue
+        // Being in an existing cell or moving away from existing contact
+        // must not prevent escape. Only additional overlap in the input
+        // direction counts; there is no route qualification or pose gate.
+        if(x===here.x&&z===here.z)continue
+        if((x+.5-p.x)*s.dx+(z+.5-p.z)*s.dz<=0)continue
+        const q=here.offset(x-here.x,0,z-here.z)
+        for(let y=here.y;y<=top;y++){
+          const proof=map.profile(q.offset(0,y-here.y,0))
+          if(proof?.mode==='CONTACT_HAZARD')return 'KNOWN_HAZARD'
+          if(proof?.fullCube)obstruction=true
+        }
+        const floor=map.profile(q.offset(0,-1,0))
+        if(body.onGround===true&&floor?.name==='magma_block')return 'KNOWN_HAZARD'
+        // A confirmed unsupported drop is a *risk*, not a wall. The
+        // normal deliberate-descent skill retains its own cost/landing rules.
+        if(body.onGround===true&&!body.isInWater&&map.fullCube(here.offset(0,-1,0))&&
+            [-1,-2,-3].every(dy=>map.cell(q.offset(0,dy,0))==='air'))drop=true
+      }
+    }
+    return drop ? 'FALL_RISK' : obstruction ? 'OBSTRUCTED' : null
   }
 
   const sameBody = (a, b) => a.body === b.body && a.id === b.id && a.uuid === b.uuid &&
@@ -1252,7 +1287,7 @@ export function observedSteps (
     if (!ref) return {reason:'SUBJECT_OBSERVATION_CHANGED'}
     if (cue.source==='look' && (!cue.approachRef ||
         ref.birth!==cue.approachRef.birth || ref.entity!==cue.approachRef.entity ||
-        base.source-cue.seq>approachFrames || now()<cue.approachRef.timestamp ||
+        base.source<cue.seq || now()<cue.approachRef.timestamp ||
         now()-cue.approachRef.timestamp>approachMs)) return {reason:'SUBJECT_OBSERVATION_EXPIRED'}
     if (!position(cue) || Math.abs(cue.y)>2048 ||
         Math.max(Math.abs(cue.x),Math.abs(cue.z))>29999980 ||
@@ -1371,7 +1406,7 @@ export function observedSteps (
           (!approach || !trackable(bot,row) || (
             row.approachRef && entity === row.approachRef.entity &&
             incarnation(entity) === row.approachRef.birth &&
-            base.source - row.seq <= approachFrames &&
+            base.source >= row.seq &&
             now() >= row.approachRef.timestamp && now() - row.approachRef.timestamp <= approachMs))
       }) : []
     const objects = snapshot?.observed_objects
@@ -1453,9 +1488,10 @@ export function observedSteps (
     return choice
   }
 
-  function report (dest, result, subject = null, cause = null, nextWalk = null) {
+  function report (dest, result, subject = null, cause = null, nextWalk = null, collection = null) {
     status = Object.freeze({ target: destinationKey(dest), status: result, ...(subject ? {subject} : {}),
-      ...(cause && result !== 'ARRIVED' ? {cause} : {}), ...(nextWalk ? {next_walk:nextWalk} : {}) })
+      ...(cause && result !== 'ARRIVED' ? {cause} : {}), ...(nextWalk ? {next_walk:nextWalk} : {}),
+      ...(collection ? {collection} : {}) })
   }
 
   // These independent initial-route proofs are only opportunities. The
@@ -1491,8 +1527,13 @@ export function observedSteps (
     if(!intentReasons.has(reason))reason='TERRAIN_UNKNOWN'
     // A positive endpoint/edge grant is still produced only by the original
     // admission path; these rows must never enter the native grant maps.
-    if(map.incomplete())reason='TERRAIN_UNKNOWN'
-    else if(unsupported)reason='MODEL_UNSUPPORTED'
+    // Whole-query flags qualify a search-level diagnosis, not an exact
+    // local obstruction or a positively proved enclosure.
+    if (!confirmedEnclosure && (!first.diagnosticUncertain &&
+        (!first.cause || ['NO_ROUTE','PLAN_NO_PROGRESS'].includes(first.cause)))) {
+      if(map.incomplete())reason='TERRAIN_UNKNOWN'
+      else if(unsupported)reason='MODEL_UNSUPPORTED'
+    }
     const status=confirmedEnclosure&&reason==='FOOT_CLEARANCE'?'BLOCKED':'UNKNOWN'
     const {x,y,z}=base.origin
     const evidence=createHash('sha256').update(JSON.stringify([
@@ -1689,7 +1730,7 @@ export function observedSteps (
   }
 
   function checked (snapshot, seq, fast = false) {
-    const s = stance(snapshot, seq, false, !!site?.directRead && !!site.move)
+    const s = stance(snapshot, seq)
     const map = terrain(bot, p => columns.has(p), true)
     if (!s || (site && (!sameBody(site, s)||site.aquatic!==s.aquatic))) {
       if (site || retired) invalidate()
@@ -1794,35 +1835,72 @@ export function observedSteps (
   // qualification. It never inherits the ordinary exploration primary,
   // an adaptive route, or an earlier body's permission.
   function directedStep(snapshot, seq, request, direction) {
-    if (retired || site?.move || pulse?.active()) return null
+    if (closed || drive || retired || site?.move || pulse?.active()) {
+      directRefusal={seq,request,reason:'BODY_UNAVAILABLE'}
+      return null
+    }
     site = null
-    const base = reflexStance(snapshot, seq)
-    if (!base) { qualify(seq, 'STANCE_UNCONFIRMED'); return null }
-    // Non-inward alignment alone is not permission. A perpendicular
-    // lane can increase distance when the straight-away lane is blocked.
-    // Only independently checked direct lanes may be offered here.
+    const base = reflexBody(snapshot, seq)
+    if (!base) {directRefusal={seq,request,reason:'BODY_UNAVAILABLE'};return null}
     const ranked = directions(base.yaw).map(d => ({
       ...d, alignment: d.dx * direction[0] + d.dz * direction[1]
     })).filter(d => d.alignment >= -1e-8).sort((a,b) => b.alignment - a.alignment)
+    const refusalReasons=new Set()
     for (const d of ranked) {
-      const lane = reflexClearance(base,d)
-      if (!lane) continue
-      const next = {...base, ...lane, dx:d.dx, dz:d.dz,
-        walk:{control:d.control, observed:null}, move:null, directRead:request}
+      const next={...base,cells:[],dx:d.dx,dz:d.dz,walk:{control:d.control,observed:null},
+        move:null,directRead:request,proposedAt:now()}
+      const reason=reflexUnsafe(next)
+      if(reason){refusalReasons.add(reason);continue}
       site=next
-      qualify(seq, 'CANDIDATE')
       return site
     }
-    qualify(seq, 'ROUTE_UNKNOWN')
+    directRefusal={seq,request,reason:refusalReasons.size===1?[...refusalReasons][0]:'MIXED_BLOCKED'}
     return null
   }
 
+  function freshReflexProposal(s) {
+    const age=now()-s.proposedAt
+    return age>=0&&age<=REFLEX_PROPOSAL_MS
+  }
+
+  function captureReflex(input,request) {
+    if(!input||site?.directRead!==request||site.move||site.source!==input.source_seq||
+        site.walk.control!==input.control||site.dx!==input.dx||site.dz!==input.dz)return null
+    const {body,id,uuid,spawn,world,dimension,level,epoch,directRead,source}=site
+    return Object.freeze({body,id,uuid,spawn,world,dimension,level,epoch,directRead,source})
+  }
+
+  function reflexInput(seq,request) {
+    return site?.directRead===request && site.source===seq && !site.move && freshReflexProposal(site) ?
+      Object.freeze({source_seq:site.source,control:site.walk.control,dx:site.dx,dz:site.dz}) : null
+  }
+
   function project (snapshot, seq, request, settled, destinationId = undefined, released = false,
-    retreatDirection = undefined) {
+    retreatDirection = undefined, directReleased = false) {
     status = null
     if (!Number.isSafeInteger(seq) || seq <= last) return null
     last = seq
+    directRefusal=null
     qualify(seq,drive?'OWNED_MOVE':closed?'CLOSED':'NOT_ORDINARY')
+    if (retreatDirection !== undefined) {
+      if(settled!==undefined || typeof request!=='string' || !request.endsWith(':before') ||
+          !Array.isArray(retreatDirection) || retreatDirection.length!==2 ||
+          !retreatDirection.every(Number.isFinite) || Math.abs(Math.hypot(...retreatDirection)-1)>1e-8)
+        return null
+      try {directedStep(snapshot,seq,request,retreatDirection)}
+      catch {directRefusal={seq,request,reason:'BODY_UNAVAILABLE'}}
+      return null
+    }
+    // The input receipt is completed by the independently proved STOP
+    // read, not by a route/stance/arrival or an ordinary :next witness.
+    const direct=site??retired
+    if(direct?.directRead && settled===undefined &&
+        request===direct.directRead.slice(0,-7)+':after:0' &&
+        (!direct.move || direct.move.stopped) && releasedScope(direct,snapshot,directReleased)){
+      site=retired=focus=null
+      closed=false
+      return null
+    }
     if (drive) {
       const grant = drive.grant
       if (grant.move.stopped && settled === grant.source && destinationId === destinationKey(drive.destination) &&
@@ -1882,7 +1960,7 @@ export function observedSteps (
           } catch { nextWalk = 'UNKNOWN' }
         }
         report(final, result, result === 'ARRIVED' ? subject : null,
-          drive.path ? cause ?? causes[result] : null,nextWalk)
+          drive.path ? cause ?? causes[result] : null,nextWalk,releasedBody ? drive.collection : null)
         drive = site = retired = focus = null
         if(releasedBody)closed=false
       }
@@ -1916,28 +1994,11 @@ export function observedSteps (
               seq, 'look') } : null
       }
       if (settled === undefined) {
-        if (retreatDirection !== undefined) {
-          // The protocol permits this only on one correlated :before read.
-          if (typeof request !== 'string' || !request.endsWith(':before') ||
-              !Array.isArray(retreatDirection) || retreatDirection.length !== 2 ||
-              !retreatDirection.every(Number.isFinite) || Math.abs(Math.hypot(...retreatDirection)-1)>1e-8)
-            return null
-          const result = directedStep(snapshot, seq, request, retreatDirection)
-          return result ? projection(result) : null
-        }
         if (site?.directRead && !site.move) {
-          const current = reflexStance(snapshot, seq)
-          // Unsolicited observations between this read and START retain the
-          // identical source only while its full independent proof holds.
-          // A different correlated read (or changed pose/geometry) withdraws
-          // the proposal; nothing reserves or issues this grant yet.
-          if (request === undefined && current && sameBody(site, current) &&
-              currentOrigin(site, current.origin) && reflexClearance(current,site)) {
-            qualify(seq,'CANDIDATE')
-            return projection(site)
-          }
+          if(request===undefined&&reflexScope(site)&&freshReflexProposal(site))return null
           site=null
         }
+        if(site?.directRead&&site.move)return null
         const result = checked(snapshot, seq)
         return result ? projection(result) : null
       }
@@ -1948,6 +2009,7 @@ export function observedSteps (
       // publish a fresh source; never certify motion or co-publish a grant.
       if (site && !site.move && !retired && Number.isSafeInteger(settled) && settled > 0 &&
           settled <= site.source && typeof request === 'string' && request.endsWith(':next') &&
+          (!site.directRead||request===site.directRead.slice(0,-7)+':next'&&settled===site.source) &&
           releasedScope(site,snapshot,released)) {
         site = null
         return null
@@ -1960,11 +2022,13 @@ export function observedSteps (
       // matching destination may continue the same route.
       const destination = destinationId === undefined ? null : old.walk.destination
       if (destinationId !== undefined && destinationId !== destinationKey(destination)) return null
+      if(old.directRead&&!releasedScope(old,snapshot,released))return null
       old.move.nextRead = true
       const wasCurrent = retired === null
       // A confirmed stopped short grant is spent even if no fresh lane is
       // available on this exact read. Do not wedge ordinary later observations.
       if (!destination) site = retired = null
+      if(old.directRead)return null
       const s = stance(snapshot, seq)
       if (!s || !sameBody(old, s) || !movingWithin(old) || !quiet()) {
         if (destination) {
@@ -2017,11 +2081,11 @@ export function observedSteps (
   // witness, never the cached clearance or an independently usable grant.
   // A later native event can withdraw site before the WAL-backed START.
   function captureMove (footing) {
-    if (!site || site.move || !footing || footing.issued ||
+    if (!site || site.directRead || site.move || !footing || footing.issued ||
         footing.source_seq !== site.source || footing.dx !== site.dx || footing.dz !== site.dz ||
         !sameWalk(footing.walk, site.walk)) return null
-    const {source,origin,yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz,aquatic,directRead} = site
-    return Object.freeze({source,origin:origin.offset(0,0,0),yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz,aquatic,...(directRead?{directRead}:{})})
+    const {source,origin,yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz,aquatic} = site
+    return Object.freeze({source,origin:origin.offset(0,0,0),yaw,body,id,uuid,spawn,world,dimension,level,epoch,dx,dz,aquatic})
   }
 
   function captureDirect (footing) {
@@ -2036,20 +2100,19 @@ export function observedSteps (
     if (command.destination !== undefined || !prior || !footing.walk || footing.walk.route_only ||
         prior.source !== footing.source_seq || prior.dx !== footing.dx || prior.dz !== footing.dz ||
         command.control !== footing.walk.control) return {reason:'SITE_WITHDRAWN'}
-    const reflex=prior.directRead===witness.id
-    const s = reflex ? reflexStance(snapshot,last) : stance(snapshot,last)
-    if (!s || s.aquatic || !sameBody(prior,s) || !equal(prior.origin,s.origin) || (!reflex&&!quiet()))
+    const s = stance(snapshot,last)
+    if (!s || s.aquatic || !sameBody(prior,s) || !equal(prior.origin,s.origin) || !quiet())
       return {reason:'DIRECT_STANCE_CHANGED'}
     const direction = directions(s.yaw).find(row=>row.control===command.control)
     if (!direction || direction.dx!==prior.dx || direction.dz!==prior.dz)
       return {reason:'DIRECT_DIRECTION_CHANGED'}
-    const lane = reflex ? reflexClearance(s,direction) : readLane(s.origin,terrain(bot,p=>columns.has(p),true),direction)
-    if (!lane || (!reflex&&!registryClear(bot,{...s,...lane}))) return {reason:'DIRECT_CLEARANCE_CHANGED'}
+    const lane = readLane(s.origin,terrain(bot,p=>columns.has(p),true),direction)
+    if (!lane || !registryClear(bot,{...s,...lane})) return {reason:'DIRECT_CLEARANCE_CHANGED'}
     // Offer lists and old subject approach authority are not movement
     // permissions for this direct command. Preserve only the issued primary
     // projection's identity/metadata for exactly correlated STOP/readback.
     return {grant:{...s,...lane,source:prior.source,dx:direction.dx,dz:direction.dz,
-      ...(reflex?{directRead:witness.id}:{}),walk:{control:footing.walk.control,observed:footing.walk.observed,
+      walk:{control:footing.walk.control,observed:footing.walk.observed,
         ...(footing.walk.destination ? {destination:footing.walk.destination} : {})},
       move:null}}
   }
@@ -2062,15 +2125,28 @@ export function observedSteps (
       const multi = controls.includes(command.control) && typeof command.destination==='string' &&
         command.destination===frontierKey(command.step_seq,command.control)
       if (closed || drive || retired || site?.move || pulse?.active()) return reject("BODY_OR_OWNER_UNAVAILABLE")
+      if(witness?.reflexInput || site?.directRead) {
+        const r=witness?.reflexInput
+        if(!r||!site?.directRead||witness.id!==site.directRead||command.witness!==witness.id||
+            command.action_id!==witness.id.slice(0,-7)+':start'||command.step_seq!==site.source||
+            r.source_seq!==site.source||command.control!==r.control||r.control!==site.walk.control||
+            r.dx!==site.dx||r.dz!==site.dz||command.destination!==undefined||
+            command.pulse_ms!==200||command.state!==true||command.remaining!==1)
+          return reject('WITNESS_MISMATCH')
+        if(!freshReflexProposal(site))return reject('DIRECT_INPUT_EXPIRED')
+        const current=reflexBody(snapshot,last)
+        if(!current||!sameBody(site,current)||reflexUnsafe(site))return reject('DIRECT_INPUT_UNAVAILABLE')
+        site.origin=current.origin
+        site.move={id:witness.id.slice(0,-7),stopped:false}
+        return true
+      }
       if (!witness?.footing || witness.footing.issued || witness.id !== command.witness ||
           !witness.id.endsWith(':before') || command.action_id !== witness.id.slice(0, -7) + ':start' ||
           command.step_seq !== witness.footing.source_seq) return reject("WITNESS_MISMATCH")
       if (command.pulse_ms !== 200 || command.state !== true || !Number.isFinite(command.remaining) ||
           Math.abs(command.remaining - 1) > 1e-8) return reject("DIRECT_COMMAND_MISMATCH")
       let reaffirmed = false
-      if (!site || site.directRead) {
-        if(site && site.source!==command.step_seq)return reject("SITE_SOURCE_CHANGED")
-        if(site && witness.directBefore?.directRead!==site.directRead)return reject("WITNESS_MISMATCH")
+      if (!site) {
         const result = reaffirmDirect(snapshot,witness,command)
         if (!result.grant) return reject(result.reason)
         site = result.grant
@@ -2173,6 +2249,20 @@ export function observedSteps (
   // A certified no-effect refusal must not leave an unissued projection
   // pinned forever. Never retire a different or already-owned physical body.
   function retireUnissued(witness,command) {
+    if(witness?.reflexInput){
+      const r=witness.reflexInput,prior=witness.reflexBefore
+      if(closed||drive||retired||pulse?.active()||site?.move||!prior||
+          command.witness!==witness.id||prior.directRead!==witness.id||
+          command.action_id!==witness.id.slice(0,-7)+':start'||command.step_seq!==r.source_seq||
+          r.source_seq!==prior.source||prior.body!==bot.entity||prior.id!==bot.entity?.id||
+          prior.uuid!==bot.entity?.uuid||bot.entities?.[prior.id]!==bot.entity||
+          prior.world!==bot.world||prior.dimension!==bot.game?.dimension||
+          prior.level!==currentScope()||prior.epoch!==columns.epoch()||
+          !controlsReleased(bot,pulse))return false
+      // A newer unowned observation is not the old writer. Never clear it.
+      if(site?.directRead===witness.id&&site.source===r.source_seq)site=null
+      return true
+    }
     const footing=witness?.footing
     if(closed || drive || retired || pulse?.active() || site?.move ||
         !footing || footing.issued!==false || witness.id!==command.witness ||
@@ -2212,5 +2302,5 @@ export function observedSteps (
     return true
   }
 
-  return { project, admit, close, rearm, noteStop, driveStatus, retireUnissued, captureDirect, captureMove, qualification: () => qualification, admissionFailure: () => admissionFailure, destinationStatus: () => status }
+  return { project, admit, close, rearm, noteStop, noteCollection, driveStatus, retireUnissued, captureDirect, captureMove, captureReflex, reflexInput, reflexRefusal: (seq,request) => directRefusal?.seq===seq&&directRefusal.request===request?directRefusal.reason:null, qualification: () => qualification, admissionFailure: () => admissionFailure, destinationStatus: () => status }
 }

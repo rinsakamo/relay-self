@@ -111,8 +111,8 @@ def test_confirmed_birth_preserves_attack_identity_across_range_and_renewal(tmp_
     asyncio.run(case())
 
 
-@pytest.mark.parametrize("stop_during_wait", [False, True])
-def test_live_body_same_mob_repeat_waits_before_fresh_witness(tmp_path, monkeypatch, stop_during_wait):
+@pytest.mark.parametrize("mode", ["ordinary", "stop", "counter", "counter_stale"])
+def test_live_body_same_mob_repeat_waits_before_fresh_witness(tmp_path, monkeypatch, mode):
     from adapters.mineflayer import v02_live
     from adapters.mineflayer.process_session import MineflayerProcessSession
     from adapters.mineflayer.python_protocol import MineflayerEntityHurt
@@ -125,7 +125,7 @@ def test_live_body_same_mob_repeat_waits_before_fresh_witness(tmp_path, monkeypa
         child = AnimalChild(journal, "hit")
         sent = []
         stop = asyncio.Event()
-        interval = 0.06
+        interval = 10 if mode.startswith("counter") else 0.06
 
         async def attack(key, *, witness, entity_id, seen_since):
             assert entity_id == 7 and seen_since == 1
@@ -157,21 +157,34 @@ def test_live_body_same_mob_repeat_waits_before_fresh_witness(tmp_path, monkeypa
             await until(lambda: body.channel is not None and 7 in body.channel.attack_mobs)
             result = await body.operate("ATTACK", "7:1", Ref("self", "session", "run1", "one"))
             assert (result.outcome, result.reason) == ("SUCCESS", "OBSERVED_HIT")
-            done = asyncio.create_task(
-                body.operate("ATTACK", "7:1", Ref("self", "session", "run2", "two"))
-            )
-            await asyncio.sleep(0)
-            assert len(sent) == 1 and len(records(journal)) == 1 and journal.ready()
-            if stop_during_wait:
-                stop.set()
-            second = await asyncio.wait_for(done, 1)
-            if stop_during_wait:
-                assert second.reason == "STOPPING_BEFORE_START" and len(sent) == 1
-                assert len(records(journal)) == 1
+            ref = Ref("self", "session", "run2", "two")
+            if mode.startswith("counter"):
+                # Actual Native writer + durable readback, not an L1
+                # policy mock. Reflex may issue without waiting out the
+                # preceding ordinary attack's artificial pacing interval.
+                second = await asyncio.wait_for(body.operate_counterattack(
+                    "7:1", ref, lambda: mode == "counter"), 1)
+                if mode == "counter":
+                    assert second.reason == "OBSERVED_HIT" and len(sent) == 2
+                    assert sent[1] - sent[0] < interval
+                    assert len(records(journal)) == 2
+                else:
+                    assert second.reason == "STALE_TARGET" and len(sent) == 1
+                    assert len(records(journal)) == 1
             else:
-                assert second.reason == "OBSERVED_HIT" and len(sent) == 2
-                assert sent[1] - sent[0] >= interval
-                assert len(records(journal)) == 2
+                done = asyncio.create_task(body.operate("ATTACK", "7:1", ref))
+                await asyncio.sleep(0)
+                assert len(sent) == 1 and len(records(journal)) == 1 and journal.ready()
+                if mode == "stop":
+                    stop.set()
+                second = await asyncio.wait_for(done, 1)
+                if mode == "stop":
+                    assert second.reason == "STOPPING_BEFORE_START" and len(sent) == 1
+                    assert len(records(journal)) == 1
+                else:
+                    assert second.reason == "OBSERVED_HIT" and len(sent) == 2
+                    assert sent[1] - sent[0] >= interval
+                    assert len(records(journal)) == 2
             assert journal.ready()
         finally:
             task.cancel()

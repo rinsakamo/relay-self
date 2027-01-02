@@ -84,7 +84,7 @@ class FailedFrontier(FrontierWorld):
 
 @pytest.mark.parametrize(("cause", "confirmed", "blocked"), [
     ("PLAN_NO_PROGRESS", True, False),
-    ("CONTROL_NO_PROGRESS", True, True),
+    ("CONTROL_NO_PROGRESS", True, False),
     ("POSE_UNCONFIRMED", False, False),
 ])
 def test_runtime_reconsiders_only_changed_local_evidence(tmp_path, cause, confirmed, blocked):
@@ -143,7 +143,7 @@ def test_no_progress_cause_is_not_permission_to_arrive():
 @pytest.mark.parametrize("cause,outcome,reason,alternate", [
     ("PLAN_NO_PROGRESS", "FAILED", "DESTINATION_NO_PROGRESS", True),
     ("TERRAIN_UNKNOWN", "UNKNOWN", "DESTINATION_UNCONFIRMED", True),
-    ("CONTROL_NO_PROGRESS", "FAILED", "DESTINATION_NO_PROGRESS", False),
+    ("CONTROL_NO_PROGRESS", "FAILED", "DESTINATION_NO_PROGRESS", True),
     ("FOOT_CLEARANCE", "FAILED", "DESTINATION_BLOCKED", False),
 ])
 def test_runtime_no_new_motive_until_real_need_changes(tmp_path, cause, outcome, reason, alternate):
@@ -269,10 +269,15 @@ def test_stationary_positive_frontier_reopens_once_at_age_band_after_plan_uncert
                        for row in model.prompts[-1].values())
             await until(lambda: session.execution.defers >= 1)
             after = len(model.prompts)
+            # No polling on unchanged accepted observations below the
+            # preference half-life. Another explicit DEFER may mature again.
             for index in range(20):
-                body.observed += 100_000 + index
+                body.observed += 10 + index
                 await session.perception.wait_through(body.update())
             assert len(model.prompts) == after
+            body.observed += 7_501
+            await session.perception.wait_through(body.update())
+            await until(lambda: len(model.prompts) > after)
             assert len(body.operations) == 1
         finally:
             stop.set()

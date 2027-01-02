@@ -1,5 +1,6 @@
 """A same-owner MOVE may yield to a new intention only after the real drain."""
 import asyncio
+import json
 from dataclasses import replace
 from itertools import count
 
@@ -197,8 +198,14 @@ def test_interruption_wakes_one_direct_pulse(tmp_path, monkeypatch):
             await asyncio.wait_for(child.start_seen.wait(), 2)
             assert world.interrupt_move(ref)
             result = await asyncio.wait_for(task, 3)
-            assert result.reason == "OBSERVED_PROGRESS"
+            # Input applied and independently released; interruption need
+            # not establish an ordinary settled MOVE or arrival.
+            assert result.reason == "REFLEX_INPUT_RELEASED"
             assert child.sent == ["start", "stop"] and journal.ready()
+            [(_, state, raw)] = rows(journal.path)
+            proof = json.loads(raw)
+            assert state == "NATIVE_MOVE_SETTLED" and proof["reflex_input_released"] is True
+            assert len(proof["after"]) == 1 and proof["control_release"]["action_id"] == ref.request_id + ":stop"
             assert not world.interrupt_move(ref)
         finally:
             backend.answer.set()

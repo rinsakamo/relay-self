@@ -190,7 +190,8 @@ class FailureReview:
         self._effects: dict[tuple, _EffectTrack] = {}
         self._effect_sequence = -1
 
-    def complete(self, strategy, sequence, run_id, proof, outcome, reason, *, search_stalled=False):
+    def complete(self, strategy, sequence, run_id, proof, outcome, reason, *, search_stalled=False,
+                 physical_failure=None):
         if (
             type(strategy) is not Strategy or strategy.skill != "MOVE"
             or type(sequence) is not int or not 0 <= sequence < 2**53
@@ -208,7 +209,8 @@ class FailureReview:
             proof is True and search_stalled is True and outcome == "SUCCESS"
             and reason == "DESTINATION_ARRIVED" and strategy.recipe[0] == "frontier"
         )
-        physical_failure = proof is True and outcome == "FAILED" and reason in _FAILURES
+        physical_failure = (proof is True and outcome == "FAILED" and reason in _FAILURES
+                            and physical_failure is not False)
         if self._scope is None:
             if not (physical_failure or unproductive):
                 return None

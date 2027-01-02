@@ -51,12 +51,14 @@ class ShieldChild(ScriptedChild):
         if not isinstance(item, MineflayerObservation):
             return item
         fields = dict(defense_supported=True, defense_available=self.mode != "unequipped",
-                      defense_active=self.mode == "already-active")
+                      defense_active=None if self.mode.startswith("unknown-idle") else self.mode == "already-active")
         if item.request_id and item.request_id.endswith(":effect_release:brace_item"):
             if self.mode not in {"missing-release", "ack-only", "still-active"}:
                 fields["effect_release"] = MineflayerEffectRelease(
                     self.command, item.snapshot.actor)
-            fields["defense_used"] = self.mode == "observed"
+            fields["defense_used"] = True if self.mode in {"observed", "unknown-idle-observed"} else None
+            if fields["defense_used"]:
+                fields["defense_active"] = False
             if self.mode == "still-active":
                 fields["defense_active"] = True
         return replace(item, snapshot=replace(item.snapshot, **fields))
@@ -76,7 +78,7 @@ class ShieldChild(ScriptedChild):
         ))
 
 
-@pytest.mark.parametrize("mode", ["observed", "unknown-effect", "missing-release", "ack-only",
+@pytest.mark.parametrize("mode", ["observed", "unknown-effect", "unknown-idle-observed", "unknown-idle", "missing-release", "ack-only",
                                   "still-active", "unequipped", "already-active", "unissued", "stop"])
 def test_brace_writer_uses_independent_release_and_effect(tmp_path, mode):
     async def case():
@@ -115,7 +117,7 @@ def test_brace_writer_uses_independent_release_and_effect(tmp_path, mode):
             else:
                 receipt = await asyncio.wait_for(action, 2)
                 assert journal.ready() and len(child.sent) == 1
-                if mode == "observed":
+                if mode in {"observed", "unknown-idle-observed"}:
                     assert receipt.outcome == "SUCCESS" and receipt.reason == "OBSERVED_DEFENSE"
                     assert json.loads(records(journal)[0][3])["facts"]["shield_activated"] is True
                 else:

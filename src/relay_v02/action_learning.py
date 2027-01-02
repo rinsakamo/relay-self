@@ -232,7 +232,12 @@ class OutcomeWitness:
 
 
 def observed_outcome(probe, result, ref, current_scope):
-    """The actual Action terminal is its own predicate, not another Skill's result."""
+    """The actual Action terminal is its own predicate, not another Skill's result.
+
+    A failed MOVE can refute a prediction of *this execution's arrival*.
+    Its separate movement assessment can still be a bounded search, not
+    proof of physical impossibility; the historical outcome stays unchanged.
+    """
     if (probe.predicate != "ACTION_OBSERVED_OUTCOME"
             or result.ref != ref or not result.terminal_observed or current_scope != probe.scope):
         return None

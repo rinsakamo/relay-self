@@ -9,12 +9,13 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .aituber import AituberStartup
 from .area_exploration import validate_idle_seconds
 from .backup import restore_bundle
 from .budget import BudgetTargets
 from .console_settings import console_endpoint, session_store
 from .control import endpoint, runtime_window, summary_event
-from .llama_backend import LlamaBackend
+from .llama_backend import BUILD, SWA_FIXED_BUILD, LlamaBackend
 from .llama_profile import llama_profile_preparation
 from .minecraft_dev import DevStartup, ObservationStartup, configured_world
 from .plugins import (
@@ -28,6 +29,7 @@ from .plugins import (
 from .runtime import start
 from .state import nonempty, require
 from .storage import create, exclusive, import_external_knowledge, prepare_world_classification
+from .studio_runner import StudioStartup, studio_session, validate_studio_lan
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,9 @@ def config(path, creating, *, launch_options=None, return_binding=None):
             "llama_cpp",
             "minecraft_observe",
             "minecraft_dev",
+            "aituber_private",
+            "studio_private",
+            "activity_world",
             "soul",
             "initial_self",
             "save_seconds",
@@ -108,6 +113,7 @@ def config(path, creating, *, launch_options=None, return_binding=None):
         validate_idle_seconds(value)
         if launch_options is not None:
             launch_options["idle_explore_seconds"] = value
+    lan = None
     if "console" in data:
         lan = console_endpoint(data["console"], path.resolve().parent)
         if launch_options is not None:
@@ -126,7 +132,32 @@ def config(path, creating, *, launch_options=None, return_binding=None):
     require(nonempty(data.get("directory")), "directory required")
     backend_type = data.get("backend", "mock")
     require(backend_type in ("mock", "llama_cpp"), "unsupported Backend")
-    world = configured_world(data, backend_type, return_binding=return_binding)
+    if data.get("world") == "studio_private":
+        require(return_binding is None and "studio_private" in data
+                and ("console" not in data or lan is not None)
+                and not (data.keys() & {"aituber_private", "restart"}),
+                "closed Studio requires its own loopback configuration")
+        activity = None
+        if "activity_world" in data:
+            require(data["activity_world"] in {"mock_survival", "minecraft_dev", "minecraft_observe"},
+                    "unsupported Studio activity World")
+            activity = configured_world(
+                {"world": data["activity_world"], **{k:v for k,v in data.items()
+                  if k in {"minecraft_dev", "minecraft_observe", "llama_cpp"}}}, backend_type)
+        else:
+            require(not data.keys() & {"minecraft_dev", "minecraft_observe", "idle_explore_seconds"},
+                    "Studio physical operation requires explicit activity_world")
+        world = StudioStartup.from_config(data["studio_private"], activity=activity)
+    elif data.get("world") == "aituber_private":
+        require("activity_world" not in data, "activity_world requires Studio")
+        require(return_binding is None and "aituber_private" in data
+                and not (data.keys() & {"minecraft_dev", "minecraft_observe", "console", "studio_private"}),
+                "private presentation requires its own local configuration")
+        world = AituberStartup.from_config(data["aituber_private"])
+    else:
+        require(not (data.keys() & {"aituber_private", "studio_private", "activity_world"}),
+                "private presentation settings require matching world")
+        world = configured_world(data, backend_type, return_binding=return_binding)
     profile_preparation = budget_targets = None
     if backend_type == "llama_cpp":
         settings = data.get("llama_cpp")
@@ -134,10 +165,20 @@ def config(path, creating, *, launch_options=None, return_binding=None):
             isinstance(settings, dict)
             and {"endpoint", "model"}
             <= settings.keys()
-            <= {"endpoint", "model", "profile", "budget"},
+            <= {"endpoint", "model", "profile", "budget", "engine_build", "expected_build", "cache_prompt"},
             "llama_cpp requires endpoint and model settings",
         )
-        backend = LlamaBackend(settings["endpoint"], settings["model"])
+        require(not {"engine_build", "expected_build"} <= settings.keys(),
+                "set only llama_cpp.engine_build (expected_build is a legacy alias)")
+        engine_build = settings.get("engine_build", settings.get("expected_build", BUILD))
+        cache_prompt = settings.get("cache_prompt", False)
+        # Keep the legacy adapter call contract exactly; only the explicit
+        # new profile supplies additional engine settings.
+        engine = ({} if engine_build == BUILD and cache_prompt is False else
+                  dict(engine_build=engine_build, cache_prompt=cache_prompt))
+        backend = LlamaBackend(settings["endpoint"], settings["model"], **engine)
+        if engine_build == SWA_FIXED_BUILD:
+            require("profile" in settings, "fixed SWA engine requires its measured profile")
         if "budget" in settings:
             targets = settings["budget"]
             require("profile" in settings, "llama_cpp.budget requires llama_cpp.profile")
@@ -160,10 +201,14 @@ def config(path, creating, *, launch_options=None, return_binding=None):
                 (path.parent / profile["directory"]).resolve(),
                 profile["rig"],
                 force=profile.get("force", False),
+                **engine,
             )
     else:
         require("llama_cpp" not in data, "llama_cpp settings require the llama_cpp Backend")
         backend = MockBackend()
+    if isinstance(world, (AituberStartup, StudioStartup)) and backend_type == "llama_cpp":
+        require(profile_preparation is not None and budget_targets is not None,
+                "private presentation requires explicitly budgeted llama_cpp")
     if creating or "soul" in data:
         require(nonempty(data.get("soul")), "soul text required")
     texts = data.get("initial_self", [])
@@ -245,6 +290,7 @@ async def launch(
     budget_targets=None,
     restart_policy=RestartPolicy(),
     arm_isolated_dev=False,
+    arm_private_aituber=False,
     dev_prompts=False,
     mock_fixture=False,
     idle_explore_seconds=None,
@@ -261,6 +307,12 @@ async def launch(
                 and profile_preparation is not None and budget_targets is not None,
                 "outbound Minecraft requires the budgeted Backend",
             )
+    private_presentation = isinstance(world, AituberStartup)
+    require(arm_private_aituber == private_presentation,
+            "private presentation requires explicit local start")
+    if private_presentation and isinstance(backend, LlamaBackend):
+        require(profile_preparation is not None and budget_targets is not None,
+                "private presentation requires explicitly budgeted llama_cpp")
     backend = MockBackend() if backend is None else backend
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -310,7 +362,7 @@ async def launch(
             return dict(status="REJECTED")
         if stop.is_set():
             return dict(status="BUSY")
-        if op == "restart" and isinstance(world, DevStartup):
+        if op == "restart" and isinstance(world, (DevStartup, AituberStartup)):
             return dict(status="REJECTED", reason="LOCAL_DEV_START_REQUIRED")
         if op == "restart" and session_id is None:
             return dict(status="REJECTED", reason="NOT_RUNNING")
@@ -322,7 +374,8 @@ async def launch(
     with exclusive(root):
         async with endpoint(root / "launcher.sock", manage):
             while True:
-                body = world.body(root) if isinstance(world, DevStartup) else _new_world(world)
+                body = (world.body(root) if isinstance(world, DevStartup) else
+                        world.body() if private_presentation else _new_world(world))
                 try:
                     await start(
                         root,
@@ -331,7 +384,7 @@ async def launch(
                         stop,
                         on_active,
                         interval=interval,
-                        timeout=60 if profile_preparation else 10,
+                        timeout=120 if private_presentation else (60 if profile_preparation else 10),
                         profile_preparation=profile_preparation,
                         budget_targets=budget_targets,
                         backup_options=backup_options,
@@ -340,7 +393,7 @@ async def launch(
                         idle_explore_seconds=idle_explore_seconds,
                     )
                 except (ConnectionError, ExceptionGroup) as exc:
-                    if stop.is_set() or isinstance(world, DevStartup):
+                    if stop.is_set() or isinstance(world, (DevStartup, AituberStartup)):
                         raise  # One explicitly armed DEV launch never reconnects or retries.
                     if (
                         active_since is not None
@@ -375,7 +428,7 @@ def main():
         "command",
         choices=(
             "create", "start", "restore", "console", "console-password", "console-revoke-all",
-            "prepare-world-classification", "knowledge-import",
+            "prepare-world-classification", "knowledge-import", "studio",
         ),
         default="start",
         nargs="?",
@@ -386,7 +439,9 @@ def main():
     restore_modes.add_argument("--resume-restore", action="store_true")
     restore_modes.add_argument("--rollback-restore", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--studio-lan-port", type=int)
     parser.add_argument("--arm-isolated-dev", action="store_true")
+    parser.add_argument("--arm-private-aituber", action="store_true")
     parser.add_argument("--local-console-http", action="store_true")
     parser.add_argument("--paper-directory", type=Path)
     parser.add_argument("--dev-prompts", action="store_true")
@@ -399,12 +454,16 @@ def main():
         has_restore = bool(args.backup_from or args.resume_restore or args.rollback_restore)
         require(has_restore == (args.command == "restore"), "restore requires an explicit mode")
         require(
-            not args.arm_isolated_dev or args.command == "start",
-            "only start can arm a Minecraft DEV session",
+            not args.arm_isolated_dev or args.command in ("start", "studio"),
+            "only start/studio can arm a Minecraft DEV session",
         )
+        require(args.studio_lan_port is None or args.command == "studio",
+                "--studio-lan-port is only for studio")
+        require(not args.arm_private_aituber or args.command in ("start", "studio"),
+                "only start/studio can arm a private presentation session")
         require(not args.dev_prompts or args.command == "start", "only start can enable DEV prompts")
         require(not args.local_console_http or args.command in (
-            "console", "console-password", "console-revoke-all",
+            "console", "console-password", "console-revoke-all", "studio",
         ), "only Console can use authenticated local HTTP")
         require(
             args.paper_directory is None or args.command == "console" and args.local_console_http,
@@ -445,6 +504,16 @@ def main():
         )
         lan = launch_options.pop("lan", None)
         dev = isinstance(world, DevStartup)
+        private_presentation = isinstance(world, AituberStartup)
+        studio = isinstance(world, StudioStartup)
+        require(studio == (args.command == "studio"),
+                "studio_private requires the explicit studio command and separate Self creation")
+        if studio:
+            require(args.arm_isolated_dev == isinstance(world.activity, DevStartup),
+                    "Studio minecraft_dev requires --arm-isolated-dev")
+            require(args.arm_private_aituber and args.local_console_http,
+                    "closed Studio requires --arm-private-aituber and --local-console-http")
+            validate_studio_lan(args.port, world, lan, args.studio_lan_port)
         if args.dev_prompts:
             require(lan is None and type(backend) is LlamaBackend, "local llama_cpp DEV only")
             launch_options["dev_prompts"] = True
@@ -452,6 +521,10 @@ def main():
             launch_options["mock_fixture"] = True
         if args.command == "start":
             require(args.arm_isolated_dev == dev, "minecraft_dev requires --arm-isolated-dev")
+            require(args.arm_private_aituber == private_presentation,
+                    "aituber_private requires --arm-private-aituber")
+        require(not (private_presentation and creating),
+                "create the Self separately, then issue its exact disclosure grant")
         if creating:
             if isinstance(world, ObservationStartup):
                 created_id = create(root, soul, texts, world="minecraft")
@@ -467,11 +540,18 @@ def main():
         elif args.command == "restore":
             generation = restore_bundle(root, args.backup_from, rollback=args.rollback_restore)
             print(json.dumps(dict(status="RESTORED", generation=generation)))
+        elif args.command == "studio":
+            asyncio.run(studio_session(
+                root, args.config.resolve(), args.port, world, backend, interval=interval,
+                backup_options=backup_options, profile_preparation=profile, budget_targets=targets,
+                on_active=active, idle_explore_seconds=launch_options.get("idle_explore_seconds"),
+                **({"lan": lan, "lan_port": args.studio_lan_port} if lan is not None else {}),
+            ))
         elif args.command == "console":
             from .console import serve_console
 
             require(1 <= args.port <= 65535, "invalid port")
-            console_options = {"local_start_only": True} if dev else {}
+            console_options = {"local_start_only": True} if dev or private_presentation else {}
             if args.local_console_http:
                 console_options["local_http"] = True
             if args.paper_directory is not None:
@@ -500,6 +580,7 @@ def main():
                     profile_preparation=profile,
                     **launch_options,
                     **({"arm_isolated_dev": True} if dev else {}),
+                    **({"arm_private_aituber": True} if private_presentation else {}),
                     **({"budget_targets": targets} if targets is not None else {}),
                 )
             )

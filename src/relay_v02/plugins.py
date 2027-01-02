@@ -15,8 +15,9 @@ from .menu import MENU_OPERATIONS, MENU_REASONS
 from .perception import Frame, State
 from .release import DROP_REASON, corroborates_drop
 from .sleep import witnessed_sleep
+from .survival import REFLEX_OXYGEN_LIMIT
 from .think import ReplyInput
-from .walk import ApproachArrival
+from .walk import ApproachArrival, ItemCollection, ReflexInput
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,16 @@ class Receipt:
     ref: Ref
     sequence: int | None
     reason: str
+
+
+@dataclass(frozen=True)
+class ReflexMoveReceipt(Receipt):
+    """Correlated START and independently released input, not arrival."""
+    native_session: str
+    before_sequence: int
+    start_sequence: int
+    stop_sequence: int
+    reflex_input: ReflexInput
 
 
 @dataclass(frozen=True)
@@ -65,6 +76,7 @@ class DestinationMoveReceipt(Receipt):
 @dataclass(frozen=True)
 class TrackedMoveReceipt(DestinationMoveReceipt):
     arrival: ApproachArrival | None = None
+    collection: ItemCollection | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -160,7 +172,9 @@ class ObservedReceipt(Receipt):
                     and after is not None and len(after) == 2 and after[1] is True)
         if self.operation == "SWIM":
             return (before is not None and after is not None and after[0] == 0 and (
-                self.target == "surface" and before[0] == before[1] == before[3] == 1
+                self.target == "surface" and before[0] == before[1] == 1 and (
+                    before[3] == 1 or len(before) == 5 and type(before[4]) in (int, float)
+                    and 0 <= before[4] <= REFLEX_OXYGEN_LIMIT)
                 or self.target == "shore" and before[0] == 0 and before[1] == 1 and before[3] == 2
                 and after[1] == 0 and after[2] == 1))
         if self.operation in MENU_OPERATIONS:
@@ -222,6 +236,37 @@ class ChatReceipt:
     ref: Ref
     binding: SpeechBinding
     status: str  # SENT, REJECTED (not sent), or UNKNOWN
+
+
+@dataclass(frozen=True)
+class ChatPlaybackPolicy:
+    """Optional Body contract: complete actual presentation, not dispatch."""
+
+    timeout_seconds: float
+
+    def __post_init__(self):
+        if (type(self.timeout_seconds) not in (int, float)
+                or not 2 <= self.timeout_seconds <= 180):
+            raise ValueError("invalid playback timeout")
+
+
+@dataclass(frozen=True)
+class PresentationReceipt(ChatReceipt):
+    """Typed presentation outcome; renderer lifecycle is not acoustic proof."""
+
+    completed_segments: int
+    rendered: bool
+    playback_confirmed: bool = False
+    expression_reported: bool | None = None
+
+    def __post_init__(self):
+        if ((self.expression_reported is not None and type(self.expression_reported) is not bool)
+                or (self.expression_reported is True and not self.rendered)
+                or type(self.playback_confirmed) is not bool
+                or self.status != ("SENT" if self.playback_confirmed else "UNKNOWN")
+                or type(self.completed_segments) is not int
+                or not 1 <= self.completed_segments <= 512 or type(self.rendered) is not bool):
+            raise ValueError("invalid presentation receipt")
 
 
 class PreparationOutage(ConnectionError):
@@ -306,6 +351,17 @@ class MockBackend:
     async def reply(self, request):
         if not self.connected:
             raise ConnectionError("Backend disconnected")
+        if request.shared_context:
+            if request.binding.talk is not None:
+                return json.dumps({"next": "END",
+                                   "say": {"kind": "OPEN", "refs": [], "speech": "聞いてるよ。",
+                                           **({"expression": None} if request.chat_expressions else {})},
+                                   **({"claim": None} if request.dialogue_claim_enabled else {})})
+            return json.dumps({"result": {"purpose": "SOCIAL", "basis": "NONE",
+                                          "language": "ja", "refs": [], "speech": "聞いてるよ。",
+                                          **({"expression": None} if request.chat_expressions else {})},
+                               "understanding_delta": None,
+                               **({"dialogue_claim": None} if request.dialogue_claim_enabled else {})})
         return json.dumps({"result": {"reply": "聞いてるよ。"}, "understanding_delta": None})
 
     async def select(self, prompt, identifiers):

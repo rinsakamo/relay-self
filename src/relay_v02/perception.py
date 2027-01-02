@@ -4,12 +4,13 @@ import asyncio
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import count
 
 from .agro import AgroView
-from .chat import Speech
+from .chat import SpeakingOpportunity, Speech
 from .creation import placement_product
+from .display_names import DisplayName, valid_display_names
 from .equipment import EquipmentView
 from .home_knowledge import CurrentHome
 from .look import LookView, valid_look_view
@@ -45,7 +46,10 @@ from .route_construction import (
 from .state import nonempty, require
 from .walk import (
     ApproachArrival,
+    ItemCollection,
     MoveIntentDirection,
+    ReflexInput,
+    ScopedItemCollection,
     WalkView,
     subject_target,
     valid_approaches,
@@ -200,6 +204,8 @@ class Frame:
     adjacent_direction: tuple[int, int] | None = None  # Existing verified front step.
     gather_offers: tuple[tuple[str, str], ...] = ()
     gather_proofs: tuple[str, ...] = ()
+    dig_grants: tuple[tuple[str, tuple[int, int, float]], ...] = field(default=(), kw_only=True)
+    dig_denials: tuple[str, ...] = field(default=(), kw_only=True)
     equipment: EquipmentView | None = None
     # Bounded current native registry fact, not encounter, relationship or speech.
     observed_player_presence: bool | None = None
@@ -207,6 +213,8 @@ class Frame:
     look_focus: LookView | None = None
     walk: WalkView | None = None  # Current short MOVE opportunity, not a floor object.
     tracked_arrival: tuple[str, ApproachArrival] | None = None
+    tracked_collection: tuple[str, ItemCollection] | None = field(default=None, kw_only=True)
+    item_collection: ScopedItemCollection | None = field(default=None, kw_only=True)
     # Linked settled Native pose; never a candidate, grant, or new direction.
     frontier_arrival: tuple[str, tuple[float, float, float]] | None = None
     # Body-qualified observed targets; no ecological claims or assumed drops.
@@ -244,6 +252,13 @@ class Frame:
     defense_available: bool | None = None
     # Independent linked post-operation defense observation only.
     defense_used: bool | None = None
+    reflex_input: ReflexInput | None = field(default=None, kw_only=True)
+    speaking_opportunity: SpeakingOpportunity | None = None
+    display_names: tuple[DisplayName, ...] = ()
+    # Optional independent presentation channel. Never renumber Native frames
+    # or use a channel sequence as bodily effect evidence.
+    interface_route: str | None = field(default=None, kw_only=True)
+    interface_generation: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -326,7 +341,13 @@ def _valid_attack_ref(target, sequence):
 
 
 class Perception:
-    def __init__(self, self_id, session_id):
+    def __init__(self, self_id, session_id, *, interface_route=None):
+        self.interface_route = interface_route
+        self.interface_generation = None
+        self.interface_sequence = -1
+        self._interface_speech_sequence = -1
+        self._interface = {}
+        self._interface_receivers = {}
         self.self_id = self_id
         self.session_id = session_id
         self.sequence = -1
@@ -355,8 +376,80 @@ class Perception:
         self._frame_receivers[token] = receiver
         return lambda: self._frame_receivers.pop(token, None)
 
+    def subscribe_interface(self, receiver):
+        token = next(self._ids)
+        self._interface_receivers[token] = receiver
+        return lambda: self._interface_receivers.pop(token, None)
+
     def get(self, kind, subject="self"):
-        return self._cache.get((kind, subject), Observation(State(kind, None, subject), None))
+        cache = self._interface if self.interface_route is not None and kind == "InterfaceReady" else self._cache
+        return cache.get((kind, subject), Observation(State(kind, None, subject), None))
+
+    @property
+    def interface_ready(self):
+        return self.get("InterfaceReady").state.value == 1
+
+    @property
+    def cognitive_available(self):
+        return self.body_available or self.interface_route is not None and self.interface_ready
+
+    def presentation_current(self, epoch):
+        if self.interface_route is not None:
+            return self.interface_ready
+        return self.body_epoch == epoch and self.body_available and self.confirmed("InterfaceReady")
+
+    def _receive_interface(self, frame):
+        # Only the independently configured presentation lane can carry these
+        # data. A combined snapshot cannot fabricate a physical fact or grant.
+        require(self.interface_route is not None and frame.interface_route == self.interface_route
+                and type(frame.interface_generation) is str and bool(re.fullmatch(r"[a-f0-9]{32}", frame.interface_generation)),
+                "unbound presentation scope")
+        require(type(frame.sequence) is int and frame.sequence >= 0
+                and type(frame.observed_at) is int and frame.observed_at >= 0
+                and type(frame.percepts) is tuple
+                and (frame.percepts in ((), (State("InterfaceReady", 1),), (State("InterfaceReady", 0),)))
+                and all(type(row) is State and type(row.value) is int for row in frame.percepts)
+                and type(frame.speech) is tuple
+                and all(type(row) is Speech and row.route == self.interface_route
+                        and row.sequence <= frame.sequence for row in frame.speech)
+                and (frame.speaking_opportunity is None or (
+                    type(frame.speaking_opportunity) is SpeakingOpportunity
+                    and frame.speaking_opportunity.route == self.interface_route
+                    and frame.speaking_opportunity.sequence == frame.sequence))
+                and sum(bool(row) for row in (frame.percepts, frame.speech, frame.speaking_opportunity)) == 1
+                and replace(frame, interface_route=None, interface_generation=None) == Frame(
+                    frame.self_id, frame.session_id, frame.sequence, frame.observed_at,
+                    frame.percepts, speech=frame.speech, speaking_opportunity=frame.speaking_opportunity),
+                "invalid presentation observation")
+        if self.interface_generation is None:
+            if frame.percepts != (State("InterfaceReady", 1),):
+                return False  # A channel must acquire its initial authority first.
+            self.interface_generation = frame.interface_generation
+        if (frame.interface_generation != self.interface_generation
+                or frame.sequence <= self.interface_sequence):
+            return False
+        if not self.interface_ready and not frame.percepts:
+            return False
+        sequence = self._interface_speech_sequence
+        fresh = []
+        for row in frame.speech:
+            if row.sequence > sequence:
+                fresh.append(row)
+                sequence = row.sequence
+        self._interface_speech_sequence = sequence
+        self.interface_sequence = frame.sequence
+        if frame.percepts:
+            state, = frame.percepts
+            old = self.get("InterfaceReady")
+            self._interface[(state.type, state.subject)] = observation = Observation(state, frame)
+            if old.state != state:
+                for types, receiver in tuple(self._subscriptions.values()):
+                    if state.type in types:
+                        receiver(observation)
+        frame = replace(frame, speech=tuple(fresh))
+        for receiver in tuple(self._interface_receivers.values()):
+            receiver(frame)
+        return True
 
     def confirmed(self, kind):
         # Mocks without a readiness contract are unchanged. LiveBody emits each
@@ -376,6 +469,8 @@ class Perception:
     def receive(self, frame: Frame):
         if (frame.self_id, frame.session_id) != (self.self_id, self.session_id):
             return False
+        if frame.interface_route is not None or frame.interface_generation is not None:
+            return self._receive_interface(frame)
         require(type(frame.sequence) is int and frame.sequence >= 0, "invalid sequence")
         if frame.sequence <= self.sequence:
             return False
@@ -385,8 +480,30 @@ class Perception:
             and isinstance(frame.percepts, tuple)
             and isinstance(frame.speech, tuple)
             and all(isinstance(item, Speech) for item in frame.speech)
+            and (frame.speaking_opportunity is None or (
+                type(frame.speaking_opportunity) is SpeakingOpportunity
+                and frame.speaking_opportunity.sequence == frame.sequence
+                and not frame.speech and not frame.percepts and frame.body_change is None
+                and frame.damage is None and frame.native_probe is None
+            ))
         )
+        require(valid_display_names(frame.display_names) and (not frame.display_names or (
+            frame.percepts and not frame.speech and frame.damage is None and frame.body_change != "DIED"
+            and (self.body_available or frame.body_change == "RESTORED"))),
+            "invalid scoped display names")
         require(_valid_nearby_subjects(frame, self.body_since), "invalid scoped nearby subjects")
+        require(frame.reflex_input is None or (
+            type(frame.reflex_input) is ReflexInput and frame.reflex_input.valid()
+            and frame.reflex_input.source_seq == frame.sequence
+            and frame.percepts and not frame.speech and frame.damage is None
+            and frame.attack_cue is None and frame.body_change is None
+            and frame.subject_scope is not None and frame.subject_origin is not None
+            and frame.walk is None and frame.adjacent_direction is None
+            and not any(row.type == "StepTarget" and row.value is not None for row in frame.percepts)
+            and not any(row.type == "StepOpen" and row.value == 1 for row in frame.percepts)
+            and type(frame.native_probe) is str
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}:before", frame.native_probe)),
+            "invalid scoped Reflex input")
         require(all(value is None or type(value) is bool
                     for value in (frame.defense_available, frame.defense_used))
                 and (frame.defense_available is None or (
@@ -535,6 +652,19 @@ class Perception:
                 and len({row[0] for row in frame.gather_kinds}) == len(offers)
                 and {row[0] for row in frame.gather_kinds} == {row[1] for row in offers}
             ))
+            and type(frame.dig_grants) is tuple
+            and len(frame.dig_grants) <= MAX_TERRAIN_DIGS + 3
+            and all(type(row) is tuple and len(row) == 2 and _valid_gather_ref(row[0], "DIG")
+                    and ("DIG", row[0]) in offers
+                    and type(row[1]) is tuple and len(row[1]) == 3
+                    and type(row[1][0]) is int and 0 <= row[1][0] < 2**53
+                    and type(row[1][1]) is int and -1 <= row[1][1] < 2**53
+                    and type(row[1][2]) in (int, float) and 0 <= row[1][2] <= 6000
+                    for row in frame.dig_grants)
+            and len(dict(frame.dig_grants)) == len(frame.dig_grants)
+            and type(frame.dig_denials) is tuple and len(frame.dig_denials) <= MAX_TERRAIN_DIGS + 3
+            and all(_valid_gather_ref(ref, "DIG") and ("DIG", ref) not in offers for ref in frame.dig_denials)
+            and len(set(frame.dig_denials)) == len(frame.dig_denials)
             and type(proofs) is tuple and len(proofs) <= LIMITS["NearbyCount"] + 1
             and all(_valid_gather_ref(item) for item in proofs)
             and len(set(proofs)) == len(proofs)
@@ -621,6 +751,18 @@ class Perception:
                 and frame.native_probe is not None and frame.native_probe.endswith(":next"),
                 "invalid tracked MOVE arrival",
             )
+        if frame.tracked_collection is not None:
+            proof = frame.tracked_collection
+            require(
+                type(proof) is tuple and len(proof) == 2
+                and type(proof[1]) is ItemCollection and proof[1].valid(frame.sequence)
+                and subject_target(proof[0]) == proof[1].subject
+                and proof[1].born_seq >= max(1, self.body_since)
+                and not frame.speech and frame.damage is None and frame.body_change is None
+                and frame.native_probe is not None and frame.native_probe.endswith(":next")
+                and frame.frontier_arrival is None and frame.walk is None,
+                "invalid tracked item collection",
+            )
         if frame.frontier_arrival is not None:
             proof = frame.frontier_arrival
             require(
@@ -646,6 +788,20 @@ class Perception:
             )
         if not self.body_available and frame.body_change is None:
             return False  # No life, target or message can leak across the resync gap.
+        if frame.item_collection is not None:
+            fact = frame.item_collection
+            body = self.body_frame
+            scope = (body.observed_objects.scope if body is not None and body.observed_objects is not None
+                     else body.look_focus.scope if body is not None and body.look_focus is not None else None)
+            require(
+                type(fact) is ScopedItemCollection and fact.valid(frame.sequence)
+                and max(1, self.body_since) <= fact.body_spawn <= self.body_sequence
+                and (self.body_since < 1 or fact.body_spawn == self.body_since)
+                and scope == (fact.level, fact.epoch)
+                and replace(frame, item_collection=None) == Frame(
+                    frame.self_id, frame.session_id, frame.sequence, frame.observed_at, ()),
+                "invalid passive item collection",
+            )
         cue = frame.attack_cue
         if cue is not None:
             require(

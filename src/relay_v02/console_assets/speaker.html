@@ -1,0 +1,13 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="relay-renderer-origin" content="__RELAY_RENDERER_ORIGIN__">
+<title>Relay · Private Speaker</title>
+<link rel="stylesheet" href="/assets/speaker.css">
+<script type="module" src="/assets/speaker.mjs"></script>
+</head><body>
+<header><h1>Private Speaker</h1><span>非公開 · ローカル描画</span><a href="/studio/stage">Stageへ</a></header>
+<p id="status" role="status">レンダラーを開いてから連携を開始してください。</p>
+<div><button id="open">レンダラーを開く</button><button id="arm" disabled>発話連携を開始</button><button id="stop" disabled>停止</button></div>
+<iframe id="renderer" title="Private speech renderer" sandbox="allow-scripts allow-same-origin" allow="autoplay" referrerpolicy="no-referrer" hidden></iframe>
+<p>新しい配信済み発話だけを渡します。過去の字幕を読み上げません。実音声・出力装置の成功はこの画面では保証しません。</p>
+</body></html>

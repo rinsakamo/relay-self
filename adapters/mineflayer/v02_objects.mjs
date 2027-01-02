@@ -26,6 +26,14 @@ export function droppedObjects (bot, serverIncarnation) {
   }
 
   return {
+    // Passive pickup uses the same server-applied metadata and incarnation
+    // as normal object observations, even if the drop has not been offered.
+    currentItem(entity) {
+      const incarnation=birth(entity), known=metadata.get(entity)
+      if (!incarnation || known?.incarnation!==incarnation || known.value===null ||
+          entity.metadata?.[known.slot]!==known.value) return null
+      return itemKind(entity)
+    },
     // The broad itemDrop event accepts unrelated item_stack slots. Bind the
     // exact item slot that the entity plugin has just applied, to this raw birth.
     appliedMetadata (packet) {
@@ -80,7 +88,8 @@ export function enrichObservedObjects(snapshot, items, seq, level, epoch, sight 
   const walls = sight?.adjacentWalls ?? []
   if (level && (blocks.length || walls.length || drops.length)) {
     snapshot.observed_objects = {level, epoch, blocks, drops,
-      ...(walls.length ? {adjacent_walls:walls} : {})}
+      ...(walls.length ? {adjacent_walls:walls} : {}),
+      ...(sight?.digGrants !== undefined ? {dig_grants:sight.digGrants, dig_denials:sight.digDenials ?? []} : {})}
   }
   return snapshot
 }

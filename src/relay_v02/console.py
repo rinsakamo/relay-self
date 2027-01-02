@@ -16,8 +16,18 @@ from .console_auth import ConsoleSessions, SessionStateError
 from .console_chat import FEED_KEY, OracleLine, PaperChat
 from .console_login import LOGIN, LOGOUT, ConsoleLogin
 from .console_settings import LanEndpoint, require_home_bind, session_store
+from .console_studio import (
+    STUDIO_PHONE_ASSETS,
+    STUDIO_READ_ROUTES,
+    STUDIO_ROUTES,
+    STUDIO_SPEAKER,
+    STUDIO_STAGE,
+    install_studio,
+    phone_route,
+)
 from .control import INSPECTIONS, ask, decode_request, inspection_options
 from .paper_world import PaperWorld, _AuthorizationRequired
+from .studio_presentation import PresentationView
 
 ASSETS = Path(__file__).with_name("console_assets")
 WORLD_STATUS = "/api/paper/status"
@@ -42,8 +52,23 @@ def _shutdown_confirmation(body):
 def app_for(
     root, config, port, *, auth: ConsoleLogin | None = None, lan: LanEndpoint | None = None,
     local_start_only=False, paper_chat: PaperChat | None = None,
-    paper_world: PaperWorld | None = None, local_http=False,
+    paper_world: PaperWorld | None = None, local_http=False, studio_world=None, studio_stop=None,
+    studio_presentation: PresentationView | None = None, studio_phone=False, studio_phone_audio=None,
 ):
+    if type(studio_phone) is not bool:
+        raise ValueError("invalid Studio phone option")
+    if studio_phone_audio is not None:
+        from .studio_audio import PhoneAudioBridge
+        if not studio_phone or type(studio_phone_audio) is not PhoneAudioBridge:
+            raise ValueError("Studio audio requires the exact private phone view")
+    if studio_phone:
+        if (studio_world is None or type(lan) is not LanEndpoint or local_http
+                or type(auth) is not ConsoleLogin or not auth.secure_cookie
+                or not local_start_only or studio_presentation is not None
+                or paper_chat is not None or paper_world is not None
+                or type(port) is not int or not 1024 <= port <= 65535):
+            raise ValueError("Studio phone view requires explicit authenticated private LAN HTTPS")
+        require_home_bind(lan.address)
     if auth is not None and not isinstance(auth, ConsoleLogin):
         raise ValueError("invalid Console authentication configuration")
     if local_http and (type(auth) is not ConsoleLogin or lan is not None):
@@ -71,6 +96,18 @@ def app_for(
         type(paper_world) is not PaperWorld or type(auth) is not ConsoleLogin or lan is not None
     ):
         raise ValueError("Paper management requires a local authenticated Console")
+    if studio_world is not None:
+        from .studio_body import StudioWorld
+        from .talk_studio import TalkStudioWorld
+        if (type(studio_world) not in (StudioWorld, TalkStudioWorld) or type(auth) is not ConsoleLogin
+                or not callable(studio_stop) or (lan is not None and not studio_phone)
+                or studio_presentation is not None and type(studio_presentation) is not PresentationView):
+            raise ValueError("Studio requires the exact private Body and authenticated Console")
+        if (studio_presentation is not None and studio_presentation.renderer_origin is not None
+                and (not local_http or not 1024 <= port <= 65535)):
+            raise ValueError("separate localhost renderer requires authenticated 127.0.0.1 HTTP Studio on a high port")
+    elif studio_stop is not None or studio_presentation is not None:
+        raise ValueError("Studio presentation requires the exact private Body")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     names = ({str(lan.address.ip)} if lan is not None else
              {"127.0.0.1"} if local_http else {"127.0.0.1", "localhost"})
@@ -87,6 +124,10 @@ def app_for(
     if local_http and paper_world is not None and paper_world.management_configured:
         signed_home = signed_home.replace(
             'data-paper-management="false"', 'data-paper-management="true"', 1,
+        )
+    if studio_world is not None and not studio_phone:
+        signed_home = signed_home.replace(
+            '<h1>Console</h1>', '<h1>Console</h1> · <a href="/studio">Studio</a>', 1,
         )
     processes = []
     start_lock = asyncio.Lock()
@@ -152,9 +193,32 @@ def app_for(
             if request.scope.get("root_path"):
                 return JSONResponse({"status": "REJECTED", "reason": "PATH"}, status_code=403)
         path = request.url.path
+        if studio_phone:
+            # Exact allowlist BEFORE any management handler or credentials.
+            # The listener exposes only fixed typed audio routes, no renderer or arbitrary proxy.
+            if not phone_route(request.method, path):
+                return JSONResponse({}, status_code=404)
+            if any(key in request.headers for key in (
+                "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+                "x-forwarded-port", "x-real-ip",
+            )):
+                return JSONResponse({"status": "REJECTED"}, status_code=403)
         world_request = paper_world is not None and request.scope["path"].rstrip("/") in (
             WORLD_STATUS, WORLD_START, WORLD_STOP,
         )
+        studio_request = studio_world is not None and request.scope["path"].rstrip("/") in STUDIO_ROUTES
+        if studio_request or studio_phone:
+            cookies = request.headers.getlist("cookie")
+            if (path != request.scope["path"] or (path != "/" and path.endswith("/"))
+                    or request.scope.get("raw_path") != path.encode()
+                    or request.scope.get("query_string") or len(cookies) > 1
+                    or (cookies and sum(
+                        part.partition("=")[0].strip() == auth.cookie_name
+                        for part in cookies[0].split(";")
+                    ) > 1)):
+                return JSONResponse({"status": "REJECTED"}, status_code=400)
+            if request.headers.getlist("origin") not in ([], [f"{scheme}://{host}"]):
+                return JSONResponse({"status": "REJECTED"}, status_code=403)
         if world_request:
             if (
                 request.client is None or request.client.host != "127.0.0.1"
@@ -176,8 +240,9 @@ def app_for(
             action = path if request.method == "POST" and path in (LOGIN, LOGOUT) else "verify"
         body = bytearray()
         world_read = world_request and request.method == "GET"
-        if request.method == "POST" or world_read:
-            if not world_read and (
+        studio_read = studio_request and path in STUDIO_READ_ROUTES and request.method == "GET"
+        if request.method == "POST" or world_read or studio_read:
+            if not world_read and not studio_read and (
                 request.headers.getlist("origin") != [f"{scheme}://{host}"]
                 or request.headers.getlist("x-relay-console") != ["manage"]
                 or request.headers.getlist("content-type") != ["application/json"]
@@ -186,7 +251,9 @@ def app_for(
             login_request = action == LOGIN
             chat_request = path == "/api/paper/chat"
             body_limit = 2048 if login_request or chat_request else 32
-            if world_read:
+            if studio_request:
+                body_limit = 4096
+            if world_read or studio_read:
                 body_limit = 0
             elif world_request and path == WORLD_STOP:
                 body_limit = 128
@@ -198,7 +265,12 @@ def app_for(
                         body += chunk
             except TimeoutError:
                 return JSONResponse({"status": "REJECTED"}, status_code=408)
-            if chat_request:
+            if studio_request and not studio_read:
+                try:
+                    request.state.studio_fields = decode_request(body + b"\n")
+                except (ValueError, TypeError, RecursionError):
+                    return JSONResponse({"status": "REJECTED"}, status_code=400)
+            elif chat_request:
                 try:
                     request.state.paper_line = OracleLine.parse(body)
                 except (ValueError, TypeError, RecursionError):
@@ -208,7 +280,7 @@ def app_for(
                     request.state.paper_stop = _shutdown_confirmation(body)
                 except (ValueError, RecursionError):
                     return JSONResponse({"status": "REJECTED"}, status_code=400)
-            elif not world_read and not login_request and body.strip() != b"{}":
+            elif not world_read and not studio_read and not login_request and body.strip() != b"{}":
                 return JSONResponse({"status": "REJECTED"}, status_code=400)
         reply = None
         token = None
@@ -232,19 +304,35 @@ def app_for(
         reply.headers["Cache-Control"] = "no-store"
         reply.headers["Content-Security-Policy"] = (
             "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            + ("; img-src 'self' blob:" if studio_world is not None and path == STUDIO_STAGE else "")
+            + (f"; frame-src {studio_presentation.renderer_origin}"
+               if studio_world is not None and path == STUDIO_SPEAKER and studio_presentation is not None
+               and studio_presentation.renderer_origin is not None else "")
         )
         reply.headers["X-Content-Type-Options"] = "nosniff"
+        if studio_phone:
+            reply.headers["Permissions-Policy"] = "microphone=(), camera=(), geolocation=()"
+            reply.headers["Referrer-Policy"] = "no-referrer"
         return reply
 
     @app.get("/")
     async def home():
+        if studio_phone:
+            return FileResponse(ASSETS / "studio-phone.html")
         if signed_home is not None:
             return HTMLResponse(signed_home)
         return FileResponse(ASSETS / "index.html")
 
     @app.get("/assets/{name}")
     async def asset(name: str):
-        if name not in ("console.js", "console.css"):
+        if studio_phone:
+            if name not in STUDIO_PHONE_ASSETS:
+                return JSONResponse({}, status_code=404)
+            return FileResponse(ASSETS / name)
+        if name not in ("console.js", "console.css") and not (
+            studio_world is not None and name in ("studio.js", "studio.css", "stage.js", "stage.css", "speech_feed.mjs",
+                                                     "speaker.mjs", "renderer_port.mjs", "speaker.css")
+        ):
             return JSONResponse({}, status_code=404)
         return FileResponse(ASSETS / name)
 
@@ -402,6 +490,11 @@ def app_for(
             return JSONResponse({}, status_code=404)
         result = await call(target, operation)
         return result or dict(status="UNKNOWN", reason="CHECK_STATUS_BEFORE_RETRY")
+
+    if studio_world is not None:
+        install_studio(app, studio_world, studio_stop, auth, ASSETS,
+                       studio_presentation or PresentationView(), phone=studio_phone,
+                       phone_audio=studio_phone_audio)
 
     return app
 

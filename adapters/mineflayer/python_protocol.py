@@ -10,6 +10,7 @@ from typing import Any, Union
 
 from relay_self.provenance import Provenance
 from relay_v02.agro import AGRO_EFFECTS, AgroProof, AgroView, HandTransfer
+from relay_v02.display_names import DisplayName, valid_display_names
 from relay_v02.equipment import EQUIPMENT_WIRE_EFFECTS, EquipmentView
 from relay_v02.home_knowledge import CurrentHome
 from relay_v02.look import (
@@ -42,7 +43,10 @@ from relay_v02.walk import (
     ApproachArrival,
     ApproachSubject,
     FrontierDirection,
+    ItemCollection,
     MoveIntentDirection,
+    ReflexInput,
+    ScopedItemCollection,
     WalkDestination,
     WalkView,
     destination_anchor,
@@ -492,6 +496,7 @@ class MineflayerDestinationStatus:
     subject: ApproachArrival | None = None
     cause: str | None = None
     next_walk: str | None = None
+    collection: ItemCollection | None = None
 
     def __post_init__(self):
         if not (valid_destination_target(self.target) or valid_frontier_target(self.target)) or (
@@ -502,6 +507,10 @@ class MineflayerDestinationStatus:
             )
             or self.next_walk is not None and (
                 type(self.next_walk) is not str or self.next_walk not in MOVE_NEXT_WALK
+            )
+            or self.collection is not None and (
+                type(self.collection) is not ItemCollection or not self.collection.valid(2**53 - 1)
+                or subject_target(self.target) != self.collection.subject
             )
             or self.status == "TARGET_LOST" and not valid_destination_target(self.target)
             or self.subject is not None and (
@@ -619,8 +628,19 @@ class MineflayerSnapshot:
     defense_available: bool | None = None
     defense_active: bool | None = None
     defense_used: bool | None = None
+    reflex_input: ReflexInput | None = None
+    reflex_input_refusal: str | None = None
+    display_names: tuple[DisplayName, ...] = ()
 
     def __post_init__(self) -> None:
+        if ((self.reflex_input is not None or self.reflex_input_refusal is not None) and (
+                self.footing is not None or self.walk_intents or self.actor is None
+                or self.reflex_input is not None and (type(self.reflex_input) is not ReflexInput
+                    or self.reflex_input_refusal is not None)
+                or self.reflex_input_refusal is not None and (type(self.reflex_input_refusal) is not str
+                    or self.reflex_input_refusal not in {
+                        "BODY_UNAVAILABLE", "KNOWN_HAZARD", "OBSTRUCTED", "FALL_RISK", "MIXED_BLOCKED"}))):
+            raise MineflayerAdapterProtocolError("invalid reflex input observation")
         if (type(self.defense_supported) is not bool
                 or any(v is not None and type(v) is not bool for v in (
                     self.defense_available, self.defense_active, self.defense_used))
@@ -746,6 +766,23 @@ class MineflayerSnapshot:
                 "snapshot nearby_entities_coverage must be "
                 "MineflayerNearbyEntitiesCoverage"
             )
+        if self.display_names:
+            objects = self.observed_objects
+            allowed = set()
+            if self.hand_ready:
+                allowed.update(("item", item.name) for item in self.inventory if item.count > 0)
+            if self.nearby_ready:
+                allowed.update(("entity", row.name) for row in self.nearby_entities
+                               if row.entity_type != "player" and row.name not in ("player", "item"))
+                if objects is not None:
+                    allowed.update(("item", row.item) for row in objects.drops if row.item)
+            if objects is not None:
+                allowed.update(("block", row.block) for row in objects.current_blocks)
+            if (not valid_display_names(self.display_names) or self.actor is None or self.health <= 0
+                    or any((row.kind, row.subject) not in allowed for row in self.display_names)):
+                raise MineflayerAdapterProtocolError("unobserved public display name")
+        elif not valid_display_names(self.display_names):
+            raise MineflayerAdapterProtocolError("invalid public display names")
         coverage = self.nearby_entities_coverage
         observed_count = len(self.nearby_entities)
         if observed_count > coverage.max_entities:
@@ -877,6 +914,8 @@ class MineflayerObservation(MineflayerMessage):
             raise MineflayerAdapterProtocolError(
                 "observation snapshot must be MineflayerSnapshot"
             )
+        if self.snapshot.display_names and self.kind in {"death", "respawn"}:
+            raise MineflayerAdapterProtocolError("retired display name observation")
         if self.current_home is not None and (
             type(self.current_home) is not CurrentHome or self.snapshot.actor is None
             or self.snapshot.health <= 0 or self.kind in {"death", "respawn"}
@@ -897,6 +936,14 @@ class MineflayerObservation(MineflayerMessage):
                 cell.key[:2] != shelter.scope for cell in self.snapshot.environment_cells)
         ):
             raise MineflayerAdapterProtocolError("unmatched shelter geometry")
+        direct = self.snapshot.reflex_input
+        if (direct is not None or self.snapshot.reflex_input_refusal is not None) and (
+                self.kind != "probe" or not isinstance(self.request_id, str)
+                or not self.request_id.endswith(":before") or self.snapshot.health <= 0
+                or self.snapshot.actor.spawn_seq >= self.seq
+                or direct is not None and (not direct.valid(self.seq)
+                    or direct.source_seq != self.seq)):
+            raise MineflayerAdapterProtocolError("reflex input outside matching probe")
         stop_proof = self.snapshot.control_release
         if stop_proof is not None:
             request = self.request_id
@@ -1128,6 +1175,11 @@ class MineflayerObservation(MineflayerMessage):
                 self.kind != "probe" or not (final or (watch and int(watch[1]) <= 127))
                 or row.actor is None or not row.actor.spawn_seq <= anchor < self.seq
                 or row.health <= 0
+                or status.collection is not None and (
+                    not final or not status.collection.valid(self.seq)
+                    or status.collection.born_seq < row.actor.spawn_seq
+                    or status.collection.entity_id == row.actor.entity_id
+                )
                 or status.next_walk is not None and not final
                 or status.subject is not None and (
                     not final or not status.subject.valid(anchor)
@@ -1254,6 +1306,20 @@ class MineflayerEntityHurt(MineflayerMessage):
             "hurt actor_entity_id",
             self.actor_entity_id,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class MineflayerItemCollection(MineflayerMessage):
+    fact: ScopedItemCollection
+
+    @property
+    def actor(self):
+        return MineflayerActor(self.fact.collector_id, self.fact.body_spawn)
+
+    def __post_init__(self):
+        MineflayerMessage.__post_init__(self)
+        if type(self.fact) is not ScopedItemCollection or not self.fact.valid(self.seq):
+            raise MineflayerAdapterProtocolError("invalid passive item collection")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1425,6 +1491,7 @@ MineflayerDecodedMessage = Union[
     MineflayerObservation,
     MineflayerEntityHurt,
     MineflayerSelfDamage,
+    MineflayerItemCollection,
     MineflayerAttackCue,
     MineflayerChatInput,
     IgnoredSpeech,
@@ -1702,6 +1769,15 @@ def parse_mineflayer_line(
         return MineflayerAttackCue(session_id, seq, MineflayerActor(**actor),
                                   payload["source_entity_id"], payload["source_seen_since"], payload["signal"],
                                   payload.get("toward_self"))
+
+    if message_type == "item_collection":
+        _require_exact_keys("item_collection", payload, {"type", "session_id", "seq", "fact"})
+        fact = _require_mapping("collection fact", payload["fact"])
+        _require_exact_keys("collection fact", fact, {"collector_id", "body_spawn", "level", "epoch", "collection"})
+        collected = _require_mapping("collection item", fact["collection"])
+        _require_exact_keys("collection item", collected, {"entity_id", "born_seq", "item", "count"})
+        return MineflayerItemCollection(session_id, seq,
+            ScopedItemCollection(**{**fact, "collection": ItemCollection(**collected)}))
 
     if message_type == "self_damage":
         _require_exact_keys(
@@ -2081,12 +2157,15 @@ def encode_brace_effect(action_id: str, witness: str) -> str:
     return _encode_command(dict(type="effect", action_id=action_id, effect="brace_item", witness=witness))
 
 
-def encode_swim_effect(action_id: str, witness: str, target: str) -> str:
+def encode_swim_effect(action_id: str, witness: str, target: str, *, emergency=False) -> str:
     _require_probe_request_id(action_id)
     _require_probe_request_id(witness)
-    if target not in ("surface","shore") or not witness.endswith(":before") or action_id != witness[:-7]+":swim_escape":
+    if (type(emergency) is not bool or emergency and target != "surface"
+            or target not in ("surface","shore") or not witness.endswith(":before")
+            or action_id != witness[:-7]+":swim_escape"):
         raise MineflayerAdapterProtocolError("invalid aquatic MOVE effect")
-    return _encode_command(dict(type="effect",action_id=action_id,effect="swim_escape",witness=witness,target=target))
+    return _encode_command(dict(type="effect",action_id=action_id,effect="swim_escape",witness=witness,target=target,
+                                **({"emergency":True} if emergency else {})))
 
 
 def _decode_water_state(value):
@@ -2302,11 +2381,13 @@ def _decode_snapshot(
             "readiness", "actor", "environment_features", "environment_cells", "observed_objects",
             "control_release", "effect_release", "retired_body",
             "defense_available", "defense_active", "defense_used",
+            "display_names",
         })
         | ({"look_focus"} if look and "look_focus" in payload else set())
         | ({"water_state"} if move == OBSERVED_STEPS and "water_state" in payload else set())
         | ({"walk_qualification"} if move == OBSERVED_STEPS and "walk_qualification" in payload else set())
         | ({"walk_intents"} if move == OBSERVED_STEPS and "walk_intents" in payload else set())
+        | (payload.keys() & {"reflex_input", "reflex_input_refusal"} if move == OBSERVED_STEPS else set())
         | ({"footing"} if move in _MOVE_MODES else set())
         | ({"destination_status"} if move == OBSERVED_STEPS and "destination_status" in payload else set())
         | ({"creation"} if creation != "off" else set())
@@ -2314,6 +2395,11 @@ def _decode_snapshot(
         | ({"release"} if release else set()) | ({"equipment"} if equipment else set())
         | ({"agro"} if agro else set()) | ({"menu"} if menu else set()),
     )
+    reflex_input = None
+    if "reflex_input" in payload:
+        direct = _require_mapping("reflex input", payload["reflex_input"])
+        _require_exact_keys("reflex input", direct, {"source_seq", "control", "dx", "dz"})
+        reflex_input = ReflexInput(**direct)
     raw_intents = payload.get("walk_intents", [])
     if type(raw_intents) is not list or len(raw_intents) > 4:
         raise MineflayerAdapterProtocolError("invalid MOVE intent directions")
@@ -2386,7 +2472,7 @@ def _decode_snapshot(
         terminal = _require_mapping("MOVE destination status", payload["destination_status"])
         _require_exact_keys(
             "MOVE destination status", terminal,
-            {"target", "status"} | (terminal.keys() & {"subject", "cause", "next_walk"}),
+            {"target", "status"} | (terminal.keys() & {"subject", "cause", "next_walk", "collection"}),
         )
         if any(type(terminal[key]) is not str for key in ("cause", "next_walk") if key in terminal):
             raise MineflayerAdapterProtocolError("invalid MOVE destination diagnostics")
@@ -2394,6 +2480,10 @@ def _decode_snapshot(
             subject = _require_mapping("MOVE destination subject", terminal["subject"])
             _require_exact_keys("MOVE destination subject", subject, {"entity_id", "born_seq", "x", "y", "z"})
             terminal = {**terminal, "subject": ApproachArrival(**subject)}
+        if "collection" in terminal:
+            collected = _require_mapping("MOVE item collection", terminal["collection"])
+            _require_exact_keys("MOVE item collection", collected, {"entity_id", "born_seq", "item", "count"})
+            terminal = {**terminal, "collection": ItemCollection(**collected)}
         destination_status = MineflayerDestinationStatus(**terminal)
     actor = None
     if "actor" in payload:
@@ -2469,12 +2559,14 @@ def _decode_snapshot(
         footing=footing,
         walk_qualification=payload.get("walk_qualification"),
         walk_intents=tuple(intents),
+        reflex_input=reflex_input, reflex_input_refusal=payload.get("reflex_input_refusal"),
         destination_status=destination_status,
         hand_ready=ready["hand"],
         nearby_ready=ready["nearby"],
         environment_features=_decode_environment_features(payload.get("environment_features")),
         environment_cells=_decode_environment_cells(payload.get("environment_cells")),
         observed_objects=_decode_observed_objects(payload.get("observed_objects"), look),
+        display_names=_decode_display_names(payload.get("display_names", [])),
         creation=_decode_creation(payload.get("creation"), creation),
         equipment=_decode_equipment(payload.get("equipment")),
         gather=_decode_gather(payload.get("gather"), gather),
@@ -2649,6 +2741,16 @@ def _decode_gather(raw, mode):
     return GatherObservation(mark, level, epoch, cell, collected)
 
 
+def _decode_display_names(value):
+    try:
+        rows = tuple(DisplayName(**row) for row in _require_list("display_names", value))
+        if valid_display_names(rows):
+            return rows
+    except (ValueError, TypeError):
+        pass
+    raise MineflayerAdapterProtocolError("invalid public display names")
+
+
 def _decode_observed_objects(value: object, look: bool) -> ObservedObjects | None:
     if value is None:
         return None
@@ -2657,6 +2759,10 @@ def _decode_observed_objects(value: object, look: bool) -> ObservedObjects | Non
     optional = ({"gaze"} if look and "gaze" in fields else set())
     if "adjacent_walls" in fields:
         optional.add("adjacent_walls")
+    if "dig_grants" in fields:
+        optional.add("dig_grants")
+    if "dig_denials" in fields:
+        optional.add("dig_denials")
     _require_exact_keys("observed objects", fields, keys | optional)
     blocks = _require_list("object blocks", fields["blocks"])
     drops = _require_list("object drops", fields["drops"])
@@ -2676,10 +2782,23 @@ def _decode_observed_objects(value: object, look: bool) -> ObservedObjects | Non
         aimed = _require_mapping("gaze block", raw["block"])
         _require_exact_keys("gaze block", aimed, {"x", "y", "z", "block"})
         gaze = ObservedGaze(raw["bearing"], ObservedBlock(**aimed))
+    grants = None
+    if "dig_grants" in fields:
+        raw_grants = _require_list("dig grants", fields["dig_grants"])
+        grants = []
+        for raw in raw_grants:
+            item = _require_mapping("dig grant", raw)
+            _require_exact_keys("dig grant", item, {"x", "y", "z", "block", "signature"})
+            signature = _require_list("dig signature", item["signature"])
+            grants.append((ObservedBlock(**{k: item[k] for k in ("x", "y", "z", "block")}), tuple(signature)))
+        grants = tuple(grants)
+    denials = _require_list("dig denials", fields.get("dig_denials", []))
+    for raw in denials:
+        _require_exact_keys("dig denial", _require_mapping("dig denial", raw), {"x", "y", "z", "block"})
     return ObservedObjects(
         fields["level"], fields["epoch"], tuple(ObservedBlock(**row) for row in blocks),
         tuple(ObservedDrop(**row) for row in drops), gaze,
-        tuple(ObservedBlock(**row) for row in walls),
+        tuple(ObservedBlock(**row) for row in walls), grants, tuple(ObservedBlock(**row) for row in denials),
     )
 
 

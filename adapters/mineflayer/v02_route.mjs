@@ -5,6 +5,9 @@ import { MAX_NEARBY_ENTITIES, MAX_NEARBY_ENTITY_DISTANCE, NEARBY_ENTITY_SOURCE_S
 
 const cardinal = [[1, 0], [0, 1], [-1, 0], [0, -1]]
 const empty = new Set(['air', 'cave_air'])
+// Known immediate contact hazards for short Native reflex inputs only;
+// unknown terrain and ordinary route qualification remain separate.
+export const knownReflexHazard = name => /^(lava|fire|soul_fire|magma_block|cactus|powder_snow)$/.test(name)
 const key = p => [p.x, p.y, p.z].join(':')
 const valid = p => [p?.x, p?.y, p?.z].every(Number.isFinite)
 const same = (a, b) => valid(a) && valid(b) && a.x === b.x && a.y === b.y && a.z === b.z
@@ -52,12 +55,14 @@ function occupied (bot, row) {
   return feet
 }
 
-// Only the ordinary same-height walking envelope uses this profile. Shape
-// describes collision, not fluids, contact damage, triggers or ordinary motion.
-const walkingExceptions = new Set([
-  'water', 'lava', 'seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column',
-  'fire', 'soul_fire', 'powder_snow', 'cobweb', 'sweet_berry_bush', 'wither_rose',
-  'cactus', 'pointed_dripstone', 'magma_block', 'campfire', 'soul_campfire',
+// Shape can establish collision/support, not interaction, fluid or altered
+// friction/acceleration guarantees. The pinned engine has no generic
+// per-state metadata for all those effects, so keep nonordinary *behaviours*
+// as a controller limitation, never a physical blacklist.
+const specialWalkingBehaviour = new Set([
+  'water', 'seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column',
+  'cobweb', 'sweet_berry_bush', 'wither_rose',
+  'pointed_dripstone', 'campfire', 'soul_campfire',
   'nether_portal', 'end_portal', 'end_gateway',
   'ice', 'packed_ice', 'blue_ice', 'frosted_ice', 'slime_block', 'honey_block', 'soul_sand', 'soul_soil',
   'ladder', 'vine', 'scaffolding', 'weeping_vines', 'weeping_vines_plant',
@@ -68,7 +73,24 @@ const shapeAxes = [0, 1, 2, 3, 4, 5]
 const validBox = box => Array.isArray(box) && box.length === 6 &&
   shapeAxes.every(i => Number.isFinite(box[i])) && [0, 1, 2].every(i => box[i] < box[i + 3])
 
-function walkingCell (bot, block) {
+// A registered composite shape can supply a full, level top collectively.
+// Do not require a name, one particular block, or one collision box. A
+// fractional top or any protruding geometry is still unsupported by the
+// integer-centred controller and must not be treated as a safe full floor.
+export function topSurfaceSupport(shapes) {
+  if (!Array.isArray(shapes)||!shapes.length||!shapes.every(b=>validBox(b)&&b.every(v=>v>=0&&v<=1)))return false
+  const top=shapes.filter(b=>b[4]===1)
+  if(top.some(([x,,z,r,,b])=>x===0&&z===0&&r===1&&b===1))return true
+  if(top.length<2)return false
+  const bounds=(lo,hi)=>[...new Set([0,1,...top.flatMap(b=>[b[lo],b[hi]])])].sort((a,b)=>a-b)
+  const xs=bounds(0,3),zs=bounds(2,5)
+  for(let i=1;i<xs.length;i++)for(let j=1;j<zs.length;j++){
+    if(!top.some(b=>b[0]<=xs[i-1]&&b[3]>=xs[i]&&b[2]<=zs[j-1]&&b[5]>=zs[j]))return false
+  }
+  return true
+}
+
+function registeredCollision (bot, block) {
   const { name, shapes, isWaterlogged, stateId } = block
   const definition = bot.registry?.blocksByStateId?.[stateId]
   // A real state in the negotiated registry and a current collision read are
@@ -88,16 +110,21 @@ function walkingCell (bot, block) {
       return null
     }
   }
-  if (isWaterlogged === true || walkingExceptions.has(name) || name.endsWith('_pressure_plate')) return 'blocked'
-  if (shapes.length === 0) return 'air'
-  // Require a full-width support face at the unchanged standing height.
-  // Do not infer coverage by combining partial surfaces or allow protrusions.
-  if (shapes.every(box => box.every(v => v >= 0 && v <= 1)) &&
-      shapes.some(([x, , z, right, top, back]) =>
-        x === 0 && z === 0 && right === 1 && top === 1 && back === 1)) {
-    return name + ':' + stateId
-  }
-  return 'blocked'
+  const fullCube = shapes.some(box => [0,0,0,1,1,1].every((v,i) => box[i] === v))
+  const topSupport = topSurfaceSupport(shapes)
+  const mode = knownReflexHazard(name) ? 'CONTACT_HAZARD' :
+    isWaterlogged === true || name === 'water' ? 'FLUID' :
+      specialWalkingBehaviour.has(name) || name.endsWith('_pressure_plate') ? 'SPECIAL' : 'ORDINARY'
+  return {name, stateId, fullCube, topSupport, empty: shapes.length === 0, mode}
+}
+
+function walkingCell (proof) {
+  if (!proof) return null
+  if (proof.mode !== 'ORDINARY') return 'blocked'
+  if (proof.empty) return 'air'
+  // A partial shape can still provide the exact full top face (top slab).
+  // A fractional or narrow supporting surface needs a different controller.
+  return proof.topSupport ? proof.name + ':' + proof.stateId : 'blocked'
 }
 
 const nameOfCell = block => block.name + ':' + block.stateId
@@ -110,19 +137,21 @@ export function terrain (bot, loaded = () => true, walking = false, diagnostics 
   // assessment. A special motion profile or partial collision shape is not
   // a certificate of impassability in the actual game.
   const material = diagnostics ? new Map() : null
-  const fullCubes = diagnostics ? new Set() : null
+  const collision = diagnostics ? new Map() : null
   let unsupported = false
   let unknown = false
   function at (p) {
     const id = key(p)
     if (cache.has(id)) return cache.get(id)
-    if (cache.size >= 768) throw new RangeError('local route work limit')
+    if (cache.size >= (walking ? 1152 : 768)) throw new RangeError('local route work limit')
     const b = loaded(p) ? bot.blockAt(p, false) : null
     let cell = null
     if (b && same(p, b.position) && Number.isSafeInteger(b.stateId) && b.stateId >= 0 &&
         Array.isArray(b.shapes)) {
       const { name, shapes } = b
-      cell = walkingCell(bot, b)
+      const proof = registeredCollision(bot, b)
+      cell = walkingCell(proof)
+      if (collision) collision.set(id, proof)
       if (cell === null) unknown = true
       // Older dedicated one-step/corridor qualification demands an entirely
       // empty cell and a stable full cube, not the adaptive walk envelope.
@@ -139,18 +168,27 @@ export function terrain (bot, loaded = () => true, walking = false, diagnostics 
       // Registry-qualified state identities are stable across observation
       // sequence changes. Missing or dubious evidence stays unknown.
       material.set(id, cell === null ? '?' : nameOfCell(b))
-      if (cell && cell !== 'blocked' && cell !== 'air' &&
-          b.shapes.some(box => [0,0,0,1,1,1].every((v, i) => box[i] === v))) fullCubes.add(id)
       unsupported ||= cell === 'blocked' && walking
     }
     cache.set(id, cell)
     return cell
   }
   const air = (p, y) => at(p.offset(0, y, 0)) === 'air'
-  function standing (p) {
-    const below = at(p.offset(0, -1, 0))
-    return below && below !== 'blocked' && below !== 'air' && air(p, 0) && air(p, 1) ? below : null
+  function assessStanding (p) {
+    const floor = at(p.offset(0,-1,0))
+    let reason = floor === null ? 'TERRAIN_UNKNOWN' : floor === 'blocked' ? 'MODEL_UNSUPPORTED' :
+      !floor || floor === 'air' ? 'SUPPORT' : null
+    // Stop at the first relevant failed predicate, as the original standing
+    // check did. Do not contaminate a known reason by reading unused cells.
+    for (const [dy, clearance] of [[0,'FOOT_CLEARANCE'],[1,'HEAD_CLEARANCE']]) {
+      if (reason) break
+      const cell = at(p.offset(0,dy,0))
+      reason = cell === null ? 'TERRAIN_UNKNOWN' : cell === 'blocked' ? 'MODEL_UNSUPPORTED' :
+        cell !== 'air' ? clearance : null
+    }
+    return {signature: reason === null ? floor : null, reason}
   }
+  const standing = p => assessStanding(p).signature
   function edge (p, dx, dz) {
     const level = p.offset(dx, 0, dz)
     if (standing(level)) return level
@@ -161,8 +199,9 @@ export function terrain (bot, loaded = () => true, walking = false, diagnostics 
     if (standing(low) && air(level, 1)) return low
     return null
   }
-  return { standing, edge, cell: at, incomplete: () => unknown,
-    ...(material ? { fullCube: p => { at(p); return fullCubes.has(key(p)) }, diagnosis: () => ({
+  return { standing, assessStanding, edge, cell: at, incomplete: () => unknown,
+    ...(material ? { profile: p => { at(p); return collision.get(key(p)) ?? null },
+      fullCube: p => { at(p); return collision.get(key(p))?.fullCube === true }, diagnosis: () => ({
       unsupported,
       material: [...material].sort(([a], [b]) => a.localeCompare(b)),
     }) } : {}) }

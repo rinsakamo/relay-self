@@ -6,6 +6,7 @@ import { createControlPulse } from './bridge_hooks.mjs'
 import { snapshotFromBot } from './protocol.mjs'
 import { droppedObjects, enrichObservedObjects } from './v02_objects.mjs'
 import { DESTINATION_WALK_MS, observedSteps } from './v02_walk.mjs'
+import { observeCollections } from './v02_collection.mjs'
 
 const require = createRequire(import.meta.url)
 const pinned = createRequire(require.resolve('mineflayer/package.json'))
@@ -71,11 +72,17 @@ function fixture ({ chest, pig, food, foodItem='porkchop', columns, blockMap, ho
     () => { until = null })
   columns={ level: ()=>'overworld',epoch:()=>1,has:columns ?? (()=>true) }
   const steps=observedSteps(bot,pulse,columns,e=>e?.birth,true,true,()=>clock,home)
+  const collectionFacts=[]
+  observeCollections(bot,e=>e?.birth,()=>self.uuid==='Self'?({actor:self,body_spawn:actorSince,level:columns.level(),
+    epoch:columns.epoch(),sequence:n}):null, (fact,duplicate)=>{
+    if(!duplicate)collectionFacts.push(fact)
+    steps.noteCollection(fact,duplicate)
+  }, entity=>entity.getDroppedItem()?.name)
   bot.emit('inject_allowed')
   const sample=()=>({
     ...snapshotFromBot(bot,undefined,{ handKnown:()=>true,currentEntity:()=>true }),
     actor: { entity_id: 1,spawn_seq: actorSince },
-    ...(chest || food ? { observed_objects: { level:'overworld',epoch:1,blocks:chest?[{ ...chest,block:'chest' }]:[],drops:food?[{entity_id:foodId,born_seq:bot.entities[foodId].birth.bornAt,item:foodItem}]:[] }} : {})
+    ...(chest || food ? { observed_objects: { level:'overworld',epoch:1,blocks:chest?[{ ...chest,block:'chest' }]:[],drops:food&&bot.entities[foodId]?.birth?[{entity_id:foodId,born_seq:bot.entities[foodId].birth.bornAt,item:foodItem}]:[] }} : {})
   })
   const project=(id,settled,destination,released=false)=>steps.project(sample(),++n,id,settled,destination,released)
   function begin (id='move', frontier=false, subject=null) {
@@ -121,7 +128,8 @@ function fixture ({ chest, pig, food, foodItem='porkchop', columns, blockMap, ho
     assert.ok(!Object.values(control).some(Boolean),'controls remained active')
     return steps.destinationStatus()
   }
-  return { bot,self,foreign,begin,tick,follow,finish,trajectory,writes,pulse,steps,project,sample,spawnFood,
+  return { bot,self,foreign,begin,tick,follow,finish,trajectory,writes,pulse,steps,project,sample,spawnFood,collectionFacts,
+    advanceClock:ms=>{clock+=ms},
     freshActor:()=>{actorSince=n+1;return {entity:self,id:self.id,uuid:self.uuid,since:actorSince}} }
 }
 
@@ -1504,6 +1512,22 @@ test('unqualified nearby subjects cannot consume the limit before a qualified LO
   assert.deepEqual(row.walk.approaches.map(d=>d.subject.entity_id),[30])
 })
 
+test('far LOOK subject keeps a current valid approach across unrelated snapshots but expires its real dynamic freshness',()=>{
+  const f=fixture({pig:new Vec3(.5,0,-18.5)})
+  const far=f.foreign
+  const observed={...f.sample(),look_focus:{level:"overworld",epoch:1,yaw:0,sample:{
+    witness:"look:before",entities:[{id:far.id,kind:"pig",born_seq:1,...far.position}]}}}
+  const first=f.steps.project(observed,3,"look:after:0")
+  assert.ok(first.walk.approaches?.some(d=>d.subject.entity_id===7))
+  // These accepted sequence changes take no physical time in this fixture.
+  const later=f.steps.project(f.sample(),150)
+  assert.ok(later.walk.approaches?.some(d=>d.subject.entity_id===7))
+  f.advanceClock(20001)
+  const expired=f.steps.project(f.sample(),151)
+  assert.ok(!expired.walk.approaches?.some(d=>d.subject.entity_id===7))
+  assert.equal(f.writes.length,0)
+})
+
 test('Native qualification distinguishes real known closure from loading gaps and unstable stance',()=>{
   const cage=p=>p.y===-1?'grass_block':(p.x!==0||p.z!==0)&&p.y>=0&&p.y<3?'stone':'air'
   const blocked=fixture({blockMap:cage})
@@ -2149,4 +2173,65 @@ test('unrelated old release read cannot withdraw an active destination owner',()
   assert.equal(f.pulse.active(),true)
   assert.equal(f.follow(r).status,'ARRIVED')
   assert.equal(f.finish(r).status,'ARRIVED')
+})
+
+test('active grounded movement over a newly unsupported modeled surface retains a distinct uncertainty', () => {
+  // A special floor enters the exact current swept-read footprint only
+  // after the owner starts. It can never be newly admitted as support.
+  let special=false
+  const f=fixture({blockMap:p=>special&&p.y===-1&&p.z===0?'ice':undefined})
+  const run=f.begin('changed-material',true)
+  const stopped=f.follow(run,i=>{
+    if(i===3) special=true
+  })
+  assert.notEqual(stopped.status,'ARRIVED')
+  assert.ok(f.trajectory.every(([,y])=>y===0))
+  assert.ok(f.trajectory.every(([, ,z])=>z>-2))
+  assert.equal(stopped.status,'UNKNOWN')
+  assert.equal(stopped.cause,'MODEL_UNSUPPORTED')
+  const final=f.finish(run)
+  assert.equal(final.status,'UNKNOWN')
+  assert.equal(final.cause,'MODEL_UNSUPPORTED')
+})
+
+
+// A server collection while the exact tracking MOVE is owned resolves the
+// collection objective, not the spatial arrival proof.
+for (const kind of ['own','none','other','duplicate','replacement','changed-item','invalid-count','late-stop','body-change']) {
+  test('automatic MOVE pickup evidence: '+kind,()=>{
+    const f=fixture({food:new Vec3(.5,0,-8.5)})
+    const r=f.begin('pickup',false,'subject:7:1')
+    const packet={collectorEntityId:kind==='other'?88:1,collectedEntityId:7,pickupItemCount:kind==='invalid-count'?0:2}
+    const watch=f.follow(r,i=>{
+      if(i!==10)return
+      if(kind==='replacement')f.bot.entities[7]={...f.foreign,birth:{bornAt:8}}
+      if(kind==='changed-item')f.foreign.getDroppedItem=()=>({name:'birch_log'})
+      if(kind==='body-change')f.self.uuid='new body'
+      if(!['none','late-stop'].includes(kind))f.bot._client.emit('collect',packet)
+      if(kind==='duplicate')f.bot._client.emit('collect',packet)
+      if(kind==='body-change')f.self.uuid='Self'
+      delete f.bot.entities[7]
+    })
+    assert.equal(watch.status,'TARGET_LOST')
+    assert.equal(watch.collection,undefined)
+    if(kind==='late-stop')f.bot._client.emit('collect',packet)
+    const report=f.finish(r,true,true)
+    assert.ok(report)
+    assert.notEqual(report.status,'ARRIVED')
+    assert.deepEqual(report.collection,kind==='own'?{entity_id:7,born_seq:1,item:'porkchop',count:2}:undefined)
+    assert.equal(f.steps.destinationStatus()?.target,r.target)
+    f.project()
+    assert.equal(f.steps.destinationStatus(),null)
+  })
+}
+
+test('idle pickup emits one common fact and confers no MOVE arrival',()=>{
+  const f=fixture({food:new Vec3(.5,0,-3.5)})
+  f.project()
+  const packet={collectorEntityId:1,collectedEntityId:7,pickupItemCount:1}
+  f.bot._client.emit('collect',packet)
+  f.bot._client.emit('collect',packet)
+  assert.equal(f.collectionFacts.length,1)
+  assert.deepEqual(f.collectionFacts[0].collection,{entity_id:7,born_seq:1,item:'porkchop',count:1})
+  assert.equal(f.steps.destinationStatus(),null)
 })

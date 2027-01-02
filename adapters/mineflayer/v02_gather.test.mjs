@@ -1,3 +1,4 @@
+import { observeCollections } from './v02_collection.mjs'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
@@ -21,7 +22,7 @@ function scene (mode = 'both', item = 'oak_log', blockName='oak_log', terrain = 
   const log = { position: at, name: blockName, stateId: 22 }
   const air = { position: at, name: 'air', stateId: 0 }
   const actor = { id: 2, onGround: true, position: new Point(0.5, 1, 0.5) }
-  const drop = { id: 4, position: new Point(0.5, 1, 0.8), getDroppedItem: () => ({ name: item }) }
+  const drop = { id: 4, name:'item', position: new Point(0.5, 1, 0.8), getDroppedItem: () => ({ name: item }) }
   const birth = { bornAt: 8 }
   let block = log, loaded = true, seen = true, alive = true, epoch = 1
   let digs = 0, stops = 0, finishPending = false
@@ -29,7 +30,7 @@ function scene (mode = 'both', item = 'oak_log', blockName='oak_log', terrain = 
   let duringReadiness = () => {}
   Object.assign(bot, {
     _client: new EventEmitter(), entity: actor, game: { gameMode: 'survival' },
-    health: 20, targetDigBlock: null, entities: { 4: drop },
+    health: 20, targetDigBlock: null, entities: { 2: actor, 4: drop },
     registry: { blocksByName: { air: { defaultState: 0 }, [blockName]: {} }, itemsByName: {[item]: {}} },
     blockAt: (p) => at.equals(p) ? block : p.equals(at.offset(0,1,0)) ? {name:'air',shapes:[]} : null,
     canDigBlock: () => true, digTime: () => 3000,
@@ -69,10 +70,16 @@ function scene (mode = 'both', item = 'oak_log', blockName='oak_log', terrain = 
     read: () => ({ blocks: seen ? row.observed_objects.blocks : [], adjacentWalls: seen ? row.observed_objects.adjacent_walls : [] })
   }, { handKnown: () => true, serverIncarnation: e => e === drop ? birth : null },
   () => { duringReadiness(); return alive }, mode)
+  const collectionFacts=[]
+  observeCollections(bot,e=>e===drop?birth:null,()=>alive?{actor,body_spawn:1,
+    sequence:10,level:columns.level(),epoch:columns.epoch()}:null,(fact,duplicate)=>{
+    if(!duplicate)collectionFacts.push(fact)
+    gather.noteCollection(fact,duplicate)
+  }, entity=>entity.getDroppedItem()?.name)
   bot.emit('inject_allowed')
   gather.before('native:before', row)
   return {
-    bot, at, drop, gather, row, onReadiness: fn => { duringReadiness = fn }, hide: () => { seen = false },
+    bot, at, drop, gather, row, collectionFacts, onReadiness: fn => { duringReadiness = fn }, hide: () => { seen = false },
     leave: () => { alive = false }, unload: () => { loaded = false }, renew: () => { epoch++ },
     done: () => {
       if (!finishPending) return false
@@ -579,4 +586,29 @@ test('ordinary observed stone beyond the adjacent wall survey shares the generic
   assert.equal(s.gather.proof('native:after:0'), null)
   s.bot._client.emit('block_change', {location: s.at, type: 0})
   assert.deepEqual(s.gather.proof('native:after:0').removed, [0, 2, 2])
+})
+
+test('collection during unrelated DIG is passive and not a block-removal result',()=>{
+  const s=scene('dig')
+  s.collect()
+  assert.equal(s.collectionFacts.length,1)
+  assert.equal(s.gather.proof('native:after:0'),null)
+  s.collect()
+  assert.equal(s.collectionFacts.length,1)
+})
+
+test('positive physical DIG qualification admits ordinary plant and rejects changed tool at boundary', async () => {
+  const s = scene('both','oak_log','short_grass')
+  const { digQualification } = await import('./v02_gather.mjs')
+  const columns = { has: () => true }
+  const positive = digQualification(s.bot, columns, s.at, 'short_grass')
+  assert.deepEqual(positive.signature, [22,-1,3000])
+  s.bot.canDigBlock = () => false
+  assert.equal(digQualification(s.bot, columns, s.at, 'short_grass'), null)
+  s.bot.canDigBlock = () => true
+  s.bot.digTime = () => 7000
+  assert.equal(digQualification(s.bot, columns, s.at, 'short_grass'), null)
+  s.bot.digTime = () => 1000
+  s.bot.heldItem = {type:77}
+  assert.deepEqual(digQualification(s.bot, columns, s.at, 'short_grass').signature, [22,77,1000])
 })

@@ -2,13 +2,13 @@
 
 import re
 from dataclasses import dataclass, field
-from math import hypot
+from math import hypot, isfinite
 
 from .observations import observed_entity_kind
+from .prerequisites import item_name
 
 WALK_STRENGTH = 0.06  # An ordinary weak option, below this trial's first-look interest.
 APPROACH_GOAL = "exploration:APPROACH_ENTITY:self"
-APPROACH_FRESH_FRAMES = 64
 _DIRECTIONS = {"forward": "正面", "left": "左", "right": "右", "back": "後ろ"}
 _DESTINATION = re.compile(
     r"place:([1-9][0-9]{0,15}):(0|-?[1-9][0-9]{0,7}):(0|-?[1-9][0-9]{0,3}):(0|-?[1-9][0-9]{0,7})"
@@ -17,7 +17,7 @@ FRONTIER_DISTANCE = 16
 FRONTIER_ARRIVAL_MIN = 15.35
 _ROUTE_KEY = re.compile(r"[0-9a-f]{64}")
 _SUBJECT = re.compile(r"subject:(0|[1-9][0-9]{0,15}):([1-9][0-9]{0,15})")
-_MAX_APPROACHES = 16
+APPROACH_OFFER_LIMIT = 16
 _FRONTIER = re.compile(r"frontier:([1-9][0-9]{0,15}):(?:(forward|left|right|back):)?16")
 MOVE_DESTINATION_LIMIT_SECONDS = 120
 MOVE_DESTINATION_MAX_SEGMENTS = 80
@@ -26,7 +26,7 @@ MOVE_STOP_CAUSES = frozenset({
     "SUPPORT", "FOOT_CLEARANCE", "HEAD_CLEARANCE", "TERRAIN_UNKNOWN",
     "ENTITY_OCCUPIED", "ENTITY_UNKNOWN", "NO_ROUTE", "STANCE", "JUMP_ALIGNMENT",
     "JUMP_CLEARANCE", "DESCENT_ALIGNMENT", "TARGET_LOST", "DISTANCE_LIMIT", "TIME_LIMIT", "NO_PROGRESS",
-    "PLAN_NO_PROGRESS", "CONTROL_NO_PROGRESS", "INTERRUPTED",
+    "PLAN_NO_PROGRESS", "CONTROL_NO_PROGRESS", "INTERRUPTED", "MODEL_UNSUPPORTED",
 })
 # Correlated no-effect START refusals: physical route and subject observation
 # are deliberately distinct. Both use the same existing durable close path.
@@ -47,6 +47,26 @@ MOVE_DESTINATION_RESULTS = {
     "NO_PROGRESS": ("FAILED", "DESTINATION_NO_PROGRESS"),
     "LIMIT": ("UNKNOWN", "DESTINATION_LIMIT"),
 }
+
+
+@dataclass(frozen=True)
+class ReflexInput:
+    """Exact sampled directional input, not a walking grant or movement effect."""
+    source_seq: int
+    control: str
+    dx: float
+    dz: float
+
+    @property
+    def direction_xz(self):
+        return self.dx, self.dz
+
+    def valid(self, sequence=None):
+        return ((sequence is None or sequence == self.source_seq)
+                and type(self.source_seq) is int and 0 < self.source_seq < 2**53
+                and type(self.control) is str and self.control in _DIRECTIONS
+                and all(type(v) in (int, float) and isfinite(v) for v in (self.dx, self.dz))
+                and abs(hypot(self.dx, self.dz) - 1) <= 1e-8)
 
 
 def _valid_place(seq, x, y, z):
@@ -213,6 +233,48 @@ class ApproachSubject:
 
 
 @dataclass(frozen=True)
+class ItemCollection:
+    """One observed collection of the bound drop; server quantity, no inferred arrival."""
+
+    entity_id: int
+    born_seq: int
+    item: str
+    count: int
+
+    @property
+    def subject(self):
+        return ApproachSubject(self.entity_id, self.born_seq)
+
+    def valid(self, sequence):
+        return (
+            type(self.entity_id) is int and 0 <= self.entity_id < 2**53
+            and type(self.born_seq) is int and 0 < self.born_seq <= sequence
+            and item_name(self.item)
+            and type(self.count) is int and 1 <= self.count <= 64
+        )
+
+
+@dataclass(frozen=True)
+class ScopedItemCollection:
+    collector_id: int
+    body_spawn: int
+    level: str
+    epoch: int
+    collection: ItemCollection
+
+    def valid(self, sequence):
+        return (
+            type(self.collector_id) is int and 0 <= self.collector_id < 2**53
+            and type(self.body_spawn) is int and 0 < self.body_spawn < sequence
+            and type(self.level) is str and re.fullmatch(r"[a-z0-9_.:/-]{1,128}", self.level) is not None
+            and type(self.epoch) is int and 0 < self.epoch < 2**53
+            and type(self.collection) is ItemCollection and self.collection.valid(sequence - 1)
+            and self.body_spawn <= self.collection.born_seq
+            and self.collector_id != self.collection.entity_id
+        )
+
+
+@dataclass(frozen=True)
 class ApproachArrival:
     """Current subject cell, not a new grant or replacement target."""
 
@@ -302,7 +364,7 @@ def valid_walk_destination(value, observed_sequence=None):
 
 
 def valid_approaches(values, observed_sequence=None):
-    return type(values) is tuple and len(values) <= _MAX_APPROACHES and all(
+    return type(values) is tuple and len(values) <= APPROACH_OFFER_LIMIT and all(
         valid_walk_destination(dest, observed_sequence) and dest.tracked_identity for dest in values
     ) and len({dest.subject for dest in values}) == len(values)
 

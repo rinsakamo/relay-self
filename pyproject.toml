@@ -20,7 +20,9 @@ version = "0.2.0.dev1"
 requires-python = ">=3.12"
 
 [project.optional-dependencies]
-console = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
+console = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1", "aiohttp>=3.14,<4"]
+aituber = ["uvicorn>=0.34,<1", "websockets>=13,<16"]
+semantic-recall = ["numpy>=1.26,<2.6", "openvino>=2026.5.1,<2027", "tokenizers>=0.22,<1"]
 
 [tool.setuptools.package-data]
 relay_v02 = ["console_assets/*", "world_profiles/*.json"]

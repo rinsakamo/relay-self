@@ -220,7 +220,7 @@ function render(value, operationStatus) {
       basis:l1.basis, options:l1.presented, selected:l1.selected, status:l1.status,
       run_id:l1.run_id, applied_run_id:l1.applied_run_id});
     card("L2 · 検証状態", l2 && {profile:l2.profile, input_sequence:l2.input_sequence,
-      run_id:l2.run_id, status:l2.status});
+      run_id:l2.run_id, status:l2.status, reply_audit:l2.reply_audit});
     card("実行中のRun", data.active);
     card("反射", data.reflex_active == null ? null : data.reflex_active ? "実行中" : "待機中");
     card("直近の実行結果", data.results);

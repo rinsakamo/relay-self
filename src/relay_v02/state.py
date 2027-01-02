@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from . import dev_trace as trace
 from .observations import OPTIONAL, REQUIRED, valid_value
+from .relationship import REACTIONS, RELATIONSHIP_EVENTS
 
 
 def now():
@@ -449,6 +450,8 @@ class Continuity:
         )
         current = None
         sessions = set()
+        talk_progress = {}
+        talk_requests = set()
         for seq, event in enumerate(state.history, discarded + 1):
             require(isinstance(event, dict))
             session = event["session_id"]
@@ -478,6 +481,65 @@ class Continuity:
                     and type(body["body_epoch"]) is int and body["body_epoch"] > 0
                     and type(body["frame_sequence"]) is int and body["frame_sequence"] >= 0
                 )
+                continue
+            if kind in RELATIONSHIP_EVENTS:
+                body = event["payload"]
+                response = kind == "SPEECH_RESPONSE_OBSERVED"
+                base = {"target", "speech_sequence", "frame_sequence", "route", "response_to"}
+                # Older contact events deliberately omit text; accept them on
+                # restore without turning the missing text into conversation.
+                has_text = isinstance(body, dict) and "text" in body
+                if response or has_text:
+                    base.add("text")
+                scoped = isinstance(body, dict) and set(body) == base | {"relationship", "reaction"}
+                require(
+                    event["source"] == "Perception" and isinstance(body, dict)
+                    and (scoped or (response or has_text) and set(body) == base)
+                    and (not scoped or body["relationship"] is True
+                         and (body["reaction"] is None or response and body["reaction"] in REACTIONS))
+                    and all(nonempty(body[key]) and len(body[key]) <= 512
+                            for key in ("target", "route") + (("text",) if response or has_text else ()))
+                    and (valid_id(body["response_to"]) if response else body["response_to"] is None)
+                    and all(type(body[key]) is int and body[key] >= 0
+                            for key in ("speech_sequence", "frame_sequence")),
+                    "invalid observed speech response",
+                )
+                continue
+            if kind == "SPEECH_SENT":
+                body = event["payload"]
+                require(event["source"] == "Execution" and type(body) is dict
+                        and set(body) - {"relationship", "talk_episode", "segment_index", "audience_kind", "audience_members"}
+                            == {"target", "route", "speech_sequence", "text", "request_id"}
+                        and (set(body) & {"talk_episode", "segment_index", "audience_kind", "audience_members"}
+                             in (set(), {"talk_episode", "segment_index", "audience_kind", "audience_members"}))
+                        and ("talk_episode" not in body or (valid_id(body["talk_episode"])
+                             and type(body["segment_index"]) is int and 1 <= body["segment_index"] <= 8
+                             and type(body["audience_members"]) is list and len(body["audience_members"]) <= 8
+                             and all(nonempty(actor) and len(actor) <= 512 for actor in body["audience_members"])
+                             and len(set(body["audience_members"])) == len(body["audience_members"])
+                             and ((body["audience_kind"] == "INDIVIDUAL" and body["audience_members"] == [body["target"]])
+                                  or (body["audience_kind"] == "GROUP" and len(body["audience_members"]) >= 2
+                                      and body["target"] == "talk:GROUP")
+                                  or (body["audience_kind"] in ("ALL","SELF") and not body["audience_members"]
+                                      and body["target"] == "talk:" + body["audience_kind"]))))
+                        and ("relationship" not in body or body["relationship"] is True)
+                        and all(nonempty(body[k]) and len(body[k]) <= 512
+                                for k in ("target", "route", "text"))
+                        and type(body["speech_sequence"]) is int and body["speech_sequence"] >= 0
+                        and valid_id(body["request_id"]), "invalid delivered speech event")
+                if "talk_episode" in body:
+                    key = session, body["talk_episode"]
+                    receipt = session, body["request_id"]
+                    evidence = (body["target"], body["route"], body["speech_sequence"],
+                                body["audience_kind"], tuple(body["audience_members"]))
+                    ordinal = body["segment_index"]
+                    previous = talk_progress.get(key)
+                    require(receipt not in talk_requests
+                            and (previous == (ordinal - 1, evidence) if previous is not None
+                                 else ordinal == 1 or discarded > 0),
+                            "invalid TALK delivery progression")
+                    talk_progress[key] = ordinal, evidence
+                    talk_requests.add(receipt)
                 continue
             require(event["source"] in ("Execution", "Reflex"))
             require(kind in ("SELECTED", "RUN_STARTED", "RUN_ENDED"))

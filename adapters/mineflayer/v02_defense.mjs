@@ -1,5 +1,6 @@
 // A shield use is a bounded input, not proof of blocking a hit. Only applied
-// own-body server metadata can corroborate activation and release.
+// own-body server metadata can corroborate shield activation and server-side
+// inactivity; the local physical writer has a separate, fresh release boundary.
 export const BRACE_EFFECT = 'brace_item'
 
 export function nativeDefense(bot, identity, handKnown, changed = () => {}, wait = ms => new Promise(r => setTimeout(r, ms))) {
@@ -21,16 +22,20 @@ export function nativeDefense(bot, identity, handKnown, changed = () => {}, wait
   }
   function flags() {
     const body = own()
-    return same(observation?.body, body) ? observation.flags : null
+    if (!same(observation?.body, body)) return null
+    // A sample predating our release is no longer a current use-state claim.
+    const t = terminal
+    if (same(t?.body, body) && t.released !== null && observation.serial <= t.released) return null
+    return observation.flags
   }
   function selected() {
     const h = hands()
-    return !h ? null : shield(h[0]) ? 0 : shield(h[1]) ? 1 : -1
+    return !h ? null : shield(h[1]) ? 1 : -1
   }
   function read() {
     const h = hands(), f = flags()
     return {
-      defense_available: h ? h.some(shield) : null,
+      defense_available: h ? shield(h[1]) : null,
       defense_active: f === null ? null : (f & 1) === 0 ? false :
         h ? shield(h[(f & 2) === 0 ? 0 : 1]) : null
     }
@@ -58,36 +63,45 @@ export function nativeDefense(bot, identity, handKnown, changed = () => {}, wait
     })
   })
   function releaseCurrent(command) {
-    const t = terminal
+    const t = terminal, f = flags()
+    // Successful synchronous deactivate, an exact live body, and a fresh
+    // readback of no local use writer. No missing server metadata is promoted
+    // to an idle observation. A newly observed active state still blocks.
     return !!t && t.id === command.action_id && t.generation === generation &&
-      t.released !== null && same(t.body, own()) && flags() !== null && (flags() & 1) === 0 &&
-      observation.serial > t.released
+      t.ended && same(t.body, own()) && bot.usingHeldItem === false &&
+      (f === null || (f & 1) === 0)
+  }
+  function serverReleased(command) {
+    return releaseCurrent(command) && flags() !== null && (flags() & 1) === 0 &&
+      observation.serial > terminal.released
   }
   return {
     read,
     invalidate() { generation++; observation = terminal = null },
     releaseCurrent,
-    used(command) { return releaseCurrent(command) && terminal.used ? true : null },
+    used(command) { return serverReleased(command) && terminal.used ? true : null },
     async perform(command, bound, current, markDispatched, markAuthorityReleased) {
       const body = own(), hand = selected(), startGeneration = generation
-      if (!body || !current() || bound.stage !== 'ready' || hand === null || hand < 0 ||
-          bound.defense?.defense_available !== true || bound.defense?.defense_active !== false ||
-          flags() === null || (flags() & 1) !== 0 || bot.usingHeldItem !== false ||
+      const f = flags()
+      if (!body || !current() || bound.stage !== 'ready' || hand !== 1 ||
+          bound.defense?.defense_available !== true || bound.defense?.defense_active === true ||
+          (f !== null && (f & 1) !== 0) || bot.usingHeldItem !== false ||
           typeof bot.activateItem !== 'function' || typeof bot.deactivateItem !== 'function')
         throw new Error('defense_unavailable')
       bound.stage = BRACE_EFFECT
-      const t = {body, hand, generation, id: command.action_id, started: serial, released: null, used: false}
+      const t = {body, hand, generation, id: command.action_id, started: serial, released: null, ended: false, used: false}
       terminal = t
       const valid = () => generation === startGeneration && same(body, own()) && current()
       markDispatched()
       try {
-        bot.activateItem(hand === 1)
+        bot.activateItem(true)
         // Hold for a bounded interval; this is only input duration.
         await wait(350)
       } finally {
         if (!valid()) throw new Error('defense_body_changed')
         t.released = serial
         bot.deactivateItem()
+        t.ended = true
         // Both synchronous writes returned, no deferred writer remains.
         markAuthorityReleased()
       }

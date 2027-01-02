@@ -99,7 +99,7 @@ def test_read_only_resolution_requires_fresh_same_heading_authority():
     asyncio.run(case())
 
 
-def test_recent_intent_evidence_does_not_permanently_block_new_material():
+def test_pending_intent_is_bounded_by_current_direction_and_new_material():
     p, cap = setup()
     for i in range(1, 71):
         row = frame(i)
@@ -110,7 +110,7 @@ def test_recent_intent_evidence_does_not_permanently_block_new_material():
         intent, = offers(cap)
         assert cap.admit_move_intent(intent)
         assert not offers(cap)
-    assert len(cap._attempted_intents) == 64
+    assert len(cap._pending_move_intents) == 1
     row = frame(71)
     direction, = row.move_intent_directions
     publish(p, cap, replace(row, move_intent_directions=(
@@ -586,35 +586,35 @@ def test_selected_unknown_escape_positive_grant_keeps_original_danger_when_neare
     assert qualified.skill.target == frontier_target(2, "left")
 
 
-def test_exact_unknown_read_reopens_only_on_fresh_observed_confidence_crossing():
+def test_exact_unknown_read_waits_for_new_material_not_a_confidence_crossing():
     p, cap = setup()
     start = 100_000
     publish(p, cap, replace(frame(1), observed_at=start))
     candidate, = offers(cap)
     assert cap.admit_move_intent(candidate)
     cap.finish_move_intent(candidate, "MOVE_INTENT_TERRAIN_UNKNOWN")
-    # Hundreds of identical frames and a backwards time source are not new
-    # material, and one read does not confer physical authority.
-    for seq, at in ((2, start - 1), (3, start), (4, start + 59_999)):
+    # Age, backwards clocks and repeated observations are not new material.
+    for seq, at in ((2, start-1), (3, start), (4, start+1000),
+                    (5, start+60000), (6, start+6000000)):
         publish(p, cap, replace(frame(seq), observed_at=at))
         assert not offers(cap) and walk_grant(p) is None
-    publish(p, cap, replace(frame(5), observed_at=start + 60_000))
+    # Changed material creates a new read-only possibility, never a grant.
+    publish(p, cap, replace(frame(7, digest="b"), observed_at=start+6000001))
     retry, = offers(cap)
-    assert retry.skill.target == candidate.skill.target
+    assert retry.skill.target != candidate.skill.target
     assert retry.view()["exploration_move"]["first_step"] == "UNCONFIRMED"
     assert cap.admit_move_intent(retry)
     cap.finish_move_intent(retry, "MOVE_INTENT_TERRAIN_UNKNOWN")
-    # Prior negative evidence still has weight .5 at the second admission.
-    publish(p, cap, replace(frame(6), observed_at=start + 120_000))
+    # Positive blockage cannot be revived by age.
+    publish(p, cap, replace(frame(8, status="BLOCKED"), observed_at=start+6000002))
     assert not offers(cap)
-    publish(p, cap, replace(frame(7), observed_at=start + 156_000))
-    assert offers(cap)
-    # A positively blocked direction is not revived by aging.
-    publish(p, cap, replace(frame(8, status="BLOCKED"), observed_at=start + 600_000))
-    assert not offers(cap)
+    # A subsequent independent positive observation is immediately eligible.
+    publish(p, cap, replace(frame(9, actual=True), observed_at=start+6000003))
+    assert walk_grant(p) == 9
+    assert any(c.frontier is not None for c in cap.candidates(goal_limit=None))
 
 
-def test_fresh_observed_retry_is_not_timer_or_ordinary_physical_retry():
+def test_observed_material_change_wakes_normal_context_without_timer_or_physical_grant():
     from relay_v02.decision import Context
     from relay_v02.state import Continuity, Soul, Understanding
 
@@ -628,18 +628,18 @@ def test_fresh_observed_retry_is_not_timer_or_ordinary_physical_retry():
     publish(p, cap, replace(frame(2), observed_at=1001))
     close = ctx.observe_body_opportunities(ctx.decision_choices)
     assert close == ((), False)
-    for seq, at in ((3, 20_000), (4, 60_999)):
+    for seq, at in ((3, 20_000), (4, 60_999), (5, 61_000), (6, 600_000)):
         publish(p, cap, replace(frame(seq), observed_at=at))
         assert ctx.observe_body_opportunities(ctx.decision_choices) is None
-    publish(p, cap, replace(frame(5), observed_at=61_000))
+    publish(p, cap, replace(frame(7, digest="b"), observed_at=600001))
     choices, opened = ctx.observe_body_opportunities(ctx.decision_choices)
     assert opened and len(choices) == 1 and choices[0].move_intent is not None
     assert walk_grant(p) is None
-    # L1 retains its real DEFER choice on the reopened evidence. Aging alone
-    # cannot undo it after that conscious choice.
     options = ctx.compile(4096)[1]
     assert ctx.note_defer(ctx.deferred_offer(options))
-    publish(p, cap, replace(frame(6), observed_at=160_000))
+    publish(p, cap, replace(frame(8, digest="b"), observed_at=600001+7500))
     assert not ctx.presentable()
-    publish(p, cap, replace(frame(7, digest="b"), observed_at=160_001))
-    assert ctx.presentable()
+    publish(p, cap, replace(frame(9, digest="b"), observed_at=600001+600000))
+    assert not ctx.presentable()
+    publish(p, cap, replace(frame(10, actual=True), observed_at=600002+600000))
+    assert ctx.presentable() and walk_grant(p) == 10

@@ -27,6 +27,27 @@ function safeDigCell(bot, columns, at, wall) {
 const underReach = (bot, at) =>
   at.offset(0.5, 0.5, 0.5).distanceTo(bot.entity.position.offset(0, 1.6, 0)) <= 4
 
+// Same loaded, safe, reachable physical predicate is used for observation
+// and the final before-effect read, including ordinary non-solid plants.
+export function digQualification(bot, columns, at, material, wall=false, report=()=>{}) {
+  const unavailable = reason => { report(reason); return null }
+  try {
+    if (!columns.has(at)) return unavailable('column')
+    if (!safeDigCell(bot, columns, at, wall)) return unavailable('cell_safety')
+    if (!underReach(bot, at)) return unavailable('reach')
+    const block = bot.blockAt(at, false)
+    if (block?.name !== material || !bot.registry?.blocksByName?.[material] ||
+        !Number.isSafeInteger(block.stateId)) return unavailable('block_identity')
+    if (bot.canDigBlock(block) !== true) return unavailable('can_dig_block')
+    const ms = bot.digTime(block)
+    if (!Number.isFinite(ms) || ms < 0) return unavailable('unreadable_duration')
+    if (ms > maxDigMs - 500) return unavailable('duration')
+    const tool = bot.heldItem?.type ?? -1
+    if (!Number.isSafeInteger(tool)) return unavailable('tool_identity')
+    return { block, signature: [block.stateId, tool, ms] }
+  } catch { return unavailable('unreadable') }
+}
+
 export function gatherObserver (bot, columns, environment, inventory, ready, mode) {
   let current = null, active = null, generation = 0
   const live = mark => ready() && mark !== null && bot.entity === mark.actor &&
@@ -151,28 +172,20 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
       const matches = records.filter(record => Number.isSafeInteger(record) && (record & 4095) === offset)
       if (matches.length) confirmServerCell(at, matches.length === 1 ? Math.floor(matches[0] / 4096) : null)
     })
-    bot._client.on('collect', packet => {
-      const mark = current
-      if (!live(mark) || packet?.collectorEntityId !== mark.actor.id ||
-          !Number.isSafeInteger(packet.pickupItemCount) || packet.pickupItemCount <= 0 ||
-          packet.pickupItemCount > 64) return
-      const d = mark.drops.get(packet.collectedEntityId)
-      if (!d || inventory.serverIncarnation(d.entity) !== d.birth ||
-          bot.entities?.[d.entity.id] !== d.entity) return
-      try {
-        if (d.entity.getDroppedItem()?.name !== d.item) return
-      } catch {
-        return  // Metadata became unknown; no item identity is inferred.
-      }
-      // Refuse duplicate/partial ambiguity for the same witnessed incarnation.
-      const id = d.entity.id
-      mark.collected.set(id, mark.collected.has(id) ? null : {
-        entity_id: id, born_seq: d.birth.bornAt, count: packet.pickupItemCount
-      })
-    })
+
   })
 
   return {
+    noteCollection(fact,duplicate=false) {
+      const mark=current, proof=fact?.collection
+      if (!live(mark) || !proof || fact.collector_id!==mark.actor.id ||
+          fact.level!==mark.level || fact.epoch!==mark.epoch) return
+      const d=mark.drops.get(proof.entity_id)
+      if (!d || d.item!==proof.item || d.birth.bornAt!==proof.born_seq ||
+          bot.entities?.[proof.entity_id]!==d.entity || inventory.serverIncarnation(d.entity)!==d.birth) return
+      mark.collected.set(proof.entity_id, duplicate || mark.collected.has(proof.entity_id) ? null :
+        {entity_id:proof.entity_id,born_seq:proof.born_seq,count:proof.count})
+    },
     cancel,
     cancelRequest ({ action_id: action, witness }) {
       if (current?.id !== witness || action !== witness.slice(0, -7) + ':dig_block') return
@@ -189,7 +202,7 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
       if (!objects || snapshot.readiness?.hand !== true || snapshot.readiness?.nearby !== true ||
           snapshot.nearby_entities_coverage.truncated) return
       const mark = { id, generation, actor: bot.entity, level: objects.level, epoch: objects.epoch,
-        blocks: objects.blocks, adjacentWalls: objects.adjacent_walls ?? [],
+        blocks: objects.blocks, grants: objects.dig_grants, adjacentWalls: objects.adjacent_walls ?? [],
         drops: new Map(), collected: new Map(), dig: null }
       if (!live(mark)) return
       if (mode !== 'dig') {
@@ -231,12 +244,14 @@ export function gatherObserver (bot, columns, environment, inventory, ready, mod
       if (!(wall ? (sight.adjacentWalls ?? []) : sight.blocks).some(seen) || !columns.has(at)) {
         throw new Error('dig_visibility_lost')
       }
-      const block = bot.blockAt(at, false)
-      if (block?.name !== material || !bot.registry?.blocksByName?.[material] || !Number.isSafeInteger(block.stateId) ||
-          !underReach(bot, at) || !bot.canDigBlock(block) ||
-          !Number.isFinite(bot.digTime(block)) || bot.digTime(block) > maxDigMs - 500) {
-        throw new Error('dig_block_unavailable')
+      let reason
+      const qualified = digQualification(bot, columns, at, material, !!wall, code => { reason = code })
+      const grant = mark.grants?.find(row => sameCell(row, at) && row.block === material)
+      if (!qualified || (mark.grants !== undefined &&
+          (!grant || grant.signature.some((value, i) => value !== qualified.signature[i])))) {
+        throw new Error('dig_block_unavailable:' + (reason ?? 'grant_changed'))
       }
+      const { block } = qualified
       witness.stage = 'dig_block'
       const dig = mark.dig = {
         actor: mark.actor, level: mark.level, epoch: mark.epoch, block, initialState: block.stateId, wall: !!wall,

@@ -1,4 +1,4 @@
-"""Static unknown routes cannot permanently consume a real Self's cognition."""
+"""Static unknown routes wait for positive new evidence in the ordinary Self loop."""
 import asyncio
 from dataclasses import replace
 
@@ -46,7 +46,7 @@ class UnknownRoutes(Flat):
 
 
 @pytest.mark.parametrize("reason,n", [("TERRAIN_UNKNOWN",4),("HEAD_CLEARANCE",2),("NO_ROUTE",1)])
-def test_ordinary_runtime_reopens_unknown_after_sixty_observed_seconds(tmp_path, reason, n):
+def test_ordinary_runtime_reopens_unknown_on_material_change_not_elapsed_time(tmp_path, reason, n):
     async def scenario():
         world, backend = UnknownRoutes(reason, n), Trace(choose="MOVE")
         root = tmp_path / "self"
@@ -56,36 +56,45 @@ def test_ordinary_runtime_reopens_unknown_after_sixty_observed_seconds(tmp_path,
             # Spend one selected read per actual unknown binding, never a write.
             await until(lambda: len(world.reads) == n and len(events(session,"RUN_ENDED")) >= n)
             assert len({target for target, _ in world.reads}) == n
-            for offset in (10_000, 20_000, 50_000, 59_999):
+            for offset in (10_000, 20_000, 50_000, 59_999, 60_000, 120_000, 600_000):
                 world.at = 1_000 + offset
                 await session.perception.wait_through(world.publish())
             await asyncio.sleep(.02)
             assert len(world.reads) == n
             assert not session.execution.cognition.context.presentable()
-            # New time-qualified observation opens ordinary L1 and the read
-            # only attempt. The former continuity refusal cannot veto it.
-            world.at = 61_000
+
+            # Actual changed direction evidence reopens that read immediately.
+            world.at += 1
+            world.directions = (replace(world.directions[0], evidence_key="e"*64), *world.directions[1:])
             await session.perception.wait_through(world.publish())
-            await until(lambda: len(world.reads) == 2*n and len(events(session,"RUN_ENDED")) >= 2*n)
+            await until(lambda: len(world.reads) == n+1 and len(events(session,"RUN_ENDED")) >= n+1)
             assert all(row["reason"].startswith("MOVE_INTENT_") and row["outcome"] is None
                        for row in events(session,"RUN_ENDED"))
             assert not world.operations
-            # A second same-evidence attempt remains suppressed longer. A
-            # real change to another unknown evidence key does not need to wait.
-            world.at += 60_000
+
+            # Even the changed but still unconfirmed result now waits again.
+            world.at += 600_000
             await session.perception.wait_through(world.publish())
             await asyncio.sleep(.02)
-            assert len(world.reads) == 2*n
-            world.directions = (replace(world.directions[0], evidence_key="e"*64), *world.directions[1:])
-            backend.choose = None  # Keep the agent's ordinary DEFER freedom.
+            assert len(world.reads) == n+1
+
+            # L1 may DEFER a further genuinely new read-only binding.
+            world.directions = (replace(world.directions[0], evidence_key="f"*64), *world.directions[1:])
+            backend.choose = None
             await session.perception.wait_through(world.publish())
             await until(lambda: session.execution.defers >= 1)
             number = len(backend.prompts)
-            world.at += 600_000
+            for offset in (1000, 7500, 60_000, 600_000):
+                world.at += offset
+                await session.perception.wait_through(world.publish())
+            await asyncio.sleep(.02)
+            assert len(world.reads) == n+1 and len(backend.prompts) == number
+
+            # Positively observed blockage never becomes a timed opportunity.
             world.directions = tuple(replace(row,status="BLOCKED",reason="SUPPORT") for row in world.directions)
             await session.perception.wait_through(world.publish())
             await asyncio.sleep(.02)
-            assert len(world.reads) == 2*n and len(backend.prompts) == number
+            assert len(world.reads) == n+1 and len(backend.prompts) == number
             assert not world.operations
         finally:
             stop.set()

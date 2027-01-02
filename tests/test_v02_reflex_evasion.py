@@ -55,8 +55,10 @@ class HazardChild(WalkChild):
         super().__init__(journal, case)
         self.start_seen = asyncio.Event()
         self.finish = asyncio.Event()
+        self.direct_active = False
+        self.readback_case = None
 
-    def emit(self, kind, request_id=None):
+    def emit(self, kind, request_id=None, *, direct=None, refusal=None, release=False):
         self.seq += 1
         row = incoming(self.seq, site=self.site, kind=kind, z=self.coords[1])
         row["snapshot"]["position"]["x"] = self.coords[0]
@@ -78,6 +80,17 @@ class HazardChild(WalkChild):
                  "position": {"x": 2, "y": 64, "z": 4}}
             ]
             row["snapshot"]["nearby_entities_coverage"]["candidate_count"] = 1
+        if direct is not None or refusal is not None:
+            row["snapshot"]["footing"] = None
+            if direct is not None:
+                row["snapshot"]["reflex_input"] = direct
+            else:
+                row["snapshot"]["reflex_input_refusal"] = refusal
+        if release:
+            row["snapshot"]["footing"] = None
+            row["snapshot"]["control_release"] = dict(
+                action_id=request_id.rsplit(":after:", 1)[0] + ":stop",
+                actor=row["snapshot"]["actor"])
         parsed = parse_mineflayer_line(json.dumps(row), move=CONFIGURED.move)
         snapshot = parsed.snapshot
         sign = 1 if self.case == "crossed" and request_id and request_id.endswith(":before") else -1
@@ -96,37 +109,54 @@ class HazardChild(WalkChild):
         )))
 
     async def send_set_control(self, key, **fields):
-        if self.case in ("native-unissued", "native-unknown", "alternatives"):
+        if not self.direct_active:
+            await super().send_set_control(key, **fields)
+        else:
             _, state, stored = rows(self.journal.path)[0]
             assert state == "PREPARED_UNRESOLVED"
-            footing = json.loads(stored)["footing"]
+            bound = json.loads(stored)
+            assert "footing" not in bound and bound["reflex_input"]["source_seq"] == self.fresh_source
             assert fields == dict(control="left", state=True, pulse_ms=200, witness=self.probes[-1],
-                                  step_seq=2, remaining=pytest.approx(1))
+                                  step_seq=self.fresh_source, remaining=pytest.approx(1))
             self.sent.append("start")
-            if self.case == "alternatives":
-                assert footing["walk"]["frontiers"] and footing["walk"]["approaches"]
-                assert footing["walk"]["fixed_destinations"]
-                self.site = dict(self.site, issued=True)
-                self.ack(key, "set_control")
-            else:
-                # The actual JavaScript admission cases are tested separately;
-                # here the typed transport result exercises Runtime/WAL only.
-                self.site = None
+            mode = self.readback_case or self.case
+            if mode in ("native-unissued", "native-unknown", "unissued"):
                 self.seq += 1
                 self.inbox.put_nowait(MineflayerEffectResult(
                     "native", self.seq, key, "set_control", "rejected", "move_start_DIRECT_STANCE_CHANGED",
-                    "NOT_APPLIED" if self.case == "native-unissued" else None,
+                    "NOT_APPLIED" if mode != "native-unknown" else None,
                 ))
-        else:
-            await super().send_set_control(key, **fields)
+            else:
+                self.ack(key, "set_control")
         self.start_seen.set()
 
     async def send_observe(self, key, **kwargs):
         direction = kwargs.pop("retreat_direction", None)
         if direction is not None:
             assert key.endswith(":before") and len(direction) == 2
+            self.probes.append(key)
+            self.direct_active = True
+            self.fresh_source = self.seq + 1
+            mode = self.readback_case
+            if mode == "missing":
+                self.emit("probe", key, refusal="KNOWN_HAZARD")
+            else:
+                sign = -1 if mode == "opposite" else 1
+                direct = dict(source_seq=self.fresh_source, control="left",
+                              dx=sign * DIAGONAL, dz=sign * DIAGONAL)
+                self.emit("probe", key, direct=direct)
+            return
         if ":after:" in key and not self.finish.is_set():
             await self.finish.wait()
+        if ":after:" in key and self.direct_active:
+            self.probes.append(key)
+            self.tick += 20
+            if self.case != "native-unknown":
+                self.coords = tuple(x + .64 * DIAGONAL for x in self.coords)
+                self.emit("probe", key, release=True)
+            else:
+                self.emit("probe", key)
+            return
         await super().send_observe(key, **kwargs)
 
 
@@ -205,7 +235,7 @@ def test_native_damage_evasion_is_one_direct_step_while_l1_waits(tmp_path, monke
             assert result[0]["stimulus_sequence"] == damage.seq
             if case in ("progress", "alternatives"):
                 assert child.sent == ["start", "stop"] and journal.ready()
-                assert result[0]["reason"] == "OBSERVED_PROGRESS"
+                assert result[0]["reason"] == "REFLEX_INPUT_RELEASED"
             elif case == "native-unissued":
                 assert child.sent == ["start"] and journal.ready() and not rows(journal.path) and not world._hold
                 assert (result[0]["outcome"], result[0]["reason"]) == (None, "STALE_TARGET")
@@ -463,46 +493,13 @@ def test_native_post_damage_read_qualifies_only_fresh_direct_grant(tmp_path, mon
         before_reads = 0
 
         async def send_observe(self, key, **kwargs):
-            if key.endswith(":before") or key.endswith(":reflex"):
+            if kwargs.get("retreat_direction") is not None:
                 self.before_reads += 1
-                # The v19 real failure: first read had a positive token;
-                # a second preflight was withdrawn. No second preflight is
-                # necessary to reserve the exact current qualified witness.
-                self.fresh_source = self.seq + 1
-                self.site = offer(self.fresh_source) if self.before_reads == 1 and case != "missing" else None
-                if self.site and case == "opposite":
-                    self.site = offer(self.fresh_source, "right", -DIAGONAL, -DIAGONAL)
-                if self.site and case == "route_only":
+                self.readback_case = case
+                # An ordinary route-only offer must not suppress independent Reflex input.
+                if case == "route_only":
                     self.site = dict(self.site, walk=dict(self.site["walk"], route_only=True))
-            if kwargs.get("settled_step") is not None:
-                assert case == "applied" and kwargs["settled_step"] == self.fresh_source
-                assert key.endswith(":next") and self.journal.ready()
-                self.probes.append(key)
-                self.next_reads.append(key)
-                self.site = offer(self.seq + 1, "right", -DIAGONAL, -DIAGONAL)
-                self.emit("probe", key)
-                return
             await super().send_observe(key, **kwargs)
-
-        async def send_set_control(self, key, **fields):
-            # Refuse positively before any physical application. The target
-            # and WAL reservation must refer to the new genuine Native offer.
-            assert case in ("applied", "unissued")
-            assert self.before_reads == 1
-            assert fields["step_seq"] == self.fresh_source
-            assert fields["witness"] == self.probes[-1]
-            assert json.loads(rows(self.journal.path)[0][2])["footing"]["source_seq"] == self.fresh_source
-            self.sent.append("start")
-            if case == "applied":
-                self.site = dict(self.site, issued=True)
-                self.ack(key, "set_control")
-                return
-            self.site = None
-            self.seq += 1
-            self.inbox.put_nowait(MineflayerEffectResult(
-                "native", self.seq, key, "set_control", "rejected",
-                "move_start_DIRECT_STANCE_CHANGED", "NOT_APPLIED",
-            ))
 
     async def scenario():
         root = tmp_path / "self"
@@ -524,19 +521,20 @@ def test_native_post_damage_read_qualifies_only_fresh_direct_grant(tmp_path, mon
             assert sum(key.endswith(":before") for key in child.probes) == 1
             assert not any(key.endswith(":reflex") for key in child.probes)
             assert child.sent == {"applied": ["start", "stop"], "unissued": ["start"],
-                                  "missing": [], "opposite": [], "route_only": []}[case]
+                                  "missing": [], "opposite": [], "route_only": ["start", "stop"]}[case]
             assert journal.ready() and not world._hold
-            assert len(rows(journal.path)) == int(case == "applied")
+            assert len(rows(journal.path)) == int(case in ("applied", "route_only"))
             ended = [r for r in events(session, "RUN_ENDED") if r.get("pattern_id") == "EVADE"]
             assert len(ended) == 1
-            if case == "applied":
-                assert ended[0]["target"] == f"step:{child.fresh_source}"
-                assert ended[0]["offered_target"] == "step:2"
-                assert ended[0]["reason"] == "OBSERVED_PROGRESS"
+            if case in ("applied", "route_only"):
+                assert ended[0]["target"] == "step:2"
+                assert ended[0]["native_evidence"]["reflex_input"]["source_seq"] == child.fresh_source
+                assert ended[0]["reason"] == "REFLEX_INPUT_RELEASED"
             else:
                 # An attempted response is an intention, not physical START
                 # or a claimed effect. Negative controls have no settled move.
-                assert (ended[0]["reason"], ended[0]["outcome"]) == ("STALE_TARGET", None)
+                assert (ended[0]["reason"], ended[0]["outcome"]) == (
+                    "REFLEX_KNOWN_HAZARD" if case == "missing" else "STALE_TARGET", None)
         finally:
             backend.answer.set()
             child.finish.set()

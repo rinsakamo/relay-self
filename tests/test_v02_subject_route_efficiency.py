@@ -249,19 +249,27 @@ def test_same_route_subject_reacquires_only_after_complete_observed_absence(tmp_
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("reason,can_fade", [("ROUTE_UNCONFIRMED", True), ("ROUTE_UNKNOWN", True),
+@pytest.mark.parametrize("reason,can_requalify", [("ROUTE_UNCONFIRMED", True), ("ROUTE_UNKNOWN", True),
                                              ("SUBJECT_OBSERVATION_MISSING", False), ("ROUTE_BLOCKED", False)])
-def test_current_positive_subject_route_may_reopen_once_after_uncertain_refusal(tmp_path, reason, can_fade):
+def test_current_positive_subject_route_requires_relevant_loss_then_requalification(tmp_path, reason, can_requalify):
+    from relay_v02.perception import NearbySubject
     from relay_v02.plugins import MoveRouteRefusal
+    from relay_v02.walk import FrontierDirection
     from test_v02_b1_stop import events
 
     class Refused(Subjects):
         observed = 10_000
+        complete = True
 
         def publish(self, **kwargs):
             seq = super().publish(**kwargs)
             frame = self.frames.get_nowait()
-            self.frames.put_nowait(replace(frame, observed_at=self.observed))
+            walk = replace(frame.walk, frontiers_checked=True,
+                           frontiers=(FrontierDirection("forward", (0., 1.)),))
+            subjects = (NearbySubject(7, 1, "salmon", (0.,0.,8.), False),)
+            self.frames.put_nowait(replace(frame, walk=walk, observed_at=self.observed,
+                nearby_subjects=subjects, nearby_subjects_complete=self.complete, nearby_subjects_range=16,
+                subject_origin=(0.,64.,float(self.cell)), subject_scope=("minecraft:overworld",1)))
             return seq
 
         async def operate(self, operation, target, ref):
@@ -285,29 +293,37 @@ def test_current_positive_subject_route_may_reopen_once_after_uncertain_refusal(
             for n in range(20):
                 world.observed = 10_001 + n
                 await session.perception.wait_through(world.publish())
+            for at in (70_100,500_000,1_000_000):
+                world.observed = at
+                await session.perception.wait_through(world.publish())
+                assert not any(c.approach for c in ordinary_context_fit(ctx))
             assert len(world.operations) == 1
-            world.observed = 70_100
+            # Partial absence cannot attest a changed route qualification.
+            world.complete, world.qualified = False, ()
             await session.perception.wait_through(world.publish())
-            if can_fade:
+            world.complete, world.qualified = True, (7,)
+            await session.perception.wait_through(world.publish())
+            assert not any(c.approach for c in ordinary_context_fit(ctx))
+            assert len(world.operations) == 1
+            # A complete current assessment still observes the subject but
+            # has lost its route. Only its subsequent new positive proof can
+            # discharge the previous information wait.
+            world.qualified = ()
+            await session.perception.wait_through(world.publish())
+            world.qualified = (7,)
+            await session.perception.wait_through(world.publish())
+            if can_requalify:
                 await until(lambda: len(events(session, "RUN_ENDED")) >= 4)
-                assert len(world.operations) == 2
             else:
-                await asyncio.sleep(.05)
-                assert len(world.operations) == 1
-            # Independent repeat has reinforced; static new frames do not
-            # immediately reopen either an uncertain or physical refusal.
+                await asyncio.sleep(.025)
+            expected = 2 if can_requalify else 1
+            assert len(world.operations) == expected
             for _ in range(15):
                 await session.perception.wait_through(world.publish())
                 assert not any(c.approach for c in ordinary_context_fit(ctx))
-            expected = 2 if can_fade else 1
             assert len(world.operations) == expected
-            world.qualified = ()
-            world.observed = 500_000
-            await session.perception.wait_through(world.publish())
-            assert len(world.operations) == expected
-            assert not any(c.approach for c in ordinary_context_fit(ctx))
+            assert all(row["outcome"] is None for row in events(session, "RUN_ENDED"))
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)
-
     asyncio.run(scenario())

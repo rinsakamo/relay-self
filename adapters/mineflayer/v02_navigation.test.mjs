@@ -99,3 +99,49 @@ test('bounded avoidance and owner clearance cannot authorize blocked edge', () =
   assert.notEqual(planLocal(f.map(), start, new P(0, 1, 0)).status, 'ARRIVED')
   assert.equal(planLocal(f.map(), start, new P(1, 0, 1)).status, 'ARRIVED')
 })
+
+test('bounded extension finds an improving waypoint after a long verified U detour', () => {
+  const f = fixture()
+  const path = new Set(['0:0', '-1:0', '-2:0', '-3:0', '-4:0', '-4:1', '-4:2',
+    '-3:2', '-2:2', '-1:2', '0:2', '1:2', '1:1'])
+  for (let x = -6; x <= 3; x++) for (let z = -3; z <= 5; z++) {
+    if (!path.has(x + ':' + z)) f.put(new P(x, -1, z), 0)
+  }
+  const goal = new P(1,0,1)
+  const options = {radius:0, lookahead:true}
+  const checks = new Set()
+  const r = planLocal(f.map(), start, goal, {...options, eligible: (from,to) => {
+    const edge = navigationKey(from) + '>' + navigationKey(to)
+    assert(!checks.has(edge), 'detour must not requalify a previously tested edge')
+    checks.add(edge)
+    return true
+  }})
+  assert.equal(r.status,'STEP')
+  assert.deepEqual(pos(r.next),[-1,0,0])
+  assert.deepEqual(pos(r.following),[-2,0,0])
+  assert(navigationEdge(f.map(),start,r.next))
+  // The same target and geometric path, but the current first edge is
+  // rejected by the owner's physical proof. No detour grants it.
+  assert.notEqual(planLocal(f.map(), start, goal, {
+    ...options, eligible: (from,to) => from !== start || to.x !== -1
+  }).status,'STEP')
+  // And missing remote evidence never enables the improving waypoint.
+  f.unread.add(navigationKey(new P(1,-1,2)))
+  assert.equal(planLocal(f.map(),start,goal,options).status,'UNKNOWN')
+})
+
+test('standing and local reason refer to one exact column, not prior unrelated reads', () => {
+  const f = fixture()
+  const other = start.offset(10,0,0)
+  f.unread.add(navigationKey(other))
+  f.put(start,1)
+  const map = f.map()
+  assert.equal(map.cell(other),null)
+  assert.equal(map.incomplete(),true)
+  assert.deepEqual(map.assessStanding(start),{signature:null,reason:'FOOT_CLEARANCE'})
+  assert.equal(map.standing(start),null)
+  f.put(start,2)
+  assert.deepEqual(f.map().assessStanding(start),{signature:null,reason:'MODEL_UNSUPPORTED'})
+  f.put(start,0)
+  assert.deepEqual(f.map().assessStanding(start),{signature:'stone:1',reason:null})
+})

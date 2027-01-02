@@ -464,19 +464,25 @@ class MoveJournal:
         )
 
     def settle(self, ref: Ref, native_session: str, control: str, proof: MoveEvidence):
-        windows = _validate_evidence(ref, native_session, proof, control)
-        step = proof.before if proof.before.snapshot.footing is not None else None
+        direct = proof.before.snapshot.reflex_input is not None
+        if direct:
+            _validate_direct_release(ref, native_session, proof, control)
+            windows = None
+        else:
+            windows = _validate_evidence(ref, native_session, proof, control)
+        step = proof.before if direct or proof.before.snapshot.footing is not None else None
         evidence = json.dumps(
             {
-                "before": _record(proof.before),
+                "before": _record(proof.before, require_clock=not direct),
                 "start": proof.start.seq,
                 "stop": proof.stop.seq,
-                "after": [_record(item) for item in proof.after],
+                "after": [_record(item, require_clock=not direct) for item in proof.after],
                 "observed_monotonic_ns": proof.observed_ns,
                 "stop_ack_ns": proof.stop_ack_ns,
-                "quiet_start_seq": windows.anchor_seq,
-                "quiet_mid_seq": windows.mid_seq,
-            },
+            } | ({"reflex_input_released": True,
+                  "control_release": asdict(proof.after[0].snapshot.control_release)} if direct else {
+                "quiet_start_seq": windows.anchor_seq, "quiet_mid_seq": windows.mid_seq,
+            }),
             allow_nan=False,
         )
         with self._db() as db, db:
@@ -508,6 +514,12 @@ def _binding(ref, native, control, step):
     if step is None:
         return None
     _probe(step, native, _id(ref, "before"), -1)
+    direct = step.snapshot.reflex_input
+    if direct is not None:
+        if (step.snapshot.actor is None or direct.source_seq != step.seq
+                or not direct.valid(step.seq) or direct.control != control or step.snapshot.footing is not None):
+            raise MoveHold("unbound reflex input")
+        return json.dumps(_record(step, require_clock=False), allow_nan=False)
     site = step.snapshot.footing
     if site is None or (control != site.control and not (site.walk and any(
         d.control == control for d in site.walk.frontiers))) or site.issued or site.source_seq > step.seq:
@@ -521,11 +533,11 @@ def _binding(ref, native, control, step):
     return json.dumps(_record(step), allow_nan=False)
 
 
-def _record(observation):
+def _record(observation, *, require_clock=True):
     data = {
         "id": observation.request_id,
         "seq": observation.seq,
-        "tick": _tick(observation),
+        "tick": _tick(observation) if require_clock or observation.snapshot.time is not None else None,
         "position": _position(observation),
     }
     if observation.snapshot.footing is not None:
@@ -572,6 +584,9 @@ def _record(observation):
                 if approach.get("route_key") is None:
                     approach.pop("route_key", None)
                 approach.pop("tracked_identity", None)  # Derived from the wire list, not a wire field.
+        data["actor"] = asdict(observation.snapshot.actor)
+    if observation.snapshot.reflex_input is not None:
+        data["reflex_input"] = asdict(observation.snapshot.reflex_input)
         data["actor"] = asdict(observation.snapshot.actor)
     return data
 
@@ -670,6 +685,24 @@ def _issued_footings(site, control):
     return tuple(allowed)
 
 
+def _validate_direct_release(ref, native, evidence, control):
+    """An applied bounded input and independent release; no quiet pose or arrival."""
+    _binding(ref, native, control, evidence.before)
+    _ack(evidence.start, native, _id(ref, "start"), "set_control", evidence.before.seq)
+    _ack(evidence.stop, native, _id(ref, "stop"), "clear_controls", evidence.start.seq)
+    if (len(evidence.after) != 1 or len(evidence.observed_ns) != 1
+            or type(evidence.stop_ack_ns) is not int or type(evidence.observed_ns[0]) is not int
+            or not 0 <= evidence.stop_ack_ns < evidence.observed_ns[0]):
+        raise MoveHold("invalid reflex input release observation")
+    probe = evidence.after[0]
+    _probe(probe, native, _id(ref, "after:0"), evidence.stop.seq)
+    release = probe.snapshot.control_release
+    actor = evidence.before.snapshot.actor
+    if (actor is None or probe.snapshot.actor != actor or release is None
+            or release.actor != actor or release.action_id != _id(ref, "stop")):
+        raise MoveHold("reflex input release not independently proven")
+
+
 def _validate_evidence(ref, native, evidence, control=None):
     _probe(evidence.before, native, _id(ref, "before"), -1)
     _ack(evidence.start, native, _id(ref, "start"), "set_control", evidence.before.seq)
@@ -738,8 +771,10 @@ async def issue_move_dev(
             raise
         raise PreflightReadTimeout(_id(ref, "before")) from error
     _probe(before, native_session, _id(ref, "before"), -1)
-    _tick(before)
-    scope = {"step": before} if before.snapshot.footing is not None else {}
+    direct = before.snapshot.reflex_input is not None
+    if not direct:
+        _tick(before)
+    scope = {"step": before} if direct or before.snapshot.footing is not None else {}
     dispatch_phase(ref, "MOVE", "RESERVING", observed=before.seq)
     await reserve_before_dispatch(joined_io, journal.reserve, journal.discard_unissued,
                                   ref, native_session, control, **scope)
@@ -820,7 +855,7 @@ async def issue_move_dev(
                            certainty=stopped.dispatch)
     _ack(stopped, native_session, _id(ref, "stop"), "clear_controls", started.seq)
     stop_ack_ns = monotonic_ns()
-    windows = _Settling(before, stop_ack_ns)
+    windows = None if direct else _Settling(before, stop_ack_ns)
     proofs, observed_ns = [], []
 
     # Bound Runtime retains a single read owner across read-only timeouts.
@@ -866,6 +901,12 @@ async def issue_move_dev(
                 if watch_error is not None:
                     retirement = (probe, watch_error)
                     break
+                if direct:
+                    # The short input never waits for a grounded/quiet pose.
+                    # The exact same-body STOP release remains mandatory.
+                    if release_current is None or not release_current(probe):
+                        raise MoveHold("reflex control release not current")
+                    break
                 try:
                     settled = windows.add(probe, observed_ns[-1])
                 except PoseUnsettled as error:
@@ -893,7 +934,7 @@ async def issue_move_dev(
     if retirement is not None:
         return await retire_unknown(*retirement)
     def confirm_interrupt_release():
-        if not interrupted_wait and (interrupt is None or not interrupt.is_set()):
+        if not direct and not interrupted_wait and (interrupt is None or not interrupt.is_set()):
             return
         # Preemption hands physical authority to a different intention.
         # A stationary pose under an obstruction is not alone evidence

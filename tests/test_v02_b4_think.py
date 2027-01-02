@@ -216,12 +216,13 @@ def test_routine_console_inspection_does_not_expose_speech_binding(root):
         try:
             await seen(session, body, Speech(1, "発話原文の印", "speaker-marker", "route-marker"))
             await until(lambda: bool(backend.inputs))
-            for page in ("overview", "runtime", "cognition"):
+            for page in ("overview", "runtime", "cognition", "timeline"):
                 result = json.dumps(inspect(session, page, {}), ensure_ascii=False)
                 assert all(
                     s not in result for s in ("発話原文の印", "speaker-marker", "route-marker")
                 )
-                assert "communication:RESPOND:self" in result
+                if page != "timeline":
+                    assert "communication:RESPOND:self" in result
         finally:
             stop.set()
             await asyncio.wait_for(worker, 3)

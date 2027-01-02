@@ -4,33 +4,44 @@ Ordinary Self cognition and the existing World Body remain distinct. This
 private CPU-verified slice introduces no planner, new learning level, or
 periodic L1 trigger. It does not certify an actual Paper world.
 
-* **Water:** the current body supplies its own positively sampled oxygen,
-  submerged/grounded state and checked escape opportunity. An internal SWIM
-  shares the displayed MOVE skill and extended physical journal with the
-  existing observed-steps adapter. Low known oxygen enables the ordinary
-  same-body Reflex to request a source-water ascent at oxygen <= 10. A
-  confirmed surface may be reached within one operation, but a full route
-  to air is not required to begin a positively observed bounded ascent
-  segment. If straight up is obstructed, a checked lateral segment toward
-  a nearby positively qualified upward column can be used. Failed local
-  upward sweeps retain a witnessed obstruction even when the center-column
-  scan is bounded. A known stable full-cube bottom covering the entire
-  horizontal sweep can support a lateral segment: it is separate from
-  occupied body volume. Unknown, partial, unstable or unsafe support never
-  waives downward clearance. A safe known prefix is not a proof of what
-  lies beyond it. In breathable shallow water
-  a directly qualified dry shore exit may be attempted. World Body rechecks
-  voxel sweep, entity clearance, exact current actor, controls and available
-  support; it releases each bounded operation before fresh qualification.
-  Unknown immediate clearance, flowing/unqualified fluid or unknown
-  authority may close the opportunity, not imply safe travel.
-  Native completion alone does not establish arrival; fresh post-observation
-  verifies actual head air or dry grounded exit, with control release. A
-  segment ending while submerged, even with measured progress and confirmed
-  release, is not a successful breathing escape. A released but unverified
-  effect remains UNKNOWN; uncertain
-  authority remains HOLD. There is no general open-water route search,
-  current navigation, diving, or guaranteed rescue from an already busy body.
+* **Water:** the current body supplies its own positively sampled oxygen and
+  wet/submerged state (at the observed eye height). The ordinary breathing
+  Goal grows by a bounded reciprocal of remaining oxygen while submerged,
+  competes through ordinary L1, and clears on breathable air. A fresh
+  qualified surface course issues an ordinary surface SWIM. It follows
+  successive current ascent, lateral and witnessed return segments under
+  one native control owner, until observed air or the bounded 8-second/
+  150-tick/16-vertical/8-horizontal/no-progress envelope ends. A known roof
+  or unobserved route is not authority for blind continuation. Low oxygen
+  does not silently switch the ordinary command to a short pulse. The
+  emergency Reflex starts only at projected oxygen <= 5, unless an ordinary
+  ascent is already in progress; urgent input does not require a positive
+  ordinary route, quiet velocity, or standing pose.
+  It uses the shared cooperative priority handoff: an old writer must actually
+  finish and release its control before the new one writes. A native bounded
+  ascent input (up to 200 ms) rechecks current body, controls, and immediate
+  known hazards/occupied shapes; missing route data alone is not proof of
+  impossibility. A known upward obstruction still permits an independently
+  qualified lateral or witnessed return segment, not a guessed path. Qualified
+  route movement retains its conservative volume, entity, dry support and
+  stopping-envelope checks; shoreline exit remains a nonurgent, positively
+  qualified opportunistic action. Fresh observations can renew a breathing
+  pulse; unchanged stationary evidence is rate-bounded and loss/reappearance
+  of scope alone is not a new physical opportunity.
+  Input completion is separate from observed breathable air or grounded dry
+  exit: independent same-body observations must establish the transition.
+  An unconfirmed effect after independently released control remains UNKNOWN;
+  uncertain authority remains HOLD. There is no general underwater planner,
+  unsupported body-pose simulation, or guaranteed rescue from an
+  uninterruptible writer.
+* **Combat reflexes:** the same priority handoff serves directional EVADE,
+  a current independently supported COUNTER, and BRACE with actually equipped
+  offhand shield. A transient counter is not replayed after a delayed handoff
+  or forced ordinary cadence; ordinary ATTACK pacing remains unchanged.
+  Shield input/independent release does not require an already available
+  server idle metadata packet, but known activity or uncertain ownership is
+  not overwritten. Actual shield activation requires its own correlated
+  observation and does not prove that damage was blocked.
 * **Food:** reserve motives use classification and current complete quantities
   rather than just bread and apple. Acquisition may continue when less than
   four classified units are carried, and available known supported recipes
