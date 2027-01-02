@@ -241,7 +241,7 @@ async def _serve(world, session, stop, on_active, triggers, bind_stop):
         quiesce_reflex()
         cognition.shutdown()
         persistence.wake.set()
-        execution.pending.set()
+        execution.pending.set("STOP_REQUESTED")
         # TaskGroup owns child exceptions and cancellation. Only wait for completion here.
         await asyncio.wait((worker,))
         # A cancelled physical Reflex can still need the independent
@@ -298,14 +298,14 @@ async def start(
     control=None,
     profile_preparation: ProfilePreparation | None = None,
     budget_targets: BudgetTargets | None = None,
-    explore_regions: bool = False,
+    explore_regions: bool | None = None,
     idle_explore_seconds: float | None = None,
     idle_clock=None,
     semantic_recall_model_dir: Path | None = None,
 ):
     validate_idle_seconds(idle_explore_seconds)
-    if type(explore_regions) is not bool:
-        raise ValueError("regional exploration requires explicit DEV opt-in")
+    if explore_regions is not None and type(explore_regions) is not bool:
+        raise ValueError("regional exploration must be a boolean or automatic")
     if budget_targets is not None and (
         not isinstance(budget_targets, BudgetTargets) or profile_preparation is None
     ):
@@ -313,6 +313,11 @@ async def start(
     with nullcontext() if locked else exclusive(root):
         state = restore(root)
         activity = activity_owner(world)
+        frontier_supported = getattr(activity, "supports_frontier_move", False) is True
+        # Default to existing frontier exploration on an explicitly capable
+        # physical Body. A deliberate legacy idle profile or OFF is retained.
+        if explore_regions is None:
+            explore_regions = frontier_supported and idle_explore_seconds is None
         channel = communication_owner(world)
         disclosure = getattr(channel, "disclosure", None)
         if disclosure is not None:
@@ -344,7 +349,7 @@ async def start(
                 cap = Capability(
                     perception, db, explore_regions=explore_regions,
                     idle_explore_seconds=idle_explore_seconds, idle_clock=idle_clock,
-                    frontier_supported=getattr(activity, "supports_frontier_move", False) is True,
+                    frontier_supported=frontier_supported,
                 )
                 cap.understanding = state.understanding
                 cap.long_goals = state.long_goals
@@ -531,7 +536,8 @@ async def start(
                 if route is not None:
                     stack.callback(perception.subscribe_interface(social.observe))
                 stack.callback(context.subscribe(
-                    execution.notice_observation_opportunity, recovery_notify=execution.pending.set,
+                    execution.notice_observation_opportunity,
+                    recovery_notify=lambda: execution.pending.set("BACKEND_RECOVERY"),
                 ))
                 stack.push_async_callback(backend.close)
                 stack.callback(cognition.release_inputs)

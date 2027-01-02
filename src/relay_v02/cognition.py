@@ -36,6 +36,7 @@ class Cognition:
         self.slot = asyncio.Lock()
         self.max_chars = 4096
         self.latest = None
+        self.decision_status = "NOT_STARTED"
         self.latest_think = None
         self.dev_prompts = False
         self.mock_fixture = False
@@ -608,25 +609,30 @@ class Cognition:
             self._recoverable_decision = None
         body = cap.perception
         epoch = body.body_epoch
+        self.decision_status = "WAIT_SLOT"
         if pending is not None:
             pending.clear()  # Consume only the initiating edge, before any slot wait.
         async with self.acquired_slot() as acquired:
             if epoch != body.body_epoch:
+                self.decision_status = "BODY_EPOCH_CHANGED"
                 trace.emit("cognition.blocked", decision_id=ident, profile=profile,
                            reason="BODY_EPOCH_CHANGED", sequence=body.sequence)
                 return None  # Do not consume a newly restored body's notification.
             if not acquired or not (body.cognitive_available if pick is None else body.body_available):
+                self.decision_status = "SLOT_TIMEOUT" if not acquired else "BODY_UNAVAILABLE"
                 trace.emit("cognition.blocked", decision_id=ident, profile=profile,
                            reason="SLOT_TIMEOUT" if not acquired else "BODY_UNAVAILABLE",
                            sequence=body.sequence)
                 return None
             try:
                 if not self._reusable:
+                    self.decision_status = "STOP_UNKNOWN"
                     raise BackendStopUnknown("SELECT slot is not reusable")
                 if self.stop.is_set():
                     return None
                 waited = loop.time() - requested
                 if not self._backend_ready:
+                    self.decision_status = "BACKEND_UNAVAILABLE"
                     trace.emit("cognition.blocked", decision_id=ident, profile=profile,
                                reason="BACKEND_UNAVAILABLE", sequence=body.sequence)
                     return None
@@ -640,11 +646,15 @@ class Cognition:
                     if minimum and self._rebuild_remaining(view, epoch, deadline) is None:
                         return None
                     self.phase = "COMPILE"
+                    self.decision_status = "COMPILE"
                     with trace.scope(decision_id=ident, profile=profile):
                         compiled = self.context.compile(
                             max_chars, pick, retry_from=retry_from, minimum=minimum,
                         )
                     if compiled is None:
+                        self.decision_status = (
+                            getattr(self.context, "decision_screens", {}).get("compile", {}).get("reason", "INPUT_NOT_FIT")
+                            if pick is None else "INPUT_NOT_FIT")
                         if not minimum and pick is None:
                             self.context.note_decision_offer({})
                         return None
@@ -697,6 +707,7 @@ class Cognition:
                     if self.mock_fixture:
                         self._inputs["mock"] = prompt
                     self.latest = view
+                    self.decision_status = "INFERENCE"
                     if minimum:
                         timeout = max(0, deadline - loop.time())
                     else:
@@ -758,6 +769,8 @@ class Cognition:
                     return answer, options[answer]
             finally:
                 if view is not None:
+                    if self.decision_status == "INFERENCE":
+                        self.decision_status = view["status"]
                     self._trace_select_result(view, chosen_skill)
                 self.phase = "IDLE" if self._reusable else "STOP_UNKNOWN"
 

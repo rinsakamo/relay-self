@@ -1,8 +1,11 @@
 # C: explore toward an unexamined area
 
-Applies to the existing `explore_regions=True` DEV Runtime profile on a Body
-that explicitly supports frontier MOVE. The old short MOVE and the separate
-quiet-waiting experiment are unchanged, as are the installation defaults.
+Runtime automatically enables this policy on a Body that explicitly supports
+frontier MOVE. Ordinary CLI and combined physical Studio startup use the same
+automatic policy. Set `explore_regions=false` in the launch TOML to retain
+legacy exploration-off operation; the separate explicit quiet-waiting profile
+(`idle_explore_seconds`) retains its own policy. A presentation-only Body never
+acquires physical exploration authority.
 
 * **Schema / Goal.** The existing `OPEN_VIEW` motive means “I want to examine
   an unexamined area.” It arises from an accepted position and the estimated

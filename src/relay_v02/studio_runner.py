@@ -389,6 +389,7 @@ async def studio_session(
     interval=60, backup_options=None, profile_preparation=None, budget_targets=None,
     serve=serve_local, on_active=lambda session: None, signals=True,
     lan=None, lan_port=None, serve_lan_listener=serve_lan, idle_explore_seconds=None,
+    explore_regions=None,
 ):
     """Use the exact body object in Runtime and the authenticated private UI.
 
@@ -463,6 +464,7 @@ async def studio_session(
                     timeout=120 if profile_preparation else (30 if getattr(world.activity, "auth", None) == "microsoft" else 10),
                     profile_preparation=profile_preparation, budget_targets=budget_targets,
                     semantic_recall_model_dir=model_dir, idle_explore_seconds=idle_explore_seconds,
+                    explore_regions=explore_regions,
                 ))
                 serving = lan_serving = None
                 try:

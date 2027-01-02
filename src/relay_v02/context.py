@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from collections import Counter
 from dataclasses import replace
 from hashlib import sha256
 from string import ascii_uppercase
@@ -436,6 +437,8 @@ class Context:
         self._deferred_premise = None
         self._deferred_choices = {}  # fitted choice -> (observed time, confidence or observation wait)
         self._body_opportunity_input = None
+        self.decision_screens = {}  # bounded, anonymous latest screen per stage; no authority
+        self.unchanged_opportunity_observations = 0
         self._move_intent_screen = None
         self._body_opportunities = frozenset()
         self._presented_intrinsic: dict[str, int] = {}
@@ -825,6 +828,7 @@ class Context:
         source = scope, facts, evidence
         prior = self._body_opportunity_input
         if not refresh and not hinted and source == prior:
+            self.unchanged_opportunity_observations += 1
             return None
         self._body_opportunity_input = source
         choices = self.presentable(observe_defer=True)
@@ -890,6 +894,16 @@ class Context:
                        and former_return != current_return
                        and {former_return, current_return} & {"QUALIFIED", "BLOCKED"})
         self._body_opportunities = current  # Loss is tracked but cannot open L1 by itself.
+        self._note_decision_screen("opportunity", dict(
+            reason="OPENED" if opened else "NO_FITTED_CHOICE" if not choices else "NO_NEW_EVIDENCE",
+            qualified=len(choices), recovered=recovered, body_available=p.body_available,
+            authority_held=authority_held,
+            directions_unknown=sum(row.status == "UNKNOWN" for row in frame.move_intent_directions),
+            directions_blocked=sum(row.status == "BLOCKED" for row in frame.move_intent_directions),
+            directions_qualified=len(walk.frontiers) if walk is not None and walk_grant(p) is not None else 0,
+            stationary=p.get("Stationary").state.value,
+            move_block=self._blocked_reason("MOVE"),
+            threat=cap.threat_active()))
         return choices, opened
 
     def _unoffered_choice(self):
@@ -1237,11 +1251,15 @@ class Context:
             data["will_enabled"] = True
         if candidate.goal_id == LONG_GOAL_REVIEW:
             pending = {row[0] for row in cap._long_goal_review_basis}
-            focus = next((row for row in cap.long_goals.view()
-                          if row.get("will_mode") and row["plan_id"] in pending), None)
+            plans = tuple(row for row in cap.long_goals.view() if row["plan_id"] in pending)
+            # Preserve priority for an actual Will; an older ordinary plan
+            # also requires its exact focus in the required input, not only
+            # an optional alias that may disappear in a bounded question.
+            focus = next((row for row in plans if row.get("will_mode")), plans[0] if plans else None)
             if focus is not None:
-                data.update(long_goal_plans=[focus], long_goal_plan_ids=[focus["plan_id"]],
-                            will_plan_ids=[focus["plan_id"]])
+                data.update(long_goal_plans=[focus], long_goal_plan_ids=[focus["plan_id"]])
+                if focus.get("will_mode"):
+                    data["will_plan_ids"] = [focus["plan_id"]]
         if isinstance(goal.review, FailureEvidence) and goal.review.strategy.recipe[0] == "purpose":
             parent = cap.reviewed_goal(goal.review)
             data["reviewed_goal"] = {"goal_id": goal.review.strategy.goal_id, "active": parent is not None}
@@ -1515,8 +1533,8 @@ class Context:
         will_enabled = candidate.goal_id == WILL_GOAL and goal.will_evidence is not None
         self._require_think_input(data, max_chars)
         # Historical handoff witness is optional and never a current grant.
-        if candidate.goal_id == LONG_GOAL_REVIEW and data.get("will_plan_ids"):
-            history = cap.long_goals.progress_history(data["will_plan_ids"][0])
+        if candidate.goal_id == LONG_GOAL_REVIEW and data.get("long_goal_plan_ids"):
+            history = cap.long_goals.progress_history(data["long_goal_plan_ids"][0])
             if history and tuple(history[-1]["scope"]) != cap.long_goal_scope():
                 last = history[-1]["condition"]
                 summary = {"kind":last["kind"], "status":"HISTORICAL_NOT_CURRENT"}
@@ -1552,6 +1570,14 @@ class Context:
         analogy_ref = None
         route_review = isinstance(goal.review, RouteObstruction)
         wanted, relevant_cell = self._question_relevance(goal, candidate)
+        review_inventory_subject = None
+        if candidate.goal_id == LONG_GOAL_REVIEW and data.get("long_goal_plans"):
+            # A saved condition is relevance, never a current grant. Do not
+            # import its old coordinates. Current Body facts qualify aliases.
+            current_condition = data["long_goal_plans"][0]["current"]
+            if current_condition and current_condition["kind"] == "inventory":
+                review_inventory_subject = current_condition["subject"]
+                wanted = wanted | {review_inventory_subject}
         if not minimum and recall_scope is not None:
             # Select only the current question's typed subject or cell before
             # speculative choices/attributed advice absorb optional budget.
@@ -1664,6 +1690,8 @@ class Context:
             offered_conditions = cap.long_goal_options(
                 review_goal=reviewed_parent if purpose_review else None,
                 wanted_subjects=wanted, relevant_cell=relevant_cell,
+                **({"review_inventory_subject": review_inventory_subject}
+                   if review_inventory_subject is not None else {}),
             )
             if route_review:
                 # Prefer fresh alternatives over already measured equivalent
@@ -1786,7 +1814,7 @@ class Context:
             action_limit = 1 if minimum else len(ACTION_ALIASES)
             # Will formation is about future ends and conditions, not
             # first squeezing in another speculative physical action.
-            if first_round and (will_enabled or will_plan_ids):
+            if first_round and (will_enabled or will_plan_ids or candidate.goal_id == LONG_GOAL_REVIEW):
                 fitted = [fit_one(long_iter, fit_long), fit_one(next_iter, fit_next),
                           len(action_refs) < action_limit and fit_one(action_iter, fit_action)]
             else:
@@ -3042,12 +3070,14 @@ class Context:
         ))
 
     def _options(self, current, pick, recent, active, *, basis=None, retry_from=None, goal_limit=2,
-                 exclusions=None, respect_defer=False, observe_defer=False):
+                 exclusions=None, respect_defer=False, observe_defer=False, counts=None):
         cap = self.capability
         options = {}
         extracted = []
 
         def reject(candidate, reason):
+            if counts is not None:
+                counts[reason] += 1
             if exclusions is not None:
                 exclusions.append({"skill_id": candidate.skill.skill_id, "target": candidate.skill.target,
                                    "goal_id": candidate.goal_id, "reason": reason})
@@ -3064,6 +3094,8 @@ class Context:
 
         def eligible(candidates):
             for candidate in candidates:
+                if counts is not None:
+                    counts["GENERATED"] += 1
                 # The shared E0 interface only exposes the ordinary bound
                 # conversation. Private THINK profiles are not compiled into
                 # a shared request; a viewer cannot enable those profiles.
@@ -3131,7 +3163,10 @@ class Context:
 
         eligible_options = []
         add(candidates)
+        before_aggregate = len(eligible_options)
         eligible_options = aggregate_candidates(eligible_options)
+        if counts is not None:
+            counts["AGGREGATED_DUPLICATE"] += before_aggregate - len(eligible_options)
         if pick is None and respect_defer and self._deferred_choices:
             premise = self._defer_premise(current)
             if observe_defer and premise != self._deferred_premise:
@@ -3167,11 +3202,15 @@ class Context:
                 eligible_options = [c for c in retained if not (c.optional_depth
                     and c.goal_id in deferred_low and not any(r.goal_id == c.goal_id
                         and r.question_depth is QuestionDepth.LOW for r in retained))]
+                if counts is not None:
+                    counts["DEFERRED_PRESET"] += len(retained) - len(eligible_options)
         if pick is None and goal_limit is not None:
             # Goals with no bound option do not spend an ordinary slot.
             if eligible_options and all(c.speech is not None and c.speech.talk is not None for c in eligible_options):
                 goal_limit = max(goal_limit, 4)
             chosen = set(self._ranked_option_goals(eligible_options, basis)[:goal_limit])
+            if counts is not None:
+                counts["GOAL_LIMIT"] += sum(c.goal_id not in chosen for c in eligible_options)
             eligible_options = [c for c in eligible_options if c.goal_id in chosen]
         if pick is None and len(eligible_options) > len(ascii_uppercase) - 1:
             # Bounded finite identifiers; represent each ranked Goal before
@@ -3184,9 +3223,16 @@ class Context:
             used = set(first)
             first.extend(sorted((i for i in range(len(eligible_options)) if i not in used),
                                 key=lambda i: (i in shown, i)))
+            if counts is not None:
+                counts["IDENTIFIER_LIMIT"] += len(eligible_options) - (len(ascii_uppercase) - 1)
             eligible_options = [eligible_options[i] for i in sorted(first[:len(ascii_uppercase) - 1])]
         options.update(zip(ascii_uppercase[:-1], eligible_options, strict=False))
         return options, extracted
+
+    def _note_decision_screen(self, stage, screen):
+        if self.decision_screens.get(stage) != screen:
+            self.decision_screens[stage] = screen
+            trace.emit("context.decision_screen", stage=stage, **screen)
 
     def _prepare_select(self, max_chars, pick=None, *, retry_from=None, report=True, minimum=False,
                         observe_defer=False):
@@ -3203,9 +3249,23 @@ class Context:
         active = tuple(self.active())
         basis = cap.decision_basis() if pick is None else None
         exclusions = [] if report and trace.active() else None
+        stage = "compile" if report else "observation" if observe_defer else None
+        counts = Counter() if stage is not None and pick is None else None
+
+        def screen(reason, eligible, fitted=0):
+            if counts is not None:
+                self._note_decision_screen(stage, dict(reason=reason,
+                    goals=len(cap.goals), candidate_goals=len(basis[0]),
+                    generated=counts["GENERATED"], eligible=eligible, fitted=fitted,
+                    excluded={key: value for key, value in sorted(counts.items())
+                              if key != "GENERATED" and value},
+                    frontier=getattr(cap, "frontier", False),
+                    area_status=getattr(cap, "area_status", ("DISABLED", ()))[0]))
+
         options, extracted = self._options(
             cap.current(include_episode=True), pick, recent, active, basis=basis,
-            retry_from=retry_from, goal_limit=None, exclusions=exclusions, respect_defer=True, observe_defer=observe_defer,
+            retry_from=retry_from, goal_limit=None, exclusions=exclusions, respect_defer=True,
+            observe_defer=observe_defer, counts=counts,
         )
         choices = tuple(options.values())
         ranked = self._ranked_option_goals(choices, basis) if basis is not None else ()
@@ -3216,6 +3276,7 @@ class Context:
                        goals=[g.view() for g in basis[0]] if basis is not None else None,
                        active=list(active), exclusions=exclusions, sensitive=True)
         if not options:
+            screen("NO_CONTEXT_OPTIONS", 0)
             if report:
                 trace.emit("context.blocked", reason="NO_CONTEXT_OPTIONS", compile_seq=cap.perception.sequence)
             return None
@@ -3233,6 +3294,7 @@ class Context:
                 subject_move = key  # Project the destination only if the bound approach survives fit.
         soul = self.state.soul.get_prompt(max_chars)
         if not soul:
+            screen("SOUL_INPUT_BUDGET", len(choices))
             if report:
                 logging.warning("Soul exceeds SELECT input budget")
                 trace.emit("context.blocked", reason="SOUL_INPUT_BUDGET")
@@ -3281,10 +3343,12 @@ class Context:
                                         compare_defense=self._defense_projection if pick is None else None,
                                         previously_presented=self._previously_presented(choices) if pick is None else ())
         if body is None:
+            screen("REQUIRED_CONTEXT_INPUT_BUDGET", len(choices))
             if report:
                 logging.warning("Required SELECT context exceeds input budget")
                 trace.emit("context.blocked", reason="REQUIRED_CONTEXT_INPUT_BUDGET")
             return None
+        screen("FITTED", len(choices), sum(c is not None for c in options.values()))
         return body, options, extracted
 
     def _defense_projection(self, choices):

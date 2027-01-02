@@ -101,7 +101,7 @@ class Execution:
         self.cognition = cognition
         self.action = action
         self.continuity = continuity
-        self.pending = trace.PendingEvent() if trace.active() else asyncio.Event()
+        self.pending = trace.PendingEvent()
         self.defers = 0
         self.runs = {}
         self.recognition = asyncio.Lock()
@@ -116,6 +116,15 @@ class Execution:
         capability.move_intent_supported = callable(getattr(activity_owner(action.world), "resolve_move_intent", None))
         capability.operation_blocked = self.busy.__contains__
         cognition.context.blocked = self.selection_blocked
+
+    def recognition_diagnostics(self):
+        """Read-only compact current-screen and existing wake statistics."""
+        return dict(screens=dict(self.cognition.context.decision_screens),
+                    admission=self.cognition.decision_status, phase=self.cognition.phase,
+                    unchanged_observations=self.cognition.context.unchanged_opportunity_observations,
+                    pending=self.pending.is_set(), wake_reason=self.pending.last_reason,
+                    wake_counts=dict(self.pending.reasons),
+                    active_runs=len(self.runs), frontier=self.capability.frontier)
 
     def stream_activities(self):
         return tuple(sorted({
@@ -166,7 +175,7 @@ class Execution:
             choices, opened = update
             self.cognition.note_decision_opportunity(choices)
             if opened and notify:
-                self.pending.set()
+                self.pending.set("OBSERVATION_OPPORTUNITY")
             return choices
 
     def selection_blocked(self, operation):
@@ -777,7 +786,7 @@ class Execution:
         ):
             return
         if self._release_confirmed():
-            self.pending.set()
+            self.pending.set("BODY_RELEASE")
 
     def observe_busy_release(self, frame):
         """An accepted ordinary Body fact can positively end an external BUSY."""
@@ -842,7 +851,7 @@ class Execution:
                 and observation.frame.sequence > issued
             ):
                 dispose()
-                self.pending.set()
+                self.pending.set("BUSY_READBACK_RELEASE")
 
         # The elapsed wait does not prove that the body released the operation.
         # Keep one bounded subscription per denied operation until positive
@@ -2133,7 +2142,7 @@ class Execution:
                     # a new body frame. Cache it before the existing wake so
                     # the next unchanged frame cannot offer it a second time.
                     self.capability.refresh_area()
-                    self.pending.set()
+                    self.pending.set("TERMINAL")
                 elif (
                     alternative_after_unsubmitted and not self.cognition.stop.is_set()
                     and epoch == self.capability.perception.body_epoch
@@ -2143,13 +2152,13 @@ class Execution:
                     # Context excludes the rejected input. Expose an
                     # alternative or an input that materially changed during
                     # preparation, never re-submit the same old request.
-                    self.pending.set()
+                    self.pending.set("INPUT_ALTERNATIVE")
                 elif released and any(
                     c.skill.operation in released for c in self.cognition.context.presentable()
                 ):
                     # A different operation's positive readback is an independent
                     # wake even if this Think/Chat never reached its backend.
-                    self.pending.set()
+                    self.pending.set("TERMINAL_RELEASE")
             if (prior_choices is not None and not self.cognition.stop.is_set()
                     and epoch == p.body_epoch and p.body_available
                     and terminal_scope == self.capability.motive_scope()
@@ -2157,7 +2166,7 @@ class Execution:
                 # A genuine alternative became selectable through retirement;
                 # a failed opening, unchanged DEFER, or unreleased Body gate
                 # is not in itself an authorization to reopen recognition.
-                self.pending.set()
+                self.pending.set("QUIET_TERMINAL_ALTERNATIVE")
             # A matched terminal may change an option without changing the
             # observed Body fields, e.g. a recorded no-effect refusal. Seed
             # the next observation's baseline; terminal wake policy is above.
@@ -2715,7 +2724,7 @@ class Execution:
                                                 self.capability.goals.pop(key)
                                 choices = self.observe_decision_opportunities(notify=False, refresh=True)
                                 if choices:
-                                    self.pending.set()
+                                    self.pending.set("DEFER_ALTERNATIVE")
                             continue
                         self.defers = 0
                         presented_skill = candidate.skill
@@ -2767,7 +2776,7 @@ class Execution:
                                 # Wake only for a live alternative; actual compile rechecks it.
                                 # If there is no replacement, leave any independent wake alone.
                                 retry = (epoch, candidate)
-                                self.pending.set()
+                                self.pending.set("RECHECK_ALTERNATIVE")
                             continue
                         if active_target(self.active(), skill):
                             trace.emit("execution.not_applied",

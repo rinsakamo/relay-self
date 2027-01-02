@@ -105,9 +105,14 @@ def config(path, creating, *, launch_options=None, return_binding=None):
             "restart",
             "console",
             "idle_explore_seconds",
+            "explore_regions",
         },
         "unknown config key",
     )
+    if "explore_regions" in data:
+        require(type(data["explore_regions"]) is bool, "explore_regions must be boolean")
+        if launch_options is not None:
+            launch_options["explore_regions"] = data["explore_regions"]
     if "idle_explore_seconds" in data:
         value = data["idle_explore_seconds"]
         validate_idle_seconds(value)
@@ -145,7 +150,7 @@ def config(path, creating, *, launch_options=None, return_binding=None):
                 {"world": data["activity_world"], **{k:v for k,v in data.items()
                   if k in {"minecraft_dev", "minecraft_observe", "llama_cpp"}}}, backend_type)
         else:
-            require(not data.keys() & {"minecraft_dev", "minecraft_observe", "idle_explore_seconds"},
+            require(not data.keys() & {"minecraft_dev", "minecraft_observe", "idle_explore_seconds", "explore_regions"},
                     "Studio physical operation requires explicit activity_world")
         world = StudioStartup.from_config(data["studio_private"], activity=activity)
     elif data.get("world") == "aituber_private":
@@ -294,6 +299,7 @@ async def launch(
     dev_prompts=False,
     mock_fixture=False,
     idle_explore_seconds=None,
+    explore_regions=None,
 ):
     require(
         type(dev_prompts) is bool and (not dev_prompts or type(backend) is LlamaBackend),
@@ -391,7 +397,7 @@ async def launch(
                         backup_options=backup_options,
                         locked=True,
                         control=runtime_window,
-                        idle_explore_seconds=idle_explore_seconds,
+                        idle_explore_seconds=idle_explore_seconds, explore_regions=explore_regions,
                     )
                 except (ConnectionError, ExceptionGroup) as exc:
                     if stop.is_set() or authenticated_minecraft or isinstance(world, (DevStartup, AituberStartup)):
@@ -546,6 +552,7 @@ def main():
                 root, args.config.resolve(), args.port, world, backend, interval=interval,
                 backup_options=backup_options, profile_preparation=profile, budget_targets=targets,
                 on_active=active, idle_explore_seconds=launch_options.get("idle_explore_seconds"),
+                explore_regions=launch_options.get("explore_regions"),
                 **({"lan": lan, "lan_port": args.studio_lan_port} if lan is not None else {}),
             ))
         elif args.command == "console":

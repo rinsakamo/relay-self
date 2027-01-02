@@ -457,3 +457,46 @@ def test_completed_plan_metadata_revision_never_reactivates_conditions():
     assert book.view()[0]["state"] == "COMPLETED"
     assert book.view()[0]["index"] == 1
     assert not book.pending_conditions(SCOPE)
+
+
+def test_restored_legacy_review_required_focus_and_current_inventory_alias(tmp_path):
+    cap, ctx, feed = setup(tmp_path)
+    with memory(tmp_path/"self", cap.perception.self_id) as db:
+        cap.memory = db
+        cap.question_enabled = True
+        p = cap.perception
+        feed(stock=4)
+        wanted = LongGoalCondition("inventory", "birch_planks", 8)
+        previous = LongGoalBook()
+        plan = previous.accept(LongGoalProposal("確かめながら材料を用意する", (wanted,)), SCOPE)
+        assert plan is not None
+        cap.long_goals = LongGoalBook.restore(json.loads(json.dumps(previous.export())))
+        feed(stock=4)
+        assert cap.long_goals.view()[0]["state"] == "REVIEW_REQUIRED"
+        assert not cap.long_goal_candidates()
+        opened = cap.curiosity_question(LONG_GOAL_REVIEW)
+        assert opened is not None
+        ref = Ref(p.self_id, p.session_id, "run", "request")
+        # Required focus survives compact recompilation. Unlike a Will, this
+        # legacy plan may not acquire Will proposal/withdrawal authority.
+        for minimum in (False, True):
+            source = ctx.compile_question(opened, ref, 4096, minimum=minimum)
+            assert source.long_goal_plan_ids == (plan,)
+            assert source.will_plan_ids == () and not source.will_enabled
+            data = json.loads(source.prompt)
+            assert data["long_goal_plans"][0]["state"] == "REVIEW_REQUIRED"
+            assert data["long_goal_plans"][0]["current"] == wanted.view()
+            assert any(row.subject == "birch_planks" for _, row in source.long_goal_options)
+        # Currently observed empty inventory is a legitimate future need,
+        # but neither a completed step nor an execution grant.
+        alias = next(key for key, row in source.long_goal_options if row.subject == "birch_planks")
+        result = parse_question(source, json.dumps({"result": {
+            "question":"今の条件でどうする？", "hypotheses":[],
+            "long_goal":{"purpose":"確かめながら材料を用意する",
+                         "steps":[{"ref":alias,"count":8}], "maintain":[], "replace_id":plan}}}))
+        assert result is not None and result.long_goal is not None
+        assert cap.offer_long_goal(result)
+        row = cap.long_goals.view()[0]
+        assert row["index"] == 0 and row["state"] == "ACTIVE"
+        assert cap.long_goals.pending_conditions(cap.long_goal_scope()) == (wanted,)
+        assert all(r["scope"] != list(cap.long_goal_scope()) for r in cap.long_goals.progress_history(plan))

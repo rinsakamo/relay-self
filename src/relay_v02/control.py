@@ -171,6 +171,7 @@ def inspect(session, target, options):
             body_epoch=p.body_epoch,
             perception_sequence=p.sequence,
             cognition=cognition.phase,
+            recognition=execution.recognition_diagnostics(),
             save=save,
         )
         if target == "overview":

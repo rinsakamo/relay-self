@@ -1074,7 +1074,8 @@ class Capability:
             return None
         return self.goals.get(evidence.strategy.goal_id)
 
-    def long_goal_options(self, *, review_goal=None, wanted_subjects=(), relevant_cell=None):
+    def long_goal_options(self, *, review_goal=None, wanted_subjects=(), relevant_cell=None,
+                          review_inventory_subject=None):
         """Present bounded factual conditions, never inferred execution authority."""
         frame = self.perception.body_frame
         scope = self.long_goal_scope()
@@ -1126,7 +1127,17 @@ class Capability:
         # Current validated inventory and gather vocabulary seed a bounded
         # one-hop registry relevance query, not a fixed chain or planner.
         names = {r.subject for r in frame.percepts
-                 if r.type == "Inventory" and type(r.value) is int and r.value > 0}
+                 if r.type == "Inventory" and type(r.value) is int
+                 and (r.value > 0 or r.subject == review_inventory_subject)}
+        # A prior typed inventory purpose may be empty now. Re-offer its
+        # condition only with a current inventory observation or a qualified
+        # catalog/rule in this Body, never from the persisted scope alone.
+        if review_inventory_subject is not None:
+            rules = (*frame.production_rules, *(frame.production_catalog.for_products((review_inventory_subject,))
+                      if frame.production_catalog is not None else ()))
+            names.update(rule.product for rule in rules if rule.operation in self.operations
+                         and rule.product == review_inventory_subject
+                         and type(self._current_inventory(rule.product)) is int)
         if frame.carried_stock is not None:
             names.update(name for name, count in frame.carried_stock.rows if type(count) is int and count > 0)
         dig_refs = {target for op, target in frame.gather_offers if op == "DIG"}
