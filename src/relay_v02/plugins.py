@@ -292,6 +292,10 @@ class PreDispatchContextOverflow(ContextOverflow):
 class Inference(Protocol):
     # A successful reply includes positive evidence that this inference has stopped.
     # Losing the reply (including an exception) is not evidence of a free slot.
+    # An adapter without active generation cancellation may expose the optional
+    # read-only boolean drain_pending for its dispatched, unresolved handle.
+    # Cognition then holds that handle through the original request's deadline
+    # plus its stop-proof allowance, never through a new inference window.
     @property
     def reply(self) -> asyncio.Future[str]: ...
 

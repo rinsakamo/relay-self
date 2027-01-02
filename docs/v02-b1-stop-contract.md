@@ -12,9 +12,16 @@ see [the adapter and calibration](v02-b1-think-wire.md).
   request. Implementations must support cooperative deadlines for their stop wait.
 - A timing-out or cancelled caller invalidates only its wait for the response.
   Cognition discards all late results and holds the existing async lock during
-  bounded stop confirmation. Execution still owns decision application. Normal
-  Runtime shutdown invalidates the in-progress decision and waits for the same
-  stop path before closing the adapter.
+  bounded stop confirmation. Execution still owns decision application. The
+  non-streaming llama.cpp adapter cannot actively cancel a dispatched POST.
+  Its unresolved handle declares that it must drain: the logical result is
+  discarded immediately, and the same handle may retire by the original
+  inference deadline plus the existing stop-confirmation allowance. An unsent
+  or cancel-capable handle still uses only the ordinary confirmation window.
+  No wake, second cancellation or waiting SELECT renews that absolute bound.
+  The adapter returns no cancelled content, even after a matched terminal and
+  idle observation. Normal Runtime shutdown invalidates the in-progress
+  decision and waits for the same stop path before closing the adapter.
 - Missing, ambiguous, or failed stop evidence raises the existing Runtime task
   fault path and latches the slot as unusable, including if a late answer arrives.
   There is no automatic inference retry, backend restart or external process

@@ -294,3 +294,111 @@ def test_hand_ready_grant_reoffers_unattempted_question_not_consumed_one(root):
             await asyncio.wait_for(worker, 3)
 
     asyncio.run(case())
+
+
+@pytest.mark.parametrize("terminal", ["matched", "missing", "busy", "deadline"])
+def test_cancelled_posted_question_drains_only_within_its_original_budget(root, terminal):
+    """Native-shaped late QUESTION terminal; real Runtime, HTTP boundary fixture."""
+    from relay_v02.cognition import BackendStopUnknown
+    from test_v02_b1_stop import started
+
+    class DrainingQuestion(QuestionBackend):
+        def _http(self, path, payload=None):
+            if path == "/slots" and self.requests and terminal == "busy":
+                return [{"n_ctx": CONTEXT, "is_processing": True}]
+            response = super()._http(path, payload)
+            if path == "/v1/chat/completions":
+                if "grammar" in payload and len(self.selects) > 1:
+                    response["choices"][0]["message"]["content"] = next(
+                        key for key, row in self.selects[-1]["options"].items()
+                        if row == "DEFER"
+                    )
+                elif "grammar" not in payload and terminal == "missing":
+                    raise ConnectionError("fixture terminal missing")
+            return response
+
+    async def unknown_stop(worker, *, wait=2):
+        # The already-woken SELECT may also observe the same latch before
+        # TaskGroup retires it. Both are the same safe fault, not a generation.
+        with pytest.raises(ExceptionGroup) as error:
+            await asyncio.wait_for(asyncio.shield(worker), wait)
+        def leaves(group):
+            for child in group.exceptions:
+                if isinstance(child, BaseExceptionGroup):
+                    yield from leaves(child)
+                else:
+                    yield child
+        faults = tuple(leaves(error.value))
+        assert faults and all(isinstance(fault, BackendStopUnknown) for fault in faults)
+        assert any("Inference stop was not confirmed" in str(fault) for fault in faults)
+
+    async def case():
+        backend = DrainingQuestion(mode="hold")
+        body = SurvivalWorld(health=20, bread=0, apple=0, threat=0)
+        stop, worker, session = await started(
+            root, backend, body,
+            inference=1.2 if terminal == "deadline" else 1.4,
+            confirmation=.08,
+        )
+        ex, cog = session.execution, session.execution.cognition
+        original_understanding = session.individual.understanding.revision
+        try:
+            await until(backend.dispatched.is_set)
+            handle, view = backend._active, cog.latest_think
+            run_id = view["run_id"]
+            assert handle is not None and not handle.confirmed
+            if terminal == "deadline":
+                # Cancel partway into the original budget, so renewing the
+                # entire allowance at cancellation would be distinguishable.
+                await asyncio.sleep(.5)
+            assert ex.cancel(run_id)
+            await until(lambda: handle.stop_requested)
+            # More than the independent stop-confirmation window, still
+            # within the originating L2's budget. Reflex must remain live.
+            body.threat, body.hunger, body.bread = 1, 9, 1
+            await session.perception.wait_through(body.publish())
+            await until(lambda: body.threat == 0)
+            await asyncio.sleep(.12)
+            assert not worker.done()
+            assert cog.slot.locked() and not cog._reusable and view["status"] == "STOPPING"
+            assert len(backend.requests) == len(backend.selects) == 1
+            assert any(e["skill_id"] == "BRACE" for e in events(session, "RUN_ENDED"))
+
+            if terminal == "deadline":
+                # An independent wake and repeated cancellation cannot renew
+                # the original absolute deadline. There is <.8s remaining,
+                # versus >1s if a fresh full budget were granted at cancel.
+                assert not ex.cancel(run_id)
+                body.health = 16
+                await session.perception.wait_through(body.publish())
+                await unknown_stop(worker, wait=.95)
+                backend.release.set()
+                await asyncio.wait_for(asyncio.shield(handle.reply), 1)
+                assert handle.confirmed and not cog._reusable
+            else:
+                backend.release.set()
+                if terminal == "matched":
+                    await until(lambda: len(backend.selects) >= 2)
+                    assert handle.confirmed and await handle.reply == ""
+                    assert cog._reusable and view["status"] == "CANCELLED"
+                    assert backend.selects[1]["current"]["hunger"] == 9
+                    assert backend.selects[1]["current"]["bread"] == 1
+                else:
+                    await unknown_stop(worker)
+                    assert not handle.confirmed
+            assert len(backend.requests) == 1
+            terminals = [e for e in events(session, "RUN_ENDED") if e.get("run_id") == run_id]
+            assert all(e.get("question_id") is None for e in terminals)
+            if terminal == "matched":
+                assert len(terminals) == 1 and terminals[0]["reason"] == "CANCELLED"
+            assert session.individual.understanding.revision == original_understanding
+            if terminal != "matched":
+                assert view["status"] == "STOP_UNKNOWN" and not cog._reusable
+                assert len(backend.selects) == 1
+        finally:
+            backend.release.set()
+            stop.set()
+            if not worker.done():
+                await asyncio.wait_for(worker, 3)
+
+    asyncio.run(case())
