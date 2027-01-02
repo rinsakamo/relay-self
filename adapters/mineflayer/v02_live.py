@@ -27,6 +27,7 @@ from relay_v02.plugins import (
     MoveRouteRefusal,
     ObservedReceipt,
     Receipt,
+    ReflexMoveReceipt,
     TrackedMoveReceipt,
 )
 from relay_v02.route_construction import (
@@ -36,6 +37,7 @@ from relay_v02.route_construction import (
     TerrainChoice,
     diverse_shelter_choices,
 )
+from relay_v02.survival import REFLEX_OXYGEN_LIMIT
 from relay_v02.walk import (
     MOVE_DESTINATION_RESULTS,
     WalkDestination,
@@ -71,6 +73,8 @@ from .v02_effects import (
     perform_effect,
 )
 from .v02_gather import (
+    dig_denials,
+    dig_signatures,
     food_drop_offers,
     gather_binding,
     gather_bindings,
@@ -675,6 +679,15 @@ class LiveBody(MineflayerObservationBody):
         self._raw = await self.channel.read()
         return self._raw
 
+    def _item_collection(self, event):
+        if not self.channel.matches_damage(event):
+            return None
+        snapshot = self.channel.latest.snapshot
+        objects = snapshot.observed_objects
+        scope = objects.scope if objects is not None else (
+            snapshot.look_focus.scope if snapshot.look_focus is not None else None)
+        return event.fact if scope == (event.fact.level, event.fact.epoch) else None
+
     def _attack_cue(self, event):
         if self.config.version != "1.21.8" or not self.channel.matches_damage(event):
             return None
@@ -722,7 +735,7 @@ class LiveBody(MineflayerObservationBody):
             if self.channel is not None:
                 self.channel.invalidate()
             raise
-        if frame.speech or frame.damage is not None or frame.attack_cue is not None:
+        if frame.speech or frame.damage is not None or frame.attack_cue is not None or frame.item_collection is not None:
             if frame.damage is not None and self._resting:
                 self._interrupt.set()  # actual damage event, not inferred fear
             return frame
@@ -951,6 +964,14 @@ class LiveBody(MineflayerObservationBody):
                     for e in row.snapshot.nearby_entities)
             else None
         )
+        collected = terminal.collection if terminal is not None else None
+        observed_collection = (
+            (terminal.target, collected)
+            if collected is not None and isinstance(tracked, WalkDestination)
+            and tracked.kind == "item" and tracked.subject == collected.subject
+            and terminal.target == tracked.target and row.request_id and row.request_id.endswith(":next")
+            else None
+        )
         p = row.snapshot.position
         frontier_pose = (p.x, p.y, p.z)
         frontier_observation = (
@@ -964,8 +985,10 @@ class LiveBody(MineflayerObservationBody):
             ))
             else None
         )
-        # The correlated stopped MOVE closure is a positive observed obstruction,
-        # not a route grant. Retain only at the same bound actor and cell.
+        # A correlated stopped MOVE can inform terrain review. NO_ROUTE is
+        # an unresolved route observation (the MOVE assessment is uncertain);
+        # a current independently offered edit can still be considered. None
+        # of these observations certifies that the whole direction is closed.
         objects = row.snapshot.observed_objects
         scope = (objects.scope if objects is not None else
                  row.snapshot.look_focus.scope if row.snapshot.look_focus is not None else None)
@@ -983,7 +1006,7 @@ class LiveBody(MineflayerObservationBody):
                 and followup is not None and row.request_id == followup.key
                 and not followup.released_without_pose and row.seq > followup.settled_sequence
                 and terminal.target == tracked.target and terminal.status == "BLOCKED"
-                and terminal.cause in {"NO_ROUTE", "SUPPORT", "FOOT_CLEARANCE", "HEAD_CLEARANCE"}):
+                and terminal.cause in {"NO_ROUTE", "SUPPORT", "FOOT_CLEARANCE", "HEAD_CLEARANCE", "JUMP_CLEARANCE"}):
             # The frontier's world heading is the requested travel direction,
             # not proof of the exact obstacle face on a detoured path.
             heading = (tuple(round(v * 1000) for v in (tracked.dx, tracked.dz))
@@ -1086,9 +1109,12 @@ class LiveBody(MineflayerObservationBody):
                 if not any(block.key[:3] == loc and block.block == kind
                            for block in row.snapshot.observed_objects.blocks)),
             terrain_readback=terrain_readback,
-            tracked_arrival=observed_arrival, frontier_arrival=frontier_observation,
+            tracked_arrival=observed_arrival, tracked_collection=observed_collection, frontier_arrival=frontier_observation,
             gather_offers=tuple(offers), gather_proofs=gather_observed_targets(row),
-            gather_kinds=tuple(gather_kinds), production_rules=production_rules,
+            gather_kinds=tuple(gather_kinds), dig_grants=tuple((ref, signature) for ref, signature in dig_signatures(row)
+                             if ("DIG", ref) in offers),
+            dig_denials=dig_denials(row) if "DIG" in self.operations and not self._hold and not self._stopping_effects() else (),
+            production_rules=production_rules,
             production_catalog=self._production_catalog if bound and frame.body_change != "DIED" else None,
             carried_stock=observed_carried_stock(row.snapshot) if bound and self._production_catalog is not None and frame.body_change != "DIED" else None,
             current_home=row.current_home if bound and "SLEEP" in self.operations else None,
@@ -1106,6 +1132,11 @@ class LiveBody(MineflayerObservationBody):
             environment_features=row.snapshot.environment_features if bound else None,
             environment_cells=row.snapshot.environment_cells if bound else (),
             adjacent_direction=direction,
+            # A private direction read without the matching observed pose
+            # cannot become a Self evidence marker. Body rejects it unissued.
+            reflex_input=row.snapshot.reflex_input if (
+                subject_origin is not None and subject_scope is not None and frame.body_change is None
+            ) else None,
             walk=walk,
             move_intent_directions=move_intents,
             # Inventory and independently observed inactive use are separate
@@ -1113,7 +1144,7 @@ class LiveBody(MineflayerObservationBody):
             # an assumed equipped-shield grant. Unknown stays unknown.
             defense_available=(
                 False if row.snapshot.defense_available is False or row.snapshot.defense_active is True
-                else True if row.snapshot.defense_available is True and row.snapshot.defense_active is False
+                else True if row.snapshot.defense_available is True and row.snapshot.defense_active is not True
                 else None
             ) if bound and "BRACE" in self.operations and frame.body_change != "DIED" else None,
             defense_used=row.snapshot.defense_used if bound and "BRACE" in self.operations
@@ -1316,50 +1347,35 @@ class LiveBody(MineflayerObservationBody):
                        seq=getattr(channel.latest, "seq", None), intended_direction=direction)
             return result
         fresh, epoch = result
-        foot, fix = fresh.snapshot.footing, self._probe_fix
+        direct = fresh.snapshot.reflex_input
         current = channel.latest
-        # The correlated directional read owns its independent short
-        # proposal, not the ordinary primary. The actual chosen vector is
-        # checked against Self's original current danger at this boundary
-        # and immediately before the ordinary WAL-backed physical START.
-        selected = (foot.dx, foot.dz) if foot is not None else None
+        selected = (direct.dx, direct.dz) if direct is not None else None
 
         def denied(reason, result="STALE_TARGET"):
             trace.emit("world.move_denial", ref=ref, phase="BEFORE_RESERVATION",
                        reason=reason, seq=fresh.seq, intended_direction=direction,
-                       selected_direction=selected, qualification=fresh.snapshot.walk_qualification)
+                       selected_direction=selected, refusal=fresh.snapshot.reflex_input_refusal)
             return Receipt(ref, None, result)
 
         if (self.channel is not channel or not channel.unforced_since(epoch, fresh.seq)
                 or _subject_pose(fresh, _nearby_subjects(fresh))[1] != scope
-                or current is None or _subject_pose(current, _nearby_subjects(current))[1] != scope):
+                or current is None or (channel._last_world_scope is not None and channel._last_world_scope != scope)):
             return denied("REFLEX_SCOPE_CHANGED")
         if not self.confirmed_available("MOVE", ref.self_id, ref.session_id):
             return denied("REFLEX_OWNER_UNAVAILABLE")
-        if foot is None or foot.issued or foot.walk is None or foot.walk.route_only:
-            qualification = fresh.snapshot.walk_qualification
-            # Preserve the Native current readback as a refusal reason; it
-            # does not convert an unqualified direction into an effect or
-            # an ordinary MOVE candidate. Older providers stay STALE_TARGET.
-            result = (f"REFLEX_{qualification}" if qualification in {
-                "STANCE_UNCONFIRMED", "QUIET_UNCONFIRMED", "ROUTE_UNKNOWN",
-                "NO_LANE", "CLOSED", "RETIRED", "CHECK_UNKNOWN",
-            } else "STALE_TARGET")
-            return denied("REFLEX_DIRECT_LANE_UNCONFIRMED", result)
-        if math.fsum(a * b for a, b in zip(selected, direction, strict=True)) < -1e-8:
+        if direct is None:
+            refusal = fresh.snapshot.reflex_input_refusal
+            reason = "REFLEX_" + refusal if refusal is not None else "REFLEX_INPUT_UNCONFIRMED"
+            return denied(reason, reason)
+        if (not direct.valid(fresh.seq) or direct.source_seq != fresh.seq
+                or math.fsum(a * b for a, b in zip(selected, direction, strict=True)) < -1e-8
+                or not still_current(selected)):
             return denied("REFLEX_DIRECTION_CHANGED")
-        if not still_current(selected) or not _retreat_clearance(fresh.snapshot, foot):
-            return denied("REFLEX_DANGER_DIRECTION_UNCONFIRMED")
-        if fix is None or not fix.matches(fresh) or current.snapshot.position != fresh.snapshot.position:
-            return denied("REFLEX_POSE_OR_GRANT_CHANGED")
-        if not self._eligible("MOVE", fix.destination, current):
-            return denied("REFLEX_GRANT_WITHDRAWN")
-        trace.emit("world.reflex_step_bound", ref=ref, seq=fresh.seq, source_seq=foot.source_seq,
-                   intended_direction=direction, selected_direction=selected)
-        # No await between releasing the read slot and entering operate's
-        # serialized MOVE admission. Its BoundMove consumes this exact
-        # preflight row and retains the base request ID and all WAL checks.
-        return await self.operate("MOVE", fix.destination, ref,
+        trace.emit("world.reflex_input_bound", ref=ref, seq=fresh.seq,
+                   intended_direction=direction, selected_direction=selected, control=direct.control)
+        # The private input witness is not an ordinary StepTarget or route.
+        # Reuse the one MOVE owner, reservation, exact START/STOP and release.
+        return await self.operate("MOVE", f"step:{direct.source_seq}", ref,
                                   inspection_current=lambda: still_current(selected),
                                   retreat=True, preflight=fresh)
 
@@ -1441,6 +1457,12 @@ class LiveBody(MineflayerObservationBody):
             return Receipt(ref, None, "STALE_TARGET")
         return await self.operate("BRACE", target, ref, reaction_current=still_current)
 
+    async def operate_reflex_swim(self, target, ref, still_current):
+        """Emergency breathing or a positively observed shore under the existing writer."""
+        if target not in ("surface", "shore") or not callable(still_current):
+            return Receipt(ref, None, "STALE_TARGET")
+        return await self.operate("SWIM", target, ref, reaction_current=still_current)
+
     def _unissued_refusal(self, operation, target, ref):
         # A current, positively read attack set can prove loss of the exact
         # offered incarnation, not death or a physical effect. Project it
@@ -1463,9 +1485,11 @@ class LiveBody(MineflayerObservationBody):
                 or not isinstance(preflight, MineflayerObservation)
                 or preflight.kind != "probe" or preflight.request_id != f"{ref.request_id}:before"):
             return Receipt(ref, None, "STALE_TARGET")
-        if (reaction_current is not None and (operation not in {"ATTACK", "BRACE"} or not callable(reaction_current))
+        if (reaction_current is not None and (operation not in {"ATTACK", "BRACE", "SWIM"} or not callable(reaction_current))
                 or operation == "BRACE" and reaction_current is None):
             return Receipt(ref, None, "STALE_TARGET")
+
+        emergency = operation == "SWIM" and target == "surface" and reaction_current is not None
 
         def reaction_valid():
             if reaction_current is None or reaction_current():
@@ -1474,8 +1498,20 @@ class LiveBody(MineflayerObservationBody):
                        seq=getattr(self.channel.latest, "seq", None))
             return False
 
+        direct = preflight.snapshot.reflex_input if preflight is not None else None
+        direct_scope = (_subject_pose(preflight, _nearby_subjects(preflight))[1]
+                        if direct is not None else None)
+
         def valid(row):
-            return self._eligible(operation, target, row) and reaction_valid()
+            if direct is not None:
+                return (row is not None and target == f"step:{direct.source_seq}"
+                        and self.channel._last_probe is preflight
+                        and self.channel.latest is row and row.snapshot.actor == preflight.snapshot.actor
+                        and self.channel.live and self.channel.unforced_since(self.channel.epoch, preflight.seq)
+                        and direct_scope is not None
+                        and self.channel._last_world_scope in (None, direct_scope)
+                        and not self._stopping_effects() and inspection_current())
+            return self._eligible(operation, target, row, emergency=emergency) and reaction_valid()
 
         if (
             not self._connected
@@ -1495,7 +1531,7 @@ class LiveBody(MineflayerObservationBody):
             return Receipt(ref, None, "STALE_TARGET")
         previous = self._attack_repeat
         if (
-            operation == "ATTACK" and previous is not None
+            operation == "ATTACK" and reaction_current is None and previous is not None
             and previous[:2] == (self.channel.epoch, target)
         ):
             # No operation is reserved or sent while waiting. The ordinary
@@ -1546,6 +1582,8 @@ class LiveBody(MineflayerObservationBody):
             if operation == "REST":
                 return await self._rest(ref)
             if operation == "MOVE":
+                if direct is not None:
+                    return await self._move_reflex(ref, preflight, valid)
                 if self._observed_steps and valid_destination_target(target):
                     place = _walk_place(self.channel.latest, target)
                     risk_retreat = (retreat and inspection_current is not None and place is not None
@@ -1589,7 +1627,7 @@ class LiveBody(MineflayerObservationBody):
                 operation,
                 target,
                 valid,
-                stopping=self._stopping_effects,
+                stopping=self._stopping_effects, emergency=emergency,
             )
             if operation == "ATTACK" and isinstance(result, ObservedReceipt) and (
                 result.outcome, result.reason
@@ -1719,7 +1757,7 @@ class LiveBody(MineflayerObservationBody):
         trace.emit("world.move_denial", ref=ref, phase=stage, reason=code,
                    seq=row.seq if row is not None else None)
 
-    def _eligible(self, operation, target, row):
+    def _eligible(self, operation, target, row, *, emergency=False):
         if operation in {"MOVE", "SWIM", "BRACE", "EAT", "ATTACK", "DIG", "ACQUIRE", "SLEEP", "DROP", "LOOK", *CREATE_OPERATIONS, *EQUIPMENT_OPERATIONS, *AGRO_OPERATIONS} and self._stopping_effects():
             return False
         if row is None or row.snapshot.health <= 0 or row.snapshot.actor is None:
@@ -1731,9 +1769,19 @@ class LiveBody(MineflayerObservationBody):
                     and menu_binding(row, operation, target) is not None)
         if row.snapshot.menu is not None and row.snapshot.menu.window_open:
             return False
-        if not operation_ready(operation, row.snapshot.hand_ready, row.snapshot.nearby_ready):
-            return False
         if row.sleep is not None and row.sleep.sleeping is True:
+            return False
+        if operation == "SWIM":
+            view = row.snapshot.water_state
+            oxygen = row.snapshot.oxygen_level
+            if not self._observed_steps or view is None:
+                return False
+            if emergency:
+                return (target == "surface" and view.in_water is True and view.submerged is True
+                        and type(oxygen) in (int, float) and 0 <= oxygen < REFLEX_OXYGEN_LIMIT + 1)
+            return (operation_ready(operation, row.snapshot.hand_ready, row.snapshot.nearby_ready)
+                    and target in ("surface", "shore") and view.escape == target)
+        if not operation_ready(operation, row.snapshot.hand_ready, row.snapshot.nearby_ready):
             return False
         if operation in AGRO_OPERATIONS:
             return agro_binding(row, operation, target) is not None
@@ -1743,11 +1791,7 @@ class LiveBody(MineflayerObservationBody):
             return self._stationary and available_bed(row, target) is not None
         if operation == "BRACE":
             return (target == "self" and row.snapshot.defense_available is True
-                    and row.snapshot.defense_active is False)
-        if operation == "SWIM":
-            view = row.snapshot.water_state
-            return (self._observed_steps and view is not None and view.escape == target
-                    and target in ("surface", "shore"))
+                    and row.snapshot.defense_active is not True)
         if operation == "MOVE":
             if self._corridor is not None:
                 return self._corridor.eligible(row, target, self._fix)
@@ -1868,7 +1912,7 @@ class LiveBody(MineflayerObservationBody):
         self._active_destination = destination
         frontier = isinstance(destination, _FrontierRoute)
         tracking = not frontier and destination.subject is not None
-        arrival = next_walk = None
+        arrival = next_walk = collection = None
         try:
             proof, status, cause = await self._move(
                 self._fix.destination, part, self._fix, inspection_current, destination=destination, retreat=retreat,
@@ -1895,12 +1939,19 @@ class LiveBody(MineflayerObservationBody):
                     status = "UNKNOWN"
                 else:
                     terminal = fresh.snapshot.destination_status
+                    if (tracking and destination.kind == "item" and terminal is not None
+                            and terminal.target == destination.target and terminal.collection is not None
+                            and terminal.collection.subject == destination.subject
+                            and self.channel.unforced_since(epoch, proof.before.seq)):
+                        collection = terminal.collection
                     if terminal is None and not proof.released_without_pose:
                         raise MoveHold("continuous MOVE has no linked settled readback")
                     if proof.released_without_pose:
                         # This read retires the already released drive; it is
                         # not a substitute for the earlier failed pose proof.
                         self._retire_settled_grant(proof.before.snapshot.footing.source_seq, last.seq)
+                        if collection is not None:
+                            last = fresh
                     else:
                         # One cause from the first terminal observation (or, if this
                         # supplied none, from the linked settled observation).
@@ -1972,16 +2023,44 @@ class LiveBody(MineflayerObservationBody):
             trace.emit("world.move_pose_unknown" if proof.released_without_pose else "world.move_settled",
                        ref=part, index=0, obs_seq=last.seq, outcome=outcome, reason=reason,
                        native_session=self.channel.session, target=destination.target,
-                       cause=cause, next_walk=next_walk)
+                       cause=cause, next_walk=next_walk, collection=collection)
             args = (ref, last.seq, reason, destination.target, self.channel.session, outcome, 1)
             if frontier:
                 return FrontierMoveReceipt(*args, forward, distance, not proof.released_without_pose,
                                            cause=cause, control_released=proof.released_without_pose)
             if tracking:
-                return TrackedMoveReceipt(*args, arrival if status == "ARRIVED" else None, cause=cause)
+                return TrackedMoveReceipt(*args, arrival if status == "ARRIVED" else None, cause=cause, collection=collection)
             return DestinationMoveReceipt(*args, cause=cause)
         finally:
             self._active_destination = None
+
+    async def _move_reflex(self, ref, preflight, valid):
+        """Execute a brief input, independent of ordinary walking qualification."""
+        channel = self.channel
+        owner = self._move_interrupt_owner
+        if owner is None or owner[:4] != (ref, channel, channel.epoch, channel.actor):
+            raise StaleTarget
+        interrupt = owner[-1]
+        direct = preflight.snapshot.reflex_input
+
+        def validate(row):
+            if interrupt.is_set() or self._stopping_effects():
+                raise StoppedBeforeDispatch
+            if not valid(channel.latest if row is preflight else row):
+                raise StaleBeforeDispatch("reflex input no longer current")
+            # Compatibility numeric parameter on the existing wire. This is
+            # not remaining route distance and must not imply an arrival.
+            return 1.0
+
+        driver = BoundMove(channel, validate, preflight=preflight)
+        proof = await issue_move_dev(driver, self.journal, ref,
+            runtime_session=self._identity[1], native_session=channel.session,
+            control=direct.control, interrupt=interrupt)
+        if proof.released_without_pose:
+            return Receipt(ref, None, "EFFECT_AUTHORITY_RELEASED")
+        final = proof.after[-1]
+        return ReflexMoveReceipt(ref, final.seq, "REFLEX_INPUT_RELEASED", channel.session,
+                                 proof.before.seq, proof.start.seq, proof.stop.seq, direct)
 
     async def _move(self, target, ref, initial, inspection_current=None, *, destination=None, retreat=False,
                     preflight=None):

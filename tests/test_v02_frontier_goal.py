@@ -59,7 +59,7 @@ class FrontierWorld(Flat):
         seq = self.publish(probe=f"{ref.request_id}:part:0:next")
         return FrontierMoveReceipt(ref, seq, "DESTINATION_BLOCKED", target,
                                    self.native_session, outcome="FAILED", segments=1,
-                                   forward=3.5, horizontal_distance=3.5)
+                                   forward=3.5, horizontal_distance=3.5, cause="FOOT_CLEARANCE")
 
 
 def ensure_weak_option(options):

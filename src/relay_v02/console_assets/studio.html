@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay Private Studio</title>
+<link rel="stylesheet" href="/assets/studio.css">
+<script defer src="/assets/studio.js"></script>
+</head>
+<body>
+<header><div><span class="eyebrow">RELAY / PRIVATE DEV</span><h1>Studio</h1></div><nav><a href="/studio/stage">配信表示（非公開）</a> · <a href="/">Consoleに戻る</a></nav></header>
+<main>
+  <p class="banner" id="status" role="status">接続確認中…</p>
+  <p id="notice" aria-live="polite"></p>
+  <div id="content" hidden>
+    <section aria-label="視聴者向け表示" class="stage">
+      <p class="eyebrow">字幕・表情（模擬）</p>
+      <div id="portrait" aria-hidden="true">◇</div>
+      <p id="caption" class="caption">まだ発話はありません。</p>
+      <p id="expression" class="meta">表情：未指定</p>
+      <small>表示依頼を記録した字幕です。音声再生や実アバターの動作は未確認です。</small>
+    </section>
+    <section aria-labelledby="viewer-title">
+      <h2 id="viewer-title">視聴者を選ぶ</h2>
+      <p class="meta">非公開のテスト用。同じ名前でも発行された身元は別人です。</p>
+      <form id="admit-form">
+        <label for="viewer-name">表示名</label>
+        <div class="line"><input id="viewer-name" maxlength="64" required autocomplete="off">
+          <button>発行</button></div>
+      </form>
+      <label for="viewer">選択中の視聴者</label>
+      <div class="line"><select id="viewer"></select><button type="button" id="revoke">失効</button></div>
+      <form id="comment-form">
+        <label for="comment">コメント</label>
+        <textarea id="comment" maxlength="512" required rows="3"></textarea>
+        <label for="response">対応する発話（任意・観測された反応のみ）</label>
+        <select id="response"></select>
+        <select id="reaction" aria-label="観測された反応">
+          <option value="">評価なし</option>
+          <option value="POSITIVE">肯定</option>
+          <option value="NEGATIVE">否定</option>
+        </select>
+        <button id="comment-send">コメント入力</button>
+      </form>
+    </section>
+    <section aria-labelledby="history-title">
+      <h2 id="history-title">コメント・発話</h2>
+      <ol id="history"></ol>
+    </section>
+    <section aria-labelledby="owner-title">
+      <h2 id="owner-title">所有者操作</h2>
+      <p id="floor-status" role="status">開いた会話の場：未観測</p>
+      <select id="floor-audience" aria-label="現在の話し相手の個人・グループ（E9、任意）" multiple hidden></select>
+      <button id="floor-open" type="button">話せる場が空いた（観測）</button>
+      <p class="meta">模擬観測を与えます。Selfが話すかどうかは認知が判断します。</p>
+      <button id="stop" class="danger" type="button">STOP</button>
+      <p class="meta">新規受付を停止し、Runtimeへ終了を要求します。接続停止まで完了扱いにしません。</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

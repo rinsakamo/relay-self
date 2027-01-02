@@ -254,10 +254,10 @@ class MineflayerProcessSession:
     async def send_brace(self, action_id, *, witness):
         await self._send(encode_brace_effect(action_id, witness))
 
-    async def send_swim(self, action_id, *, witness, target):
+    async def send_swim(self, action_id, *, witness, target, emergency=False):
         if self.started.config.move != "observed_steps":
             raise MineflayerProcessIOError("aquatic MOVE not enabled")
-        await self._send(encode_swim_effect(action_id,witness,target))
+        await self._send(encode_swim_effect(action_id,witness,target,emergency=emergency))
 
     async def send_observed_look(self, action_id: str, *, witness: str, direction: str = "forward") -> None:
         if not self.started.config.look:

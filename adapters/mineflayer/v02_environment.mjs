@@ -1,3 +1,4 @@
+import { digQualification } from './v02_gather.mjs'
 import { seedPlants } from './materials_profile.mjs'
 import { isBenignSmallFlower } from './v02_flora.mjs'
 import { terrainDiggable, terrainWall } from './v02_terrain_wall.mjs'
@@ -168,7 +169,7 @@ function focusTerrain (bot, columns, mark) {
 // null: no positive result and at least one unreadable ray. []: the sampled rays
 // were readable but yielded no listed feature. Positive results never certify coverage.
 function observeEnvironment (bot, columns, Iterator, watch, emptied, look, collect=false) {
-  const unknownView = { features: null, cells: [], blocks: [], adjacentWalls: [], watchedEmpty: false }
+  const unknownView = { features: null, cells: [], blocks: [], adjacentWalls: [], digGrants: [], digDenials: [], watchedEmpty: false }
   try {
     const { position, yaw, pitch, eyeHeight, onGround } = bot.entity
     const level = columns.level()
@@ -303,7 +304,25 @@ function observeEnvironment (bot, columns, Iterator, watch, emptied, look, colle
     }
     if (frontSurface && [...blocks.values()].some(({ cell }) =>
       cell.block === frontSurface.block && sameCell(cell, frontSurface))) frontSurface = null
+    const digGrants = [], digDenials = []
+    const digChecked = collect && onGround === true && bot.game?.gameMode === 'survival'
+    if (digChecked) {
+      const rows = [...blocks.values()].map(({ cell }) => cell)
+      for (const row of [...rows, ...adjacentWalls]) {
+        if (digGrants.some(grant => sameCell(grant, row))) continue
+        const at = position.scaled(0).offset(row.x,row.y,row.z)
+        let reason
+        const qualified = digQualification(bot, columns, at, row.block,
+          adjacentWalls.some(wall => sameCell(wall, row)), code => { reason = code })
+        if (qualified) digGrants.push({...row, signature:qualified.signature})
+        // Unknown column, unsafe/unreadable upper, and state identity mismatch
+        // do not prove a material loss. Explicit finite negative qualification does.
+        else if (['reach', 'can_dig_block', 'duration'].includes(reason) &&
+                 !digDenials.some(denial => sameCell(denial,row))) digDenials.push(row)
+      }
+    }
     return {
+      digGrants, digDenials,
       ...(frontSurface ? { frontSurface } : {}),
       ...(gaze ? { gaze: { bearing: gaze.bearing, block: gaze.row.cell } } : {}),
       features: found.size || !unknown

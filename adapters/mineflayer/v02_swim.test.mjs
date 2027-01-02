@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import {EventEmitter} from 'node:events'
 import {createRequire} from 'node:module'
 import test from 'node:test'
-import {swimWire,swimEscape,clearSwimHistory} from './v02_swim.mjs'
+import {swimWire,swimEscape,emergencySwimEscape,clearSwimHistory,SWIM_EFFECT} from './v02_swim.mjs'
+import {readFileSync} from 'node:fs'
+import {captureProbeWitness,entityBinding,sameEntity} from './bridge_hooks.mjs'
+import {bodyFence,controlsReleased,terminalAuthorityEffects} from './v02_body_fence.mjs'
 import {parseCommand} from './protocol.mjs'
 const require=createRequire(import.meta.url)
 const pinned=createRequire(require.resolve('mineflayer/package.json'))
@@ -15,8 +18,8 @@ function fixture({map,loaded=()=>true,pose=new Vec3(.5,0,.5),yaw=0}={}){
  const entity={id:1,height:1.8,type:'player',yaw,pitch:0,onGround:false,isInWater:true,isInLava:false,
   effects:{},attributes:{},velocity:new Vec3(0,0,0),position:pose}
  const controls=Object.fromEntries(['forward','left','right','back','jump','sneak','sprint'].map(c=>[c,false]))
- const bot=Object.assign(new EventEmitter(),{entity,entities:{1:entity},registry,physics,version:"1.21.8",inventory:{slots:[],items:()=>[]},game:{gameMode:"survival"},
-   jumpQueued:false,jumpTicks:0,fireworkRocketDuration:0,
+ const bot=Object.assign(new EventEmitter(),{entity,world:{},entities:{1:entity},registry,physics,version:"1.21.8",inventory:{slots:[],items:()=>[]},game:{gameMode:"survival"},
+   jumpQueued:false,jumpTicks:0,fireworkRocketDuration:0,physicsEnabled:true,
    setControlState(c,v){controls[c]=v;if(c==='jump'&&v)this.jumpQueued=true},
    getControlState(c){return controls[c]},
    clearControlStates(){for(const c in controls)controls[c]=false},
@@ -26,7 +29,9 @@ function fixture({map,loaded=()=>true,pose=new Vec3(.5,0,.5),yaw=0}={}){
  const columns={level:()=> 'minecraft:overworld',epoch:()=>1,has:loaded}
  let dispatch=0,release=0,current=true
  const counts=()=>({dispatch,release,current})
- const go=target=>swimEscape(bot,columns,target,()=>current,()=>dispatch++,()=>release++)
+ // Explicitly retain the primitive local-segment fixture; production uses continuous ordinary SWIM.
+ const go=target=>swimEscape(bot,columns,target,()=>current,()=>dispatch++,()=>release++,false,false)
+ const emergency=()=>emergencySwimEscape(bot,columns,()=>current,()=>dispatch++,()=>release++)
  function tick(){physics.simulatePlayer(new PlayerState(bot,controls),{getBlock:bot.blockAt}).apply(bot);bot.emit('physicsTick')}
  const clear=()=>Object.values(controls).every(v=>!v)&&!bot.jumpQueued
  async function run(target,before=()=>{}){
@@ -36,7 +41,7 @@ function fixture({map,loaded=()=>true,pose=new Vec3(.5,0,.5),yaw=0}={}){
    assert.equal(bot.listenerCount('physicsTick'),0)
    return result
  }
- return {bot,columns,entity,counts,go,tick,clear,run,retire:()=>{current=false}}
+ return {bot,columns,entity,counts,go,tick,clear,run,emergency,retire:()=>{current=false}}
 }
 test('pinned water physics reaches air and clears controls',async()=>{
  const f=fixture()
@@ -303,4 +308,250 @@ test('trace requires continuous current actor and observed air, retires on reset
  const f=floodedJourney({ticks:1400})
  assert.equal(swimWire(f.bot,f.columns).submerged,true)
  assert.equal(swimWire(f.bot,f.columns).return_status,'NONE')
+})
+
+// Exercise the production bridge dispatcher and real pinned CPU physics.
+// It must correlate the original witness and low oxygen, not invent air
+// from an accepted/released short jump command.
+const bridgeSource=readFileSync(new URL('./bridge.mjs',import.meta.url),'utf8')
+const bridgeEntry=bridgeSource.slice(bridgeSource.indexOf('function emitEffectResult (command'),
+  bridgeSource.indexOf('\nfunction handleShutdown ()'))
+function emergencyBridge(f,{beforeOxygen=4,currentOxygen=4,target='surface',stale=false,emergency=true,observe=false}={}){
+  const {bot,columns}=f, actor=entityBinding(bot.entity,1)
+  Object.assign(bot,{health:20,targetDigBlock:null,usingHeldItem:false,
+    _client:{state:'play',ended:false,serializer:{writable:true},socket:{writable:true,destroyed:false}}})
+  bot.inventory.selectedItem=null
+  const witness=captureProbeWitness(bot,stale?'old:before':'run:before',{food:20,inventory:[]},null,actor)
+  witness.waterState=swimWire(bot,columns)
+  witness.oxygenLevel=beforeOxygen
+  const command=parseCommand({type:'effect',action_id:'run:swim_escape',effect:'swim_escape',witness:'run:before',target,...(emergency?{emergency:true}:{})},'observed_steps')
+  const pulse={active:()=>false}
+  const fence=bodyFence(bot,pulse,()=>1);fence.admit(actor,false)
+  const receipts=[]
+  const env={bot,columns,actor,witness,fence,step:{},corridor:null,SWIM_EFFECT,BRACE_EFFECT:'brace_item',
+    swimWire,swimEscape,emergencySwimEscape,sameEntity,movePulse:pulse,controlsReleased,terminalAuthorityEffects,
+    seenActionIds:new Set(),emit:(kind,payload)=>receipts.push({kind,...payload}),
+    spawned:true,pulseReady:true,closing:false,ended:false,parentGone:false,bodyAborted:false,nativeErrorVersion:0,
+    sleep:null,config:{},freshInventory:{currentSelf:()=>true,handKnown:()=>true,oxygenLevel:()=>currentOxygen}}
+  const handle=new Function(...Object.keys(env),bridgeEntry+'\nreturn handleEffect;')(...Object.values(env))
+  return {receipts,witness,async run(){
+    fence.capture(command);fence.begin()
+    try{
+      const promise=handle(command)
+      let ticks=0
+      for(;ticks<170&&bot.listenerCount('physicsTick');ticks++){f.tick();if(observe)swimWire(bot,columns)}
+      await promise
+      assert.equal(bot.listenerCount('physicsTick'),0)
+      return ticks
+    }finally{fence.end()}
+  },release:()=>fence.effectProof('run:effect_release:swim_escape',actor)}
+}
+test('low oxygen accepts one short actual jump with no ordinary route or clear stance',async()=>{
+  for(const make of [
+    ()=>fixture({loaded:p=>p.y<2,map:p=>p.y<0?'stone':'water'}),
+    ()=>{const f=fixture({map:p=>p.y<0?'stone':'water'});f.entity.velocity=new Vec3(.3,-.08,0);return f}
+  ]){
+    const f=make(),bridge=emergencyBridge(f,{beforeOxygen:5.9,currentOxygen:5.6})
+    assert.equal(bridge.witness.waterState.escape,null)
+    const ticks=await bridge.run()
+    assert.ok(ticks>0&&ticks<=4)
+    assert.equal(bridge.receipts.length,1)
+    assert.equal(bridge.receipts[0].result,'applied')
+    assert.equal(bridge.receipts[0].authority_released,true)
+    assert.equal(f.clear(),true)
+    assert.equal(bridge.release().action_id,'run:swim_escape')
+    assert.notEqual(swimWire(f.bot,f.columns).submerged,false)
+  }
+})
+test('low oxygen still refuses a witnessed immediate roof or lava and stale scope',async()=>{
+  for(const [f,opts] of [
+    [fixture({map:p=>p.y<0?'stone':p.y===2?'stone':'water'}),{}],
+    [fixture({map:p=>p.y<0?'stone':p.y===2?'lava':'water'}),{}],
+    [fixture({loaded:p=>p.y<2}),{currentOxygen:12}],
+    [fixture({loaded:p=>p.y<2}),{beforeOxygen:null}],
+    [fixture({loaded:p=>p.y<2}),{stale:true}],
+    [fixture({loaded:p=>p.y<2}),{currentOxygen:null}],
+    [fixture({loaded:p=>p.y<2}),{beforeOxygen:NaN}],
+  ]){
+    const bridge=emergencyBridge(f,opts)
+    assert.equal(await bridge.run(),0)
+    assert.equal(bridge.receipts[0].result,'rejected')
+    assert.notEqual(bridge.receipts[0].authority_released,true)
+    assert.equal(f.clear(),true)
+    assert.equal(bridge.release(),null)
+  }
+})
+test('a roof may retain the existing physically qualified lateral escape option', async()=>{
+  const f=fixture({pose:new Vec3(.5,1,.5),map:p=>p.y<0?'stone':p.y===3&&p.z>=0?'stone':p.y<6?'water':'air'})
+  const bridge=emergencyBridge(f)
+  assert.ok(await bridge.run()>4)
+  assert.equal(bridge.receipts[0].result,'applied') // qualified bounded input, not air
+  assert.equal(swimWire(f.bot,f.columns).submerged,true)
+  assert.ok(f.entity.position.z<-.8)
+  assert.equal(f.clear(),true)
+})
+test('emergency jump does not overwrite a live old controller or clear a retired body',async()=>{
+  const occupied=fixture()
+  occupied.bot.setControlState('forward',true)
+  assert.equal(await occupied.emergency(),false)
+  assert.deepEqual(occupied.counts(),{dispatch:0,release:0,current:true})
+  assert.equal(occupied.bot.getControlState('forward'),true)
+  const retired=fixture()
+  const promise=retired.emergency()
+  assert.equal(retired.counts().dispatch,1)
+  retired.retire()
+  retired.bot.emit('physicsTick')
+  assert.equal(await promise,true)
+  assert.equal(retired.counts().release,0) // native cannot certify a retired writer
+  assert.equal(retired.bot.listenerCount('physicsTick'),0)
+})
+
+test('a fresh repeated lower-oxygen pulse advances through known deep water',async t=>{
+  const f=fixture({map:p=>p.y<0?'stone':p.y<4?'water':'air'})
+  let physicsTicks=0
+  for(let attempts=0;attempts<30&&swimWire(f.bot,f.columns).submerged===true;attempts++){
+    const promise=f.emergency()
+    for(let i=0;i<4&&f.bot.listenerCount('physicsTick');i++){physicsTicks++;f.tick()}
+    assert.equal(await promise,true)
+    assert.equal(f.clear(),true)
+    // Simulated effect-readback interval; no second writer overlaps.
+    for(let idle=0;idle<10&&swimWire(f.bot,f.columns).submerged===true;idle++){physicsTicks++;f.tick()}
+  }
+  assert.equal(swimWire(f.bot,f.columns).submerged,false,JSON.stringify(f.entity.position))
+  assert.equal(f.counts().dispatch,f.counts().release)
+  t.diagnostic(`simulated physics ticks=${physicsTicks}, pulses=${f.counts().dispatch}`)
+  assert.ok(physicsTicks<=200)
+})
+
+test('new witnessed hazard during an emergency pulse ends just that writer',async()=>{
+  let roof=false
+  const f=fixture({map:p=>p.y<0?'stone':roof&&p.y===2?'stone':'water'})
+  const promise=f.emergency()
+  assert.equal(f.counts().dispatch,1)
+  roof=true
+  f.tick()
+  assert.equal(await promise,true)
+  assert.equal(f.counts().release,1)
+  assert.equal(f.clear(),true)
+  assert.equal(f.bot.listenerCount('physicsTick'),0)
+  assert.notEqual(swimWire(f.bot,f.columns).submerged,false)
+})
+
+test('crouching eyes remain submerged despite the standing offset being in air',async()=>{
+  const f=fixture({pose:new Vec3(.5,.5,.5),map:p=>p.y<0?'stone':p.y<2?'water':'air'})
+  Object.assign(f.entity,{height:1.5,eyeHeight:1.27})
+  assert.equal(swimWire(f.bot,f.columns).submerged,true)
+  assert.equal(f.bot.blockAt(f.entity.position.offset(0,1.62,0)).name,'air')
+  const bridge=emergencyBridge(f)
+  assert.ok(await bridge.run()>0)
+  assert.equal(bridge.receipts[0].result,'applied')
+  assert.equal(f.clear(),true)
+})
+test('a valid smaller simulated pose may receive jump without the old height threshold',async()=>{
+  const f=fixture({map:p=>p.y<0?'stone':p.y<3?'water':'air'})
+  Object.assign(f.entity,{height:.6,eyeHeight:.4})
+  assert.equal(swimWire(f.bot,f.columns).submerged,true)
+  // The pinned physics model itself still uses the standing collision box;
+  // this only tests the input and observed-eye boundary, not crawl physics.
+  const bridge=emergencyBridge(f)
+  assert.ok(await bridge.run()>0)
+  assert.equal(bridge.receipts[0].result,'applied')
+  assert.equal(f.clear(),true)
+})
+
+
+test('ordinary surface command continues fresh qualified segments under one writer even at low oxygen', async()=>{
+  for(const depth of [3, 6, 9, 12, 14]){
+    const f=fixture({map:p=>p.y<0?'stone':p.y<depth?'water':'air'})
+    const bridge=emergencyBridge(f,{beforeOxygen:4,currentOxygen:4,emergency:false})
+    const ticks=await bridge.run()
+    assert.ok(ticks>4&&ticks<155, `depth=${depth}, ticks=${ticks}`)
+    assert.equal(bridge.receipts[0].result,'applied', `depth=${depth}, y=${f.entity.position.y}`)
+    assert.equal(swimWire(f.bot,f.columns).submerged,false)
+    assert.equal(bridge.receipts[0].authority_released,true)
+    assert.ok(f.clear())
+    assert.notEqual(bridge.release(),null)
+  }
+})
+test('ordinary surface under a roof moves to a qualified adjacent ascent and then reaches air', async()=>{
+  const f=fixture({pose:new Vec3(.5,1,.5),map:p=>p.y<0?'stone':p.y===3&&p.z>=0?'stone':p.y<6?'water':'air'})
+  const bridge=emergencyBridge(f,{beforeOxygen:15,currentOxygen:15,emergency:false})
+  assert.ok(await bridge.run()>4)
+  assert.equal(bridge.receipts[0].result,'applied')
+  assert.equal(swimWire(f.bot,f.columns).submerged,false)
+  assert.ok(f.entity.position.z<-.8)
+  assert.ok(f.clear())
+})
+test('ordinary surface never becomes an emergency based solely on low oxygen', async()=>{
+  for(const emergency of [false,true]){
+    const f=fixture({loaded:p=>p.y<2,map:p=>p.y<0?'stone':'water'})
+    const bridge=emergencyBridge(f,{emergency,beforeOxygen:4,currentOxygen:4})
+    const ticks=await bridge.run()
+    assert.equal(bridge.receipts[0].result,emergency?'applied':'rejected')
+    assert.equal(ticks>0,emergency)
+    assert.notEqual(swimWire(f.bot,f.columns).submerged,false)
+    assert.ok(f.clear())
+  }
+})
+test('ordinary surface remains bounded for unknown or deep water, without claiming air',async()=>{
+  for(const make of [
+    ()=>fixture({map:p=>p.y<0?'stone':'water',loaded:p=>p.y<6}),
+    ()=>fixture({map:p=>p.y<0?'stone':'water'}),
+  ]){
+    const f=make(),bridge=emergencyBridge(f,{emergency:false,beforeOxygen:15,currentOxygen:15})
+    const ticks=await bridge.run()
+    assert.ok(ticks>4&&ticks<=155)
+    assert.equal(bridge.receipts[0].result,'rejected')
+    assert.equal(bridge.receipts[0].authority_released,true)
+    assert.equal(swimWire(f.bot,f.columns).submerged,true)
+    assert.ok(f.clear())
+    assert.notEqual(bridge.release(),null)
+  }
+})
+test('emergency wire is explicit, surface-only, and refuses false or nonboolean fields',()=>{
+ const cmd={type:'effect',action_id:'x:swim_escape',effect:'swim_escape',witness:'x:before',target:'surface'}
+ assert.deepEqual(parseCommand({...cmd,emergency:true},'observed_steps'),{...cmd,emergency:true})
+ for(const emergency of [false,1,'true',null])
+   assert.throws(()=>parseCommand({...cmd,emergency},'observed_steps'))
+ assert.throws(()=>parseCommand({...cmd,target:'shore',emergency:true},'observed_steps'))
+})
+
+
+test('ordinary follows an actually traversed flooded route to known air under the same writer',async()=>{
+ const f=floodedJourney()
+ assert.equal(swimWire(f.bot,f.columns).return_status,'QUALIFIED')
+ const initial=f.entity.position.z
+ const bridge=emergencyBridge(f,{emergency:false,beforeOxygen:14,currentOxygen:14,observe:true})
+ assert.ok(await bridge.run()>4)
+ assert.equal(bridge.receipts[0].result,'applied',JSON.stringify([f.entity.position,swimWire(f.bot,f.columns)]))
+ assert.equal(swimWire(f.bot,f.columns).submerged,false)
+ assert.ok(f.entity.position.z<initial-1)
+ assert.ok(f.clear())
+})
+
+test('ordinary ascent stress: observed depths, oxygen, and writer-released outcomes',async()=>{
+ let n=0,surfaced=0,released=0
+ for(const depth of [3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,25])
+   for(const oxygen of [0,4,5.9,6,10,15,19])
+     for(const known of [true,false]){
+       const cutoff=Math.max(4,Math.floor(depth/2))
+       const f=fixture({map:p=>p.y<0?'stone':p.y<depth?'water':'air',loaded:p=>known||p.y<cutoff})
+       const began=swimWire(f.bot,f.columns).escape==='surface'
+       const bridge=emergencyBridge(f,{beforeOxygen:oxygen,currentOxygen:oxygen,emergency:false})
+       const ticks=await bridge.run()
+       const receipt=bridge.receipts[0]
+       assert.ok(ticks<=155)
+       assert.ok(f.clear(),`depth=${depth} oxygen=${oxygen} known=${known}`)
+       assert.equal(receipt.authority_released===true,began)
+       if(began)released++
+       if(receipt.result==='applied'){
+         assert.equal(swimWire(f.bot,f.columns).submerged,false)
+         surfaced++
+       }else assert.notEqual(swimWire(f.bot,f.columns).submerged,false)
+       if(known&&depth<=16)assert.equal(receipt.result,'applied')
+       if(!known)assert.equal(receipt.result,'rejected')
+       n++
+     }
+ console.log(`ordinary ascent matrix cases=${n}, confirmed_air=${surfaced}, released=${released}`)
+ assert.equal(n,252)
 })

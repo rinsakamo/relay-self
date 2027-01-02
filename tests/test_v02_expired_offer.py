@@ -1,11 +1,11 @@
-"""Isolated audit of LOOK evidence expiry with an ordinary now-visible choice."""
+"""Isolated audit of LOOK evidence invalidation with an ordinary now-visible choice."""
 import asyncio
 from time import time_ns
 
 import pytest
 
 from relay_v02.decision import CURIOSITY_GOAL
-from relay_v02.perception import Frame, State
+from relay_v02.perception import Frame, NearbySubject, State
 from relay_v02.storage import create
 from test_v02_a2 import until
 from test_v02_b1_stop import events
@@ -19,6 +19,7 @@ class IdleWorld(Flat):
         super().__init__(walk=None, move=False, sheep=True, hunger=hunger)
         self.handlers["REST"] = None
         self.threat = 0
+        self.replacement = None
 
     def publish(self, *, probe=None, look=None):
         self.sequence += 1
@@ -31,12 +32,15 @@ class IdleWorld(Flat):
         self.frames.put_nowait(Frame(
             *self.identity, self.sequence, time_ns() // 1_000_000, facts,
             native_probe=probe, look_focus=self.look if look is None else look, environment_features=(),
+            **({"nearby_subjects": (self.replacement,), "nearby_subjects_complete": True,
+                "nearby_subjects_range": 16, "subject_origin": (0, 64, 0),
+                "subject_scope": self.look.scope} if self.replacement is not None else {}),
         ))
         return self.sequence
 
 
 @pytest.mark.parametrize("hunger,interruption", [(19, None), (20, None), (19, "death"), (20, "danger")])
-def test_declined_look_question_pages_hidden_choice_before_expiry_and_stays_quiet(tmp_path, hunger, interruption):
+def test_declined_look_question_pages_hidden_choice_before_invalidation_and_stays_quiet(tmp_path, hunger, interruption):
     async def exercise():
         root = tmp_path / "self"
         create(root, "落ち着いて観察する。", [])
@@ -56,7 +60,7 @@ def test_declined_look_question_pages_hidden_choice_before_expiry_and_stays_quie
             if hunger == 19:
                 await until(lambda: len(backend.prompts) == 3)
                 # The hidden EAT is offered now, rather than waiting for
-                # unrelated LOOK evidence to age out 65 observations later.
+                # any unrelated LOOK evidence to age out.
                 assert set(options(backend.prompts[2])) == {"EAT"}
                 choose(backend, 2)
                 await until(lambda: exe.defers == 2)
@@ -81,7 +85,7 @@ def test_declined_look_question_pages_hidden_choice_before_expiry_and_stays_quie
                 assert not exe.cognition.context.presentable()
                 assert len(backend.prompts) == expected_prompts
                 return
-            # No facts change. Only the original LOOK opening's 64-sample TTL expires.
+            # No relevant change, so the old numerical expiry has no effect.
             sample = exe.capability.goals[CURIOSITY_GOAL].observed_look.sequence
             while session.perception.sequence < sample + 64:
                 await session.perception.wait_through(world.publish())
@@ -89,10 +93,23 @@ def test_declined_look_question_pages_hidden_choice_before_expiry_and_stays_quie
             assert len(backend.prompts) == expected_prompts
             await session.perception.wait_through(world.publish())
             assert session.perception.sequence == sample + 65
-            assert exe.capability.curiosity_question() is None
+            assert exe.capability.curiosity_question() is not None
             assert not exe.cognition.context.presentable()
-            presentable = {c.skill.skill_id for c in ordinary_context_fit(exe.cognition.context)}
-            assert presentable == ({"EAT", "REST"} if hunger == 19 else {"REST"})
+            assert len(backend.prompts) == expected_prompts
+            # Same entity number with a different incarnation is actual contradiction.
+            world.replacement = NearbySubject(11, sample, "sheep", (0., 0., -8.), False)
+            await session.perception.wait_through(world.publish())
+            assert exe.capability.curiosity_question() is None
+            assert all(c.skill.skill_id != "QUESTION" for c in ordinary_context_fit(exe.cognition.context))
+            # The new nearby observation supports a genuinely different choice,
+            # rather than making the previously deferred LOOK question expire.
+            if hunger == 20:
+                await until(lambda: len(backend.prompts) == expected_prompts + 1)
+                assert set(options(backend.prompts[-1])) == {"IMAGINE"}
+                previous_defers = exe.defers
+                choose(backend, expected_prompts)
+                expected_prompts += 1
+                await until(lambda: exe.defers == previous_defers + 1)
             for _ in range(20):
                 await session.perception.wait_through(world.publish())
             await asyncio.sleep(.02)

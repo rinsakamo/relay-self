@@ -126,6 +126,9 @@ class ObservedObjects:
     gaze: ObservedGaze | None = None
     # A separate bounded close contact survey, not the ordinary gaze quota.
     adjacent_walls: tuple[ObservedBlock, ...] = ()
+    # None denotes legacy snapshot format, not a new observation.
+    dig_grants: tuple[tuple[ObservedBlock, tuple[int, int, float]], ...] | None = None
+    dig_denials: tuple[ObservedBlock, ...] = ()
 
     @property
     def scope(self):
@@ -164,6 +167,20 @@ def valid_observed_objects(value, sequence=None):
         # The same current cell may occur in both observations, but may not
         # report two different block identities.
         and len({row.key[:3] for row in value.current_blocks}) == len(value.current_blocks)
+        and (value.dig_grants is None or (
+            type(value.dig_grants) is tuple and len(value.dig_grants) <= 11
+            and all(type(grant) is tuple and len(grant) == 2 and grant[0] in value.current_blocks
+                    and type(grant[1]) is tuple and len(grant[1]) == 3
+                    and all(type(n) in (int, float) for n in grant[1])
+                    and type(grant[1][0]) is int and 0 <= grant[1][0] < 2**53
+                    and type(grant[1][1]) is int and -1 <= grant[1][1] < 2**53
+                    and 0 <= grant[1][2] <= 6000 for grant in value.dig_grants)
+            and len({grant[0] for grant in value.dig_grants}) == len(value.dig_grants)
+        ))
+        and type(value.dig_denials) is tuple and len(value.dig_denials) <= 11
+        and all(type(block) is ObservedBlock and block in value.current_blocks
+                and block not in dict(value.dig_grants or ()) for block in value.dig_denials)
+        and len(set(value.dig_denials)) == len(value.dig_denials)
         and (value.gaze is None or (
             type(value.gaze) is ObservedGaze
             and type(value.gaze.bearing) is str and value.gaze.bearing in ("front", "lower")
@@ -227,6 +244,7 @@ WATER_ESCAPE_STATUS = {"CLEAR": 1, "UNKNOWN": 2, "STANCE": 3, "UNQUALIFIED": 4,
 WATER_RETURN_STATUS = {"NONE": 1, "QUALIFIED": 2, "BLOCKED": 3, "UNKNOWN": 4}
 
 LIMITS = {
+    "InterfaceReady": 1,  # Positively connected nonphysical Body interface.
     "BodyHealth": 20,
     "BodyOxygen": 20,
     "BodySubmerged": 1,

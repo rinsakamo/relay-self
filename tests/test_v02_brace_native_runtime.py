@@ -36,13 +36,14 @@ class ShieldHazardChild(HazardChild):
             return item
         snapshot = item.snapshot
         updates = dict(defense_supported=True, defense_available=True,
-                       defense_active=False)
+                       defense_active=None if self.mode_brace.startswith("no-idle") else False)
         if item.request_id and item.request_id.endswith(":effect_release:brace_item"):
             if self.mode_brace != "missing-release":
                 updates["effect_release"] = MineflayerEffectRelease(
                     self.command, snapshot.actor)
-            if self.mode_brace == "observed":
+            if self.mode_brace in {"observed", "no-idle-observed"}:
                 updates["defense_used"] = True
+                updates["defense_active"] = False
         return replace(item, snapshot=replace(snapshot, **updates))
 
     async def send_brace(self, key, *, witness):
@@ -70,6 +71,8 @@ class ShieldHazardChild(HazardChild):
 @pytest.mark.parametrize("mode,reason,outcome", [
     ("observed", "OBSERVED_DEFENSE", "SUCCESS"),
     ("released-unknown", "EFFECT_AUTHORITY_RELEASED", "UNKNOWN"),
+    ("no-idle-unknown", "EFFECT_AUTHORITY_RELEASED", "UNKNOWN"),
+    ("no-idle-observed", "OBSERVED_DEFENSE", "SUCCESS"),
     ("missing-release", "HOLD", "UNKNOWN"),
 ])
 def test_native_brace_in_runtime_while_l1_pending(tmp_path, monkeypatch, mode, reason, outcome):
@@ -110,7 +113,7 @@ def test_native_brace_in_runtime_while_l1_pending(tmp_path, monkeypatch, mode, r
             if mode == "missing-release":
                 assert body._hold and not journal.ready()
                 assert records(journal)[0][2] == "PREPARED_UNRESOLVED"
-            elif mode == "observed":
+            elif mode in {"observed", "no-idle-observed"}:
                 assert journal.ready() and records(journal)
                 assert ended[0]["native_evidence"]["after"] > ended[0]["native_evidence"]["ack"]
             else:

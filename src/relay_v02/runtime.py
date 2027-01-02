@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import sqlite3
 from contextlib import AsyncExitStack, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from . import dev_trace as trace
 from .area_exploration import validate_idle_seconds
 from .budget import BudgetTargets
 from .decision import COMBAT_GOAL, THREAT_GOAL, Capability, Cognition, Context, Schema
+from .disclosure import SharedContext
 from .execution import Action, Execution
 from .memory import Memory, attributed_scope, memory
 from .perception import Perception
@@ -19,8 +21,10 @@ from .persistence import Persistence
 from .plugins import Backend, WorldBody
 from .profile import Measurements, ProfilePreparation
 from .reflex import Reflex
+from .semantic_recall import BekkoCPU
 from .social import SocialSchema
 from .storage import Individual, exclusive, restore
+from .survival import BREATHING_GOAL
 
 
 @dataclass
@@ -77,6 +81,13 @@ async def receive(world, session):
         frame = await world.observe()
         if _observe(p, frame):
             execution = session.execution
+            if frame.interface_route is not None:
+                # Only channel callbacks ran. Native pointer/sequence and
+                # physical qualification have not moved.
+                execution.notice_observation_opportunity()
+                execution.observe_decision_opportunities(require_hint=True)
+                await asyncio.sleep(0)
+                continue
             if frame.body_change is not None:
                 session.individual.continuity.record(
                     p.session_id,
@@ -89,6 +100,8 @@ async def receive(world, session):
                     async with asyncio.timeout(10):
                         await execution.invalidate_body()
                         await session.reflex.close()
+                    if p.interface_ready and p.interface_route is not None:
+                        execution.notice_observation_opportunity()
                 else:
                     cap = execution.capability
                     cap.operations = session.supported_operations
@@ -104,6 +117,9 @@ async def receive(world, session):
                     execution.notice_observation_opportunity()
             # The Self interprets risk from its accepted observation and knowledge.
             # Body settles only its existing rest; it does not classify the source.
+            if p.interface_route is not None and (
+                    execution.capability.witnessed_danger() or session.reflex.running is not None):
+                execution.interrupt_live_talk(response_active=session.reflex.running is not None)
             if execution.capability.danger_override() == 1:
                 interrupt_rest = getattr(world, "interrupt_rest", None)
                 if callable(interrupt_rest):
@@ -146,11 +162,25 @@ async def bootstrap(
             cognition.configure_budgets(budget_targets.resolve(profile))
         first = asyncio.Event()
 
+        shared = cognition.context.shared_only
+        hybrid = perception.interface_route is not None
+        received_body = received_interface = False
+
         def first_self_meter(observation):
-            if observation.state.subject == "self":
+            nonlocal received_body, received_interface
+            if observation.state.subject != "self":
+                return
+            if observation.state.type == "InterfaceReady":
+                received_interface = observation.state.value == 1
+            else:
+                received_body = True
+            if (received_interface if shared else
+                    received_body and received_interface if hybrid else received_body):
                 first.set()
 
-        token = perception.subscribe({"BodyHealth", "BodyHunger"}, first_self_meter)
+        types = ({"InterfaceReady", "BodyHealth", "BodyHunger"} if hybrid else
+                 {"InterfaceReady"} if shared else {"BodyHealth", "BodyHunger"})
+        token = perception.subscribe(types, first_self_meter)
         try:
             stack.push_async_callback(world.close)
             operations = await world.connect(state.self_id, perception.session_id)
@@ -256,6 +286,7 @@ async def start(
     explore_regions: bool = False,
     idle_explore_seconds: float | None = None,
     idle_clock=None,
+    semantic_recall_model_dir: Path | None = None,
 ):
     validate_idle_seconds(idle_explore_seconds)
     if type(explore_regions) is not bool:
@@ -266,13 +297,26 @@ async def start(
         raise ValueError("cognition budgets require configured targets and Profile preparation")
     with nullcontext() if locked else exclusive(root):
         state = restore(root)
+        disclosure = getattr(world, "disclosure", None)
+        if disclosure is not None:
+            if type(disclosure) is not SharedContext:
+                raise ValueError("invalid World Body disclosure boundary")
+            disclosure.validate(state)
+            if disclosure.relationship_scope is not None and (
+                    getattr(world, "route", None) != disclosure.relationship_scope):
+                raise ValueError("relationship grant does not match adapter route")
+        route = getattr(world, "interface_route", None)
+        if route is not None and (disclosure is None or route != getattr(world, "route", None)
+                or getattr(world, "talk_enabled", False) is not True):
+            raise ValueError("parallel presentation requires an explicit TALK disclosure route")
         session_id = str(uuid4())
-        perception = Perception(state.self_id, session_id)
+        perception = Perception(state.self_id, session_id, interface_route=route)
         with memory(root, state.self_id) as db:
             # Unversioned or unrelated adapters get no external game guidance.
             db.knowledge_domain = getattr(world, "knowledge_domain", None)
             async with AsyncExitStack() as stack:
                 stack.callback(state.continuity.subscribe(db.accept))
+                stack.callback(perception.subscribe_frames(db.accept_display_names))
                 if trace.active():
                     def log_continuity(event):
                         trace.emit("continuity.event", **event, sensitive=True)
@@ -292,6 +336,20 @@ async def start(
                 schema = Schema(cap.replace, frontier=cap.frontier, danger_known=db.danger_assessment,
                                 subject_judgement=subject_judgement)
                 cap.exploration = schema
+                if disclosure is not None and getattr(world, "talk_enabled", False) is True:
+                    schema.talk_enabled = True
+                    cap.talk_available = world.talk_available
+
+                    def talk_strength(binding, base):
+                        # A bounded same-person contact projection on a *new input*,
+                        # not a recurring L1 retrieval or a claim of viewer approval.
+                        try:
+                            relation = db.relationship(binding, disclosure=disclosure,
+                                                       recent=state.continuity.history)
+                        except (ValueError, sqlite3.Error):
+                            return base
+                        return base + (0.01 * relation.familiarity if relation is not None else 0.0)
+                    schema.talk_strength = talk_strength
 
                 def combat_scope(frame=None):
                     frame = frame or perception.body_frame
@@ -309,7 +367,25 @@ async def start(
                     db.accept_combat_observation(combat_scope(frame), row)
 
                 schema.appraisal.configure_combat(combat_history, combat_observation)
-                context = Context(state, cap)
+                context = Context(state, cap, disclosure=disclosure,
+                                  chat_expressions=getattr(world, "chat_expressions", ()))
+                # Local optional CPU model, no runtime network/download.
+                # Only immutable, explicitly granted projections are prepared,
+                # before ordinary decisions. Missing model leaves lexical recall.
+                if disclosure is not None and getattr(world,"talk_enabled",False) is True:
+                    model_dir = semantic_recall_model_dir or os.environ.get("RELAY_BEKKO_MODEL_DIR")
+                    if model_dir:
+                        if stop.is_set():
+                            return
+                        try:
+                            encoder = await asyncio.to_thread(BekkoCPU, model_dir)
+                            if stop.is_set():
+                                return
+                            context.prepare_semantic_recall(encoder)
+                            if stop.is_set():
+                                return
+                        except (ImportError, OSError, ValueError, RuntimeError, sqlite3.Error):
+                            logging.getLogger(__name__).warning("Semantic recall unavailable; lexical recall retained")
                 cognition = Cognition(context, backend, stop)
                 action = Action(world, cap)
                 execution = Execution(cap, cognition, action, state.continuity)
@@ -342,6 +418,12 @@ async def start(
                     preempt_response=execution.preempt_for_reflex, approach_handled=approach_handled,
                     escape_serves_response=execution.escape_serves_response,
                     response_block_reason=execution.reflex_block_reason,
+                    breathing_active=lambda: any(
+                        not run.cancel_requested
+                        and (run.detail["goal_id"], run.detail["operation"], run.detail["target"])
+                        == (BREATHING_GOAL, "SWIM", "surface")
+                        for run in execution.runs.values()
+                    ),
                 )
                 context.blocked = lambda operation: execution.selection_blocked(operation) or reflex.blocks(operation)
                 context.block_reason = lambda operation: execution.selection_block_reason(operation) or reflex.block_reason(operation)
@@ -351,15 +433,24 @@ async def start(
                 # Schema publishes the interest before Context evaluates its THINK opportunity.
                 stack.callback(perception.subscribe_frames(schema.observe_surroundings))
                 stack.callback(perception.subscribe_frames(schema.observe_activity))
-                stack.callback(perception.subscribe_frames(SocialSchema(cap.replace).observe))
+                # Only the explicitly shared, autonomous-capable Body can admit
+                # a genuine audience/floor observation as an endogenous goal.
+                speaking_route = (getattr(world, "route", None) if disclosure is not None
+                                  and getattr(world, "autonomous_chat", False) is True else None)
+                social = SocialSchema(cap.replace, speaking_route=speaking_route,
+                                      notify=execution.notice_observation_opportunity,
+                                      talk_strength=schema.talk_strength)
+                stack.callback(perception.subscribe_frames(social.observe))
+                if route is not None:
+                    stack.callback(perception.subscribe_interface(social.observe))
                 stack.callback(context.subscribe(
                     execution.notice_observation_opportunity, recovery_notify=execution.pending.set,
                 ))
-                stack.callback(
-                    perception.subscribe_frames(
-                        lambda frame: schema.observe_speech(frame, execution.notice_observation_opportunity)
-                    )
-                )
+                speech_subscribe = (perception.subscribe_frames if route is None
+                                    else perception.subscribe_interface)
+                stack.callback(speech_subscribe(
+                    lambda frame: schema.observe_speech(frame, execution.notice_observation_opportunity)
+                ))
                 stack.push_async_callback(backend.close)
                 stack.callback(cognition.release_inputs)
                 ready = asyncio.create_task(
@@ -388,6 +479,48 @@ async def start(
                 if stop.is_set():
                     return
                 state.continuity.session_started(session_id)
+                if context.shared_only:
+                    # E0 advertises the shared text interface, not any old
+                    # physical operations or private thinking profile.
+                    if operations != frozenset({"CHAT"}):
+                        raise ValueError("shared text interface must advertise CHAT only")
+
+                def observe_response(frame):
+                    # Accepted, de-duplicated Perception only. Delivery alone
+                    # does not establish this later social observation.
+                    for speech in frame.speech:
+                        if speech.speaker is None or speech.speaker == state.self_id or speech.route is None:
+                            continue
+                        scoped = (disclosure is not None and disclosure.relationship_scope is not None
+                                  and speech.route == disclosure.relationship_scope)
+                        payload = dict(target=speech.speaker, speech_sequence=speech.sequence,
+                                       frame_sequence=frame.sequence, route=speech.route,
+                                       response_to=speech.response_to)
+                        if speech.response_to is not None:
+                            payload["text"] = speech.text
+                            if scoped:
+                                payload.update(relationship=True, reaction=speech.reaction)
+                            state.continuity.record(session_id, "SPEECH_RESPONSE_OBSERVED",
+                                                    "Perception", payload)
+                        elif disclosure is not None:
+                            # A shared dialogue Body has explicitly established
+                            # an audience. Keep ordinary unshared Chat retention
+                            # unchanged until it also opts into this contract.
+                            # Record what the viewer actually said, distinct from
+                            # believing it. Same-session Recent is scope-filtered;
+                            # relationship/long-term claims require explicit grant.
+                            payload["text"] = speech.text
+                            if scoped:
+                                payload.update(relationship=True, reaction=None)
+                            state.continuity.record(session_id, "SPEECH_CONTACT_OBSERVED",
+                                                    "Perception", payload)
+
+                if route is not None:
+                    if "CHAT" not in operations:
+                        raise ValueError("presentation capability missing")
+                    stack.callback(perception.subscribe_interface(observe_response))
+                else:
+                    stack.callback(perception.subscribe_frames(observe_response))
                 cap.operations = operations
                 cap.imagine_operations = operations  # The declared body profile outlives a respawn.
                 created = schema.observe_creation(perception, operations)

@@ -165,3 +165,45 @@ def test_stone_ordinary_sight_is_not_automatically_a_wall_review_target():
     before.snapshot.observed_objects = replace(before.snapshot.observed_objects, adjacent_walls=(near,))
     assert gather_binding("DIG", before)[1] == (0, 1, 1)
     assert terrain_dig_source(before, (0, 1, 1), "stone")
+
+
+def test_native_positive_dig_grant_preserves_visibility_and_exact_target():
+    source = row()
+    objects = source.snapshot.observed_objects
+    block = objects.blocks[0]
+    source.snapshot.observed_objects = replace(objects, dig_grants=())
+    assert source.snapshot.observed_objects.blocks == (block,)
+    assert gather_binding("DIG", source) is None
+    source.snapshot.observed_objects = replace(objects, dig_grants=((block, (22, 77, 500)),))
+    assert gather_binding("DIG", source) is not None
+    from adapters.mineflayer.v02_gather import dig_signatures
+    assert dig_signatures(source) == ((gather_binding("DIG", source)[0], (22, 77, 500)),)
+
+
+def test_dig_same_grant_blocks_no_effect_replay_until_related_change():
+    from relay_v02.decision import Skill, repeat_blocked
+    ref = gather_binding("DIG", row())[0]
+    skill = Skill("DIG", "DIG", "Gather", ref)
+    old = {"gather_refs": [ref], "dig_grants": {ref: [22, -1, 5000]}}
+    last = {"reason": "STALE_TARGET", "outcome": None, "before": old,
+            "after": old, "before_sequence": 1, "after_sequence": 2}
+    assert repeat_blocked(last, skill, {**old, "health": 19})
+    assert not repeat_blocked(last, skill, {**old, "dig_grants": {ref: (22, 77, 1000)}})
+
+
+def test_same_signature_renewal_requires_explicit_denial_not_absence():
+    p = Perception("self", "session")
+    cap = Capability(p, None)
+    ref = gather_binding("DIG", row())[0]
+    offer = Frame("self", "session", 1, 100, (State("BodyHealth", 20),),
+                  gather_offers=(("DIG", ref),), dig_grants=((ref, (22, 77, 500)),))
+    assert p.receive(offer)
+    assert cap.dig_observation_epoch(ref) == 0
+    assert p.receive(replace(offer, sequence=2, gather_offers=(), dig_grants=()))
+    assert p.receive(replace(offer, sequence=3))
+    assert cap.dig_observation_epoch(ref) == 0
+    assert p.receive(replace(offer, sequence=4, gather_offers=(), dig_grants=(), dig_denials=(ref,)))
+    assert p.receive(replace(offer, sequence=5))
+    assert cap.dig_observation_epoch(ref) == 5
+    assert p.receive(replace(offer, sequence=6))
+    assert cap.dig_observation_epoch(ref) == 5

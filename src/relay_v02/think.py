@@ -7,15 +7,40 @@ from typing import TYPE_CHECKING
 
 from .action_learning import ACTION_ALIASES, ActionPrediction, ActionProbe
 from .budget import QuestionDepth
-from .chat import SpeechBinding, valid_text
+from .chat import (
+    MAX_RECENT_DIALOGUE,
+    DialogueExchange,
+    DialogueQuote,
+    SpeakingOpportunity,
+    Speech,
+    SpeechBinding,
+    current_speech_view,
+    recent_note,
+    valid_text,
+)
+from .dialogue_memory import DialogueClaim, DialogueFact
 from .failure_review import FailureEvidence
 from .imagine import IMAGINE_MAX_HYPOTHESES, IdleLandmark
 from .long_goal import MAX_PLANS, LongGoalCondition, LongGoalProposal, valid_scope
 from .look import LookInterest
 from .observations import LIMITS, EnvironmentChange, EnvironmentFeature, InspectionAnchor
 from .prerequisites import RequirementOption, item_name
+from .relationship import RelationshipView
 from .route_construction import RouteObstruction, TerrainChoice
+from .shared_reply import (
+    MAX_SHARED_OBSERVATIONS,
+    SharedLiveActivity,
+    SharedObservation,
+    SharedRecallFact,
+    SharedUtterance,
+    _protocol_echo,
+    dialogue_scope,
+    parse_shared_utterance,
+    validate_chat_expressions,
+)
 from .state import EPISTEMIC, LENSES, UnderstandingDelta, nonempty, valid_id
+from .talk import talk_perspective, talk_view
+from .talk_recall import RecallQuery
 from .world_expectations import WorldMismatch
 
 if TYPE_CHECKING:
@@ -39,6 +64,157 @@ class ReplyInput:
     prompt: str
     revision: int
     presented_ids: frozenset[str]
+    shared_context: bool = False
+    shared_observations: tuple[SharedObservation, ...] = ()
+    shared_relationship: RelationshipView | None = None
+    chat_expressions: tuple[str, ...] = ()
+    recent_dialogue: tuple[DialogueExchange, ...] = ()
+    viewer_facts: tuple[DialogueFact, ...] = ()
+    dialogue_claim_enabled: bool = False
+    talk_prior: tuple[str, ...] = ()
+    talk_remaining: int | None = None
+    dialogue_read_enabled: bool = False
+    recall_available: bool = False
+    recall_kinds: tuple[str, ...] = ()
+    recall_level_filter: bool = False
+    recall_kind: str | None = None
+    recall_status: str | None = None
+    recall_facts: tuple[SharedRecallFact, ...] = ()
+    dialogue_quote: DialogueQuote | None = None
+    live_activity: SharedLiveActivity | None = None
+
+    def __post_init__(self):
+        validate_chat_expressions(self.chat_expressions)
+        talk = self.binding.talk
+        if talk is None:
+            if self.talk_prior or self.talk_remaining is not None:
+                raise ValueError("TALK context without TALK binding")
+        elif not self.shared_context or self.talk_remaining is None:
+            raise ValueError("TALK requires scoped context and remaining budget")
+        if (type(self.recall_available) is not bool or type(self.recall_level_filter) is not bool
+                or self.recall_level_filter and "EXPERIENCE" not in self.recall_kinds
+                or type(self.recall_kinds) is not tuple
+                or any(k not in ("EXPERIENCE","KNOWLEDGE","UNDERSTANDING","WILL") for k in self.recall_kinds)
+                or len(set(self.recall_kinds)) != len(self.recall_kinds)
+                or bool(self.recall_kinds) != self.recall_available or type(self.recall_facts) is not tuple
+                or type(self.shared_observations) is not tuple
+                or len(self.recall_facts) + len(self.shared_observations) > MAX_SHARED_OBSERVATIONS
+                or any(type(row) is not SharedRecallFact or self.recall_kind != "RELATED"
+                       and row.kind != self.recall_kind for row in self.recall_facts)
+                or (self.recall_available or self.recall_kind is not None or self.recall_status is not None
+                    or self.recall_facts) and (talk is None or not self.shared_context)
+                or self.recall_kind is not None and (self.recall_available or self.recall_kind not in
+                    ("EXPERIENCE","KNOWLEDGE","UNDERSTANDING","WILL","RELATED"))
+                or self.recall_available != (self.recall_status == "NOT_REQUESTED")
+                or self.recall_kind is None and (self.recall_facts or self.recall_status not in (None,"NOT_REQUESTED"))
+                or self.recall_kind is not None and self.recall_status not in ("MATCHED","NO_MATCH","OMITTED","UNAVAILABLE")
+                or self.recall_status == "UNAVAILABLE" and self.recall_kind != "RELATED"
+                or self.recall_status == "MATCHED" and not (self.recall_facts or self.shared_observations)
+                or self.recall_status in ("NO_MATCH","OMITTED","UNAVAILABLE","NOT_REQUESTED") and
+                    (self.recall_facts or self.shared_observations)
+                or self.recall_kind not in (None,"EXPERIENCE","RELATED") and self.shared_observations
+                or self.recall_kind in ("EXPERIENCE","RELATED") and any(
+                    row.temporal_scope != "HISTORICAL" for row in self.shared_observations
+                    if isinstance(row,SharedObservation))):
+            raise ValueError("invalid shared recall binding")
+        if (type(self.shared_context) is not bool or type(self.shared_observations) is not tuple
+                or type(self.recent_dialogue) is not tuple or type(self.viewer_facts) is not tuple
+                or type(self.dialogue_claim_enabled) is not bool
+                or type(self.dialogue_read_enabled) is not bool):
+            raise ValueError("invalid shared reply binding")
+        if self.live_activity is not None and (type(self.live_activity) is not SharedLiveActivity
+                or not self.shared_context or talk is None):
+            raise ValueError("invalid live activity binding")
+        if not self.shared_context:
+            if (self.shared_observations or self.shared_relationship is not None or self.chat_expressions
+                    or self.recent_dialogue or self.viewer_facts or self.dialogue_claim_enabled
+                    or self.dialogue_read_enabled or self.dialogue_quote is not None):
+                raise ValueError("shared observations require shared context")
+            return
+        try:
+            speech = self.binding.speech
+            relationship_actor = speech.speaker
+            if relationship_actor is None and talk is not None and talk.audience.kind == "INDIVIDUAL":
+                relationship_actor = talk.audience.actors[0]
+            if (len(self.recent_dialogue) > MAX_RECENT_DIALOGUE
+                    or any(type(row) is not DialogueExchange or not row.matches(self.binding)
+                           for row in self.recent_dialogue)
+                    or tuple(row.speech_sequence for row in self.recent_dialogue)
+                       != tuple(sorted({row.speech_sequence for row in self.recent_dialogue}))
+                    or len(self.viewer_facts) > 4
+                    or bool(self.viewer_facts) and not (self.dialogue_read_enabled
+                                                        or talk is None and self.dialogue_claim_enabled)
+                    or len({row.attribute for row in self.viewer_facts if type(row) is DialogueFact}) != len(self.viewer_facts)
+                    or any(type(row) is not DialogueFact or row.route != speech.route
+                           or row.speaker != speech.speaker for row in self.viewer_facts)
+                    or (self.dialogue_claim_enabled or self.dialogue_read_enabled) and (
+                        not isinstance(speech, Speech) or speech.speaker is None or speech.route is None)
+                    or self.dialogue_claim_enabled and talk is not None and (
+                        not self.dialogue_read_enabled or self.talk_prior)
+                    or self.dialogue_read_enabled and talk is None
+                    or self.dialogue_quote is not None and (talk is None or type(self.dialogue_quote) is not DialogueQuote
+                        or not self.dialogue_quote.matches(self.binding))
+                    or isinstance(speech, SpeakingOpportunity) and (self.recent_dialogue or self.viewer_facts)):
+                raise ValueError("invalid dialogue context scope")
+            data = json.loads(self.prompt, object_pairs_hook=_object, parse_constant=_constant)
+            if (self.ref.session_id != self.binding.session_id or self.presented_ids
+                    or len(self.shared_observations) > MAX_SHARED_OBSERVATIONS
+                    or not all(type(row) is SharedObservation for row in self.shared_observations)
+                    or tuple(row.ref for row in self.shared_observations)
+                       != tuple(f"exp:{i}" for i in range(1, len(self.shared_observations)+1))
+                    or type(data) is not dict
+                    or set(data) != {"profile", "speech", "dialogue_scope", "current", "soul",
+                                     "understanding", "shared_knowledge", "shared_experience"} | (
+                                         {"relationship"} if self.shared_relationship is not None else set()) | (
+                                         {"available_expressions"} if self.chat_expressions else set()) | (
+                                         {"recent_dialogue"} if self.recent_dialogue else set()) | (
+                                         {"viewer_facts"} if self.viewer_facts else set()) | (
+                                         {"dialogue_evidence"} if self.dialogue_quote is not None else set()) | (
+                                         {"talk", "perspective"} if talk is not None and "perspective" in data else
+                                         {"talk"} if talk is not None else set()) | (
+                                         {"recall"} if self.recall_status is not None else set()) | (
+                                         {"will"} if any(row.kind == "WILL" for row in self.recall_facts) else set())
+                    or (talk is not None and data["talk"] != talk_view(talk, self.talk_prior, self.talk_remaining))
+                    or (self.recall_kind == "RELATED" and "perspective" not in data)
+                    or ("perspective" in data and (talk is None or data["perspective"] !=
+                        talk_perspective(talk, self.binding.speech.speaker)))
+                    or (self.recent_dialogue and data["recent_dialogue"] != [
+                        row.recent_view() if talk is not None else row.view() for row in self.recent_dialogue])
+                    or (self.viewer_facts and data["viewer_facts"] != [
+                        row.recent_view() if talk is not None else row.view() for row in self.viewer_facts])
+                    or (self.dialogue_quote is not None and data["dialogue_evidence"] != self.dialogue_quote.view())
+                    or (self.chat_expressions and data["available_expressions"] != list(self.chat_expressions))
+                    or (self.shared_relationship is not None and (
+                        type(self.shared_relationship) is not RelationshipView
+                        or (self.shared_relationship.route, self.shared_relationship.speaker) !=
+                           (self.binding.speech.route, relationship_actor)
+                        or json.dumps(data["relationship"], sort_keys=True)
+                           != json.dumps(self.shared_relationship.view(), sort_keys=True)))
+                    or data["profile"] != "THINK_REPLY"
+                    or data["speech"] != (current_speech_view(self.binding) if talk is not None else self.binding.speech.text)
+                    or data["dialogue_scope"] != dialogue_scope(self.binding.speech)
+                    or type(data["current"]) is not dict
+                    or set(data["current"]) != {"audience", "interface_ready"} | (
+                        {"live_activity"} if self.live_activity is not None else set())
+                    or (self.live_activity is not None and
+                        json.dumps(data["current"]["live_activity"], sort_keys=True) !=
+                        json.dumps(self.live_activity.view(), sort_keys=True))
+                    or data["current"]["audience"] != "SHARED"
+                    or not (data["current"]["interface_ready"] is None
+                            or type(data["current"]["interface_ready"]) is int
+                            and data["current"]["interface_ready"] in (0, 1))
+                    or not nonempty(data["soul"])
+                    or (self.recall_status is not None and data["recall"] !=
+                        dict(available=self.recall_available,kinds=list(self.recall_kinds),level_filter=self.recall_level_filter,
+                             kind=self.recall_kind,status=self.recall_status))
+                    or data["understanding"] != [r.view() for r in self.recall_facts if r.kind=="UNDERSTANDING"]
+                    or data["shared_knowledge"] != [r.view() for r in self.recall_facts if r.kind=="KNOWLEDGE"]
+                    or data.get("will",[]) != [r.view() for r in self.recall_facts if r.kind=="WILL"]
+                    or json.dumps(data["shared_experience"], sort_keys=True)
+                       != json.dumps([row.view() for row in self.shared_observations], sort_keys=True)):
+                raise ValueError("shared reply input does not match its disclosed observations")
+        except (TypeError, ValueError, KeyError, RecursionError) as exc:
+            raise ValueError("invalid presented shared reply input") from exc
 
 
 @dataclass(frozen=True)
@@ -47,6 +223,16 @@ class ReplyResult:
     text: str
     changes: tuple[UnderstandingDelta, ...]
     delta_status: str
+    reply_epistemic: str | None = None
+    observation_refs: tuple[str, ...] = ()
+    reply_purpose: str | None = None
+    shared_utterance: SharedUtterance | None = None
+    dialogue_claim: DialogueClaim | None = None
+    dialogue_claim_status: str = "NONE"
+    talk_next: str | None = None
+    recall_query: RecallQuery | None = None
+    recent_heard: str | None = None
+    recent_replied: str | None = None
 
 
 class NeedTargetType(StrEnum):
@@ -449,9 +635,106 @@ def parse_reply(source, raw):
         doc = json.loads(raw, object_pairs_hook=_object, parse_constant=_constant)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(doc, dict) or set(doc) - {"result", "understanding_delta"}:
+    allowed = {"result", "understanding_delta"}
+    talk_next = None
+    recent = None
+    if source.binding.talk is not None:
+        # Strict compact TALK wire only. Internal ReplyResult remains stable.
+        if not isinstance(doc, dict) or doc.get("next") not in ("CONTINUE", "END", "WAIT", "RECALL"):
+            return None
+        talk_next = doc["next"]
+        if talk_next == "CONTINUE" and source.talk_remaining == 1:
+            return None
+        if talk_next == "WAIT":
+            return ReplyResult(source, "", (), "NONE", talk_next="WAIT") if set(doc) == {"next"} else None
+        if talk_next == "RECALL":
+            if not source.recall_available or set(doc) != {"next", "query"}:
+                return None
+            try:
+                query = RecallQuery.parse(doc["query"])
+                if (query.kind not in source.recall_kinds or query.kind == "EXPERIENCE"
+                        and query.world is not None and not source.recall_level_filter):
+                    return None
+            except (TypeError, ValueError, KeyError):
+                return None
+            return ReplyResult(source, "", (), "NONE", talk_next="RECALL", recall_query=query)
+        required = {"next", "say"} | ({"claim"} if source.dialogue_claim_enabled else set())
+        optional = {"recent"} if source.dialogue_read_enabled else set()
+        if not required <= set(doc) <= required | optional:
+            return None
+        recent = doc.get("recent")
+        # Route through the same evidence, speech, claim, and scope parser as
+        # before; impossible authority fields cannot be present on the wire.
+        claim = doc.get("claim")
+        doc = {"result": doc["say"], "understanding_delta": None}
+        if source.dialogue_claim_enabled:
+            doc["dialogue_claim"] = claim
+    if source.shared_context and source.dialogue_claim_enabled:
+        allowed.add("dialogue_claim")
+    if not isinstance(doc, dict) or set(doc) - allowed:
         return None
     main = doc.get("result")
+    if source.shared_context:
+        if not {"result", "understanding_delta"} <= set(doc):
+            return None
+        scope = dialogue_scope(source.binding.speech)
+        handles = (source.ref.self_id, source.ref.session_id, source.ref.run_id, source.ref.request_id,
+                   scope["scope"], scope["speaker"])
+        if source.binding.talk is not None:
+            view = source.binding.talk.view()
+            handles += (view["visibility"]["route"], *(m["alias"] for m in view["audience"]["members"]))
+            # Literal protocol fields/continuation markers must not enter speech.
+            if type(main) is dict and isinstance(main.get("speech"), str):
+                import re
+
+                if re.search(r'"(?:next|say|query|claim|recent|heard|replied)"\s*:', main["speech"]) or re.search(r"(?<![A-Za-z_])(?:talk_next|recall_query|temporal_scope|remembered_at|observed_at|observed_level|acknowledged_segments|segments_remaining|surface_terms|SHARED_STUDIO|CONTINUE|END|WAIT|RECALL|INDIVIDUAL|GROUP|ALL|SELF|SPEAKER|AUDIENCE)(?![A-Za-z_])", main["speech"]):
+                    main = None
+        utterance = parse_shared_utterance(
+            main, source.shared_observations, handles=handles, expressions=source.chat_expressions,
+            autonomous=isinstance(source.binding.speech, SpeakingOpportunity),
+            talk=source.binding.talk is not None,
+        )
+        if utterance is not None and source.dialogue_claim_enabled and len(utterance.model_speech) > 96:
+            utterance = None
+        # A claim is optional, independent of the natural reply; its value
+        # must be grounded in the current viewer's exact words. It cannot edit
+        # Soul/Understanding or turn the assistant's prose into a user fact.
+        claim, claim_status = None, "NONE"
+        proposed = doc.get("dialogue_claim")
+        if proposed is not None:
+            try:
+                if not isinstance(proposed, dict) or set(proposed) != {"attribute", "value", "quote"}:
+                    raise ValueError("invalid claim shape")
+                claim = DialogueClaim(**proposed)
+                if claim.validate(source.binding.speech) is False:
+                    raise ValueError("claim not grounded")
+                claim_status = "PROPOSED"
+            except (TypeError, ValueError):
+                claim, claim_status = None, "REJECTED"
+        # Optional, independently bounded interpretation. A failed/empty
+        # note cannot poison speech or an exact-source viewer claim.
+        heard = replied = None
+        if type(recent) is dict and set(recent) == {"heard", "replied"}:
+            original = source.binding.speech.text
+            words = utterance.model_speech if utterance is not None else None
+            if not source.talk_prior:
+                heard = recent_note(recent["heard"],original,words,handles=handles)
+                if heard and _protocol_echo(heard,(),handles):
+                    heard=None
+            if utterance is not None:
+                replied=recent_note(recent["replied"],original,words,handles=handles)
+                if replied and _protocol_echo(replied,(),handles):
+                    replied=None
+        if utterance is None:
+            # A valid first-segment input meaning or viewer claim can survive
+            # rejected speech. Neither authorizes delivery or continuation.
+            if talk_next in ("END", "CONTINUE") and (claim_status == "PROPOSED" or heard is not None):
+                return ReplyResult(source, "", (), "NONE", dialogue_claim=claim,
+                                   dialogue_claim_status=claim_status, talk_next=talk_next, recent_heard=heard)
+            return None
+        return ReplyResult(source, utterance.text, (), "NONE" if doc["understanding_delta"] is None else "REJECTED",
+                           utterance.basis, utterance.observation_refs, utterance.purpose, utterance,
+                           claim, claim_status, talk_next, recent_heard=heard, recent_replied=replied)
     if not isinstance(main, dict) or set(main) != {"reply"} or not valid_text(main["reply"]):
         return None
     delta = doc.get("understanding_delta")

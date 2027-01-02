@@ -333,9 +333,10 @@ export function parseCommand (raw, mode = undefined, creation = undefined, capab
       return Object.freeze({ ...value })
     }
     if (value.effect === SWIM_EFFECT) {
-      requireExactKeys('aquatic MOVE',value,['type','action_id','effect','witness','target'])
+      requireExactKeys('aquatic MOVE',value,['type','action_id','effect','witness','target',...(Object.hasOwn(value,'emergency')?['emergency']:[])])
       requireProbeRequestId(value.witness)
       if(mode!=='observed_steps'||!['surface','shore'].includes(value.target)||
+         (Object.hasOwn(value,'emergency')&&(value.emergency!==true||value.target!=='surface'))||
          !value.witness.endsWith(':before')||value.action_id!==value.witness.slice(0,-7)+':'+SWIM_EFFECT)
         throw new Error('unconfirmed aquatic MOVE')
       return Object.freeze({...value})

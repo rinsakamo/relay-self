@@ -243,7 +243,8 @@ def test_same_combat_evidence_after_defer_does_not_reopen_or_override_hold(tmp_p
             await until(lambda: len(model.full_prompts) > count and session.execution.defers >= 2)
             await asyncio.sleep(.025)
             count = len(model.full_prompts)
-            for _ in range(31):
+            # Below the new 7.5s temporary DEFER preference boundary.
+            for _ in range(20):
                 await asyncio.wait_for(session.perception.wait_through(body.publish()), 2)
             await asyncio.sleep(.025)
             assert len(model.full_prompts) == count

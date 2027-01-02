@@ -34,13 +34,36 @@ def _json(value):
 
 def normalize(row, owner):
     required = {"source", "domain", "topic", "subjects", "text", "condition"}
-    if (type(row) is not dict or not required <= row.keys() <= required | {"level", "scope", "origin", "prediction"}
+    if (type(row) is not dict or not required <= row.keys() <= required | {"level", "scope", "origin", "prediction", "labels"}
             or type(row["source"]) is not str or row["source"] not in SOURCES or not _key(row["domain"]) or not _key(row["topic"])
             or not _text(row["text"], 256) or not _text(row["condition"], 128)
             or type(row["subjects"]) not in (list, tuple) or not 1 <= len(row["subjects"]) <= 8
             or not all(_key(item) for item in row["subjects"])):
         raise ValueError("invalid external knowledge claim")
     data = {**row, "subjects": sorted(set(row["subjects"]))}
+    # Optional player-visible or taught labels, keyed by the exact typed
+    # selector and canonical value. Names help lookup; they do not establish
+    # source identity, approve disclosure, or verify the knowledge prose.
+    if "labels" in data:
+        labels = data["labels"]
+        fields = {"subject", "skill", "topic", "kind", "outcome", "world"}
+        if (type(labels) is not dict or not labels or not labels.keys() <= fields
+                or any(type(mapping) is not dict or not mapping or len(mapping) > 8
+                       or any(not _key(key) or type(values) not in (list, tuple)
+                              or not 1 <= len(values) <= 8
+                              or not all(_text(value, 64) and value.isprintable() for value in values)
+                              or len(set(values)) != len(values)
+                              for key, values in mapping.items())
+                       for mapping in labels.values())
+                or sum(len(values) for mapping in labels.values() for values in mapping.values()) > 32
+                or not labels.get("subject", {}).keys() <= set(data["subjects"])
+                or not labels.get("topic", {}).keys() <= {data["topic"]}
+                or not labels.get("world", {}).keys() <= {data["domain"], data.get("level")}
+                or not labels.get("kind", {}).keys() <= {"EXPERIENCE","KNOWLEDGE","UNDERSTANDING","WILL"}
+                or not labels.get("outcome", {}).keys() <= {"SUCCESS","FAILED"}):
+            raise ValueError("invalid external retrieval labels")
+        data["labels"] = {field: {key: sorted(values) for key, values in sorted(mapping.items())}
+                          for field, mapping in sorted(labels.items())}
     level, scope = data.get("level"), data.get("scope")
     if level is not None and not _key(level):
         raise ValueError("invalid external knowledge level")

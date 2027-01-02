@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Relay / コメント</title>
+<link rel="stylesheet" href="/assets/studio-phone.css">
+<script type="module" src="/assets/studio-phone.js"></script>
+</head>
+<body>
+<header>
+  <div><span class="eyebrow">RELAY / PRIVATE STUDIO</span><h1>Selfと話す</h1></div>
+  <button type="button" id="logout" hidden>ログアウト</button>
+</header>
+<main>
+  <p id="status" class="status" role="status">接続を確認しています…</p>
+  <p id="notice" aria-live="polite" class="notice"></p>
+  <button type="button" id="refresh">再接続・更新</button>
+  <section id="login-panel" hidden aria-labelledby="login-title">
+    <h2 id="login-title">所有者ログイン</h2>
+    <form id="login" autocomplete="off">
+      <label for="password">Console パスワード</label>
+      <input type="password" id="password" autocomplete="off" required maxlength="512">
+      <button id="sign-in" type="submit" class="primary">ログイン</button>
+    </form>
+  </section>
+  <section id="content" hidden aria-labelledby="comments-title">
+    <div class="identity">
+      <label for="viewer">コメントする視聴者</label>
+      <select id="viewer"><option value="">視聴者を選んでください</option></select>
+      <details id="admit-details">
+        <summary>新しい視聴者を発行</summary>
+        <p class="meta">同じ表示名でも別の視聴者です。以前の視聴者は上の一覧から選択してください。</p>
+        <form id="admit-form" autocomplete="off">
+          <label for="viewer-name">表示名</label>
+          <div class="line">
+            <input id="viewer-name" autocomplete="off" required maxlength="64">
+            <button id="admit-send" type="submit">発行</button>
+          </div>
+        </form>
+      </details>
+    </div>
+    <div id="audio-panel" class="audio" hidden>
+      <button id="audio-toggle" type="button" aria-pressed="false" disabled>音声 OFF</button>
+      <p id="audio-status" class="meta" role="status">音声を聞くには選択中の視聴者で ON にしてください。</p>
+    </div>
+    <h2 id="comments-title">コメントと返事</h2>
+    <ol id="history" class="messages" aria-label="コメントとSelfの返事"></ol>
+    <p id="empty-history" class="meta">まだコメントはありません。</p>
+    <form id="comment-form" autocomplete="off">
+      <label for="comment">コメントを書く</label>
+      <textarea id="comment" rows="3" maxlength="512" required autocomplete="off"></textarea>
+      <button id="comment-send" type="submit" class="primary">コメント送信</button>
+      <p class="meta">送信は受付を意味し、返事を保証しません。</p>
+    </form>
+  </section>
+</main>
+</body>
+</html>

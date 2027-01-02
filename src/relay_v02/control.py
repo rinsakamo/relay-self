@@ -114,6 +114,8 @@ async def ask(path, op, **params):
 
 def _summary(detail):
     """Keep accepted references, not Understanding prose, in ordinary status."""
+    if "dialogue_recent" in detail:
+        detail={k:v for k,v in detail.items() if k!="dialogue_recent"}
     if "understanding_changes" not in detail:
         return detail
 
@@ -134,9 +136,21 @@ def _summary(detail):
     )
 
 
+def dialogue_event_summary(event):
+    # The new private dialogue history is cognition input/accepted evidence,
+    # not a new raw text or speaker identity feed on routine Console IPC.
+    if event["event_type"] == "RUN_ENDED" and "dialogue_recent" in event["payload"]:
+        return dict(event,payload={k:v for k,v in event["payload"].items() if k!="dialogue_recent"})
+    if event["event_type"] not in ("SPEECH_CONTACT_OBSERVED", "SPEECH_RESPONSE_OBSERVED", "SPEECH_SENT"):
+        return event
+    return dict(event, payload={k: event["payload"][k] for k in
+                               ("speech_sequence", "frame_sequence", "relationship")
+                               if k in event["payload"]})
+
+
 def summary_event(event):
     if event["event_type"] != "RUN_ENDED" or "understanding_changes" not in event["payload"]:
-        return event
+        return dialogue_event_summary(event)
     return dict(event, payload=_summary(event["payload"]))
 
 
@@ -184,6 +198,7 @@ def inspect(session, target, options):
                     **{key: e["payload"][key] for key in (
                         "skill_id", "run_id", "parent_run_id", "identifier", "target",
                         "bound_target", "selected_target", "speech_event", "understanding_update",
+                        "reply_purpose", "reply_epistemic", "reply_observation_count",
                         "outcome", "reason",
                     ) if key in e["payload"]},
                 )
@@ -205,7 +220,8 @@ def inspect(session, target, options):
             if gap or after is None
             else [e for e in history if e["sequence"] > after][:50]
         )
-        return dict(events=rows, first_sequence=first, sequence=state.continuity.sequence, gap=gap)
+        return dict(events=[dialogue_event_summary(e) for e in rows], first_sequence=first,
+                    sequence=state.continuity.sequence, gap=gap)
     if target == "understanding":
         current = state.understanding
         return dict(

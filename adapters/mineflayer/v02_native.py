@@ -19,6 +19,7 @@ from .python_protocol import (
     MineflayerConnectionEnd,
     MineflayerEffectResult,
     MineflayerEntityHurt,
+    MineflayerItemCollection,
     MineflayerObservation,
     MineflayerRetiredEffect,
     MineflayerRetiredObserve,
@@ -42,6 +43,7 @@ class _Reply:
     effect: str
     future: asyncio.Future
     expected_destination: str | None
+    expected_direction: tuple[float, float] | None = None
 
 
 class NativeChannel:
@@ -64,7 +66,7 @@ class NativeChannel:
         self._reading = False
         self._last = child.started.seq
         self._late_effect = None
-        self._late_probes: dict[str, str | None] = {}
+        self._late_probes: dict[str, str | tuple[float, float] | None] = {}
         self._unaccepted = None
         # Tombstones are negative read correlation only; never effects or old
         # probe observations. Bound by the existing late-RPC backlog plus one.
@@ -181,7 +183,9 @@ class NativeChannel:
     def _deliver(self, key, effect, item, *, validate_only=False):
         reply = self._waiting
         if effect == "probe" and key in self._late_probes:
-            self._validate_probe_destination(item, self._late_probes[key])
+            expected = self._late_probes[key]
+            self._validate_probe_destination(item, None if isinstance(expected, tuple) else expected,
+                                             expected if isinstance(expected, tuple) else None)
             if not validate_only:
                 del self._late_probes[key]
             return
@@ -191,14 +195,18 @@ class NativeChannel:
         if reply is None or reply.future.done() or (key, effect) != (reply.key, reply.effect):
             raise MoveHold("unexpected native response")
         if effect == "probe":
-            self._validate_probe_destination(item, reply.expected_destination)
+            self._validate_probe_destination(item, reply.expected_destination, reply.expected_direction)
         if not validate_only:
             reply.future.set_result(item)
 
     @staticmethod
-    def _validate_probe_destination(item, expected):
+    def _validate_probe_destination(item, expected, expected_direction=None):
         # Late observations may be considered as observations, never results.
         # Preserve precisely the same destination correlation as an on-time probe.
+        direct = item.snapshot.reflex_input
+        refusal = item.snapshot.reflex_input_refusal
+        if (direct is not None or refusal is not None) and expected_direction is None:
+            raise MoveHold("unexpected native reflex input evidence")
         status = item.snapshot.destination_status
         step = item.snapshot.footing
         walk = step.walk if step is not None else None
@@ -262,7 +270,7 @@ class NativeChannel:
         finally:
             self._reading = False
 
-    def matches_damage(self, event: MineflayerSelfDamage | MineflayerAttackCue) -> bool:
+    def matches_damage(self, event: MineflayerSelfDamage | MineflayerAttackCue | MineflayerItemCollection) -> bool:
         return (
             self.live
             and self.latest is not None
@@ -335,7 +343,8 @@ class NativeChannel:
             # admitted late response or accept an unbounded backlog.
             raise MoveHold("native late probe backlog full")
         future = asyncio.get_running_loop().create_future()
-        self._waiting = _Reply(key, effect, future, expected_destination)
+        expected_direction = fields.get("retreat_direction") if effect == "probe" else None
+        self._waiting = _Reply(key, effect, future, expected_destination, expected_direction)
         try:
             bound = getattr(self.child, "send_bound", None)
             if self.actor is not None and bound is not None:
@@ -353,7 +362,7 @@ class NativeChannel:
             if not future.done() and self.live and self.epoch == epoch:
                 # Late replies are consumed once, never used to settle or retry.
                 if effect == "probe":
-                    self._late_probes[key] = expected_destination
+                    self._late_probes[key] = expected_direction if expected_direction is not None else expected_destination
                 else:
                     self._late_effect = (key, effect)
             raise
@@ -446,7 +455,7 @@ class BoundMove:
         # validate marks the local grant spent only after this synchronous
         # owner guard. No suspension before exchange's send callback.
         remaining = self.validate(self.channel.latest)
-        step = self.before.snapshot.footing
+        step = self.before.snapshot.footing or self.before.snapshot.reflex_input
         # Reached callback boundary, not physical success.
         trace.emit("world.dispatch_phase", operation="MOVE", phase="START_CALLBACK", action_id=action_id)
         return await self.channel.exchange(

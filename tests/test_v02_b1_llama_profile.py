@@ -503,7 +503,7 @@ def test_will_calibration_reserves_typed_output_without_weakening_length_guard(t
 
 
 def test_v21_changes_combat_goal_select_and_keeps_other_v20_wire(tmp_path, monkeypatch):
-    """Only the ordinary combat SELECT among the v20 calibration wires changes."""
+    """Preserve the prior calibration wires except the adopted Will purpose/review prompts."""
     from hashlib import sha256
 
     from relay_v02.calibration import move_intent_calibration_inputs
@@ -521,8 +521,8 @@ def test_v21_changes_combat_goal_select_and_keeps_other_v20_wire(tmp_path, monke
         "9ead61ed8d2147874285bbb4e6d9f50fcbf73f3e5ddf478d4187921495621503",
         "23695c7c478a59aa0312698c17e94f0571cc35caf0264a95ca49192bed344cd6",
         "d811d4b279c4a5b8f0fb3ebe8bb39266659a0081e9f492f329f14fbbbbf3936f",
-        "4d7bcc14d02502d63f8366ff5691e1d457080693744d5cb2fc2c40b542b0fffb",
-        "0829151c9d2b9e4dce7bce78c7a2057dfab32d362af5a70024b4826ec057d915",
+        "46fb6b04ee7ffc5363f14631a7d3eacc4f281064025ed81abbb98ae8340cab8c",
+        "ffe0a0e62b41ab533f9aa3bcb20f6a8a8f265d6d91795445719330bcbefce517",
         "8e6b8c9bb786e8a26f66fe2183139e0c4d70f56838f8aef1e171d072d0febb3a",
     )
 
@@ -570,6 +570,12 @@ def test_v21_changes_combat_goal_select_and_keeps_other_v20_wire(tmp_path, monke
     payloads = asyncio.run(case())
     assert tuple(sha256(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
                  for row in payloads[:14]) == old
+    # Only Will formation/review are purpose-first; the other former wires
+    # retain their exact digests and all 16 calibration samples still settle.
+    assert json.loads(payloads[11]["messages"][1]["content"])["will_enabled"]
+    assert json.loads(payloads[12]["messages"][1]["content"])["long_goal_plans"]
+    assert all(payloads[i]["messages"][0]["content"].startswith("First consider what future condition")
+               for i in (11, 12))
     combat = json.loads(payloads[3]["messages"][1]["content"])
     assert combat["current"]["defense_available"] is True
     from relay_v02.survival import COMBAT_GOAL, THREAT_GOAL

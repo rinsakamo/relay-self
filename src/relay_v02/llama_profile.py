@@ -12,7 +12,7 @@ from .calibration import (
     move_intent_calibration_inputs,
     question_calibration_inputs,
 )
-from .llama_backend import BUILD, CONTEXT
+from .llama_backend import BUILD, CONTEXT, SWA_FIXED_BUILD, validate_engine
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
 from .think import parse_question, parse_reply
 
@@ -84,7 +84,7 @@ async def measure_llama_profile(backend, configuration):
     return Measurements(observed_span, identifiers, tuple(samples), question_span)
 
 
-def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
+def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine_build=BUILD, cache_prompt=False):
     """Use an operator-verified rig manifest; do not infer it from HTTP alias."""
     rig_fields = {
         "cpu",
@@ -99,10 +99,17 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
     }
     if not isinstance(rig, dict) or rig.keys() != rig_fields:
         raise ValueError("llama_cpp.profile.rig requires exact hardware/model/settings metadata")
+    validate_engine(engine_build, cache_prompt)
+    if cache_prompt and (
+            rig["model_sha256"] != "c088a44859de42a1966851b552ba628c0ff4419b87c4622539d69430f40024ed"
+            or rig["template_revision"] != "served-chat-template-sha256:"
+               "031f45711a263bdb0b9642fdba78e2cdf6990d6d965a0873aae05da49682d0ec"
+            or rig["tokenizer_revision"] != "gguf-embedded-sha256:" + rig["model_sha256"]):
+        raise ValueError("cache reuse requires the verified Gemma model/tokenizer/template profile")
     inputs = dict(rig)
     configuration = ProfileConfiguration(
         backend="llama.cpp",
-        backend_version=BUILD,
+        backend_version=engine_build,
         context_tokens=CONTEXT,
         select_mode="GENERATED",
         **inputs,
@@ -113,9 +120,14 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False):
     signature = (f"llama-profile-v21-brace-crisis:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
+    if engine_build == SWA_FIXED_BUILD:
+        signature += f":fixed-prefix-v2:cache={cache_prompt}"
     configuration = replace(configuration, settings_sha256=sha256(signature.encode()).hexdigest())
 
-    async def identify(_):
+    async def identify(backend):
+        if (getattr(backend, "engine_build", BUILD) != engine_build
+                or getattr(backend, "cache_prompt", False) is not cache_prompt):
+            raise ValueError("llama.cpp profile engine/cache differs from Backend")
         return configuration
 
     return ProfilePreparation(

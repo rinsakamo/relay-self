@@ -10,7 +10,6 @@ from .observations import ObservedBlock, valid_observed_objects, valid_value
 if TYPE_CHECKING:
     from .perception import Frame
 
-_FRESH_FRAMES = 64
 _MAX_SITES = 32
 _MAX_MISMATCHES = 64
 _AXES = ("PositionX", "PositionY", "PositionZ")
@@ -152,7 +151,6 @@ class WorkingWorld:
             or (frame.self_id, frame.session_id, body_epoch, *frame.observed_objects.scope) != evidence.scope
             or not evidence.observation_sequence <= frame.sequence <= sequence
             or frame.sequence != self._last_body_sequence
-            or sequence - evidence.observation_sequence > _FRESH_FRAMES
         ):
             return False
         key = evidence.expected.key[:3]

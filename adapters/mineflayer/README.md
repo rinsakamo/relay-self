@@ -308,3 +308,44 @@ Shutdown:
 An applied control-state result means that Mineflayer accepted/applied that
 primitive control operation. It does **not** mean the bot reached a destination
 or that a Skill succeeded. Movement/consequence observations remain separate.
+
+### Public localization metadata (Relay v0.2 TALK)
+
+A configured Java version supplies its built-in English registry language names
+for positively observed item types (carried stack or observed known drop), block
+types, and non-player entity types. These are appended to ordinary native
+observations; no registry-wide perception or user-generated display/chat text
+is accepted. Memory records the name, language, typed ID, domain and provenance
+as Knowledge (separate from action Experience), deduplicated per origin
+session. Currently AITuber's granted historical item/material/product outcomes
+can match this metadata. Other kinds are stored but not guessed into a
+historical event that lacks the corresponding exact type ID.
+
+An optional locale uses the matching official Java client layout. Set
+`RELAY_MINECRAFT_CLIENT_ROOT` to an installed matching client's root, or prepare
+a *separate* directory with only official metadata/index and the requested
+language JSON (no client/server installation, no runtime network fetch):
+
+```sh
+python adapters/mineflayer/fetch_display_language.py \
+  --root "$HOME/.cache/relay/minecraft-language" --version 1.21.8 --language ja_jp
+export RELAY_MINECRAFT_CLIENT_ROOT="$HOME/.cache/relay/minecraft-language"
+export RELAY_MINECRAFT_LANGUAGES=ja_jp
+```
+
+The helper verifies the version metadata and asset SHA-1/size against the
+official distribution manifest and index. The adapter checks the same index
+and object size/hash before loading; missing, corrupt or mismatched assets
+leave the locale absent. Up to three additional locale IDs can be configured
+as a comma-separated list; English remains available. Source code includes
+no translation dictionary. The actual game assets are not bundled.
+Old memories without a same-session exact label are not retroactively assigned
+one, and label metadata never grants permission to share an experience.
+
+CPU-only proof with the locked Node dependency installed:
+```sh
+node --test adapters/mineflayer/v02_display_names.test.mjs
+PYTHONPATH=src:. pytest tests/test_v02_e12_world_display_names.py
+```
+The optional actual-language case requires the environment configured as
+above; without it the English/no-Japanese case still runs.

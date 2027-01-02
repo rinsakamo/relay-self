@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 from .recent import remember_recent
 
-_RESUME_MAX_AGE = 256
 _MAX_BURNED = 64
 
 
@@ -53,15 +52,8 @@ class ResumeBook:
     def match(self, target: ResumeTarget, sequence: int, danger_cleared: bool) -> bool:
         if self._pending is None or type(sequence) is not int:
             return False
-        self.expire(sequence)
-        if self._pending is None:
-            return False
         pending, paused_at = self._pending
         return danger_cleared is True and sequence > paused_at and type(target) is ResumeTarget and pending == target
-
-    def expire(self, sequence: int) -> None:
-        if self._pending is not None and sequence - self._pending[1] > _RESUME_MAX_AGE:
-            self.consume()
 
     def consume(self) -> None:
         self._pending = None

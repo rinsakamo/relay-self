@@ -139,7 +139,10 @@ def gather_bindings(operation, row, *, excluded=(), include_food=False):
     # Additional facts are scoped to adjacent editable walls; they are not a
     # generic grant to collect every kind of block outside ordinary gaze.
     walls = objects.adjacent_walls
+    grants = None if objects.dig_grants is None else dict(objects.dig_grants)
     for block in dict.fromkeys((*ordinary, *walls)):
+        if grants is not None and block not in grants:
+            continue
         if block in walls:
             # The Body may expose a separate exact normal DIG target on a
             # neighboring wall; no underfoot excavation is permitted.
@@ -155,6 +158,27 @@ def gather_bindings(operation, row, *, excluded=(), include_food=False):
             if ref not in excluded:
                 result.append((ref, at, block.block))
     return tuple(result)
+
+
+def dig_signatures(row):
+    objects = row.snapshot.observed_objects
+    if objects is None or row.snapshot.actor is None or objects.dig_grants is None:
+        return ()
+    return tuple(
+        (_target("DIG", row, block.key[:3]), signature)
+        for block, signature in objects.dig_grants
+    )
+
+
+def dig_denials(row):
+    """Positive cell identity and complete failed DIG qualification, not unseen terrain."""
+    snap = row.snapshot
+    objects = snap.observed_objects
+    if (objects is None or snap.actor is None or objects.dig_grants is None
+            or snap.health <= 0 or not snap.hand_ready or not snap.nearby_ready
+            or snap.nearby_entities_coverage.truncated):
+        return ()
+    return tuple(_target("DIG", row, block.key[:3]) for block in objects.dig_denials)
 
 
 def gather_binding(operation, row, target=None, *, excluded=()):

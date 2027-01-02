@@ -3,6 +3,8 @@
 const cardinal = [[1, 0], [-1, 0], [0, 1], [0, -1]]
 const limit = 64
 const depth = 8
+const detourLimit = 96
+const detourDepth = 12
 const cell = p => p && [p.x, p.y, p.z].every(Number.isSafeInteger) &&
   Math.abs(p.x) <= 29999980 && Math.abs(p.z) <= 29999980 && Math.abs(p.y) <= 2048
 export const navigationKey = p => [p.x, p.y, p.z].join(':')
@@ -54,26 +56,22 @@ export function planLocal (map, start, goal, {
     if (initial === 0) return { status: 'ARRIVED' }
     const seen = new Set([navigationKey(start)])
     const queue = [{ at: start, first: null, following: null, steps: 0 }]
-    let best = null
-    let hadEdge = false
-    let excluded = false
-    for (let cursor = 0; cursor < queue.length; cursor++) {
-      const row = queue[cursor]
-      const value = metric(row.at)
-      if (row.first && value < initial &&
-          (best === null || value < best.score || value === best.score && row.steps < best.steps)) {
-        best = { score:value, steps: row.steps, next: row.first, following: row.following }
+    let best = null, hadEdge = false, excluded = false
+    // Retain the cursor of each deferred expansion. The second phase resumes
+    // the same breadth-first ordering, without re-reading a verified edge.
+    let deferred = []
+    const expand = (row, nodeLimit, depthLimit) => {
+      if (row.steps >= depthLimit || queue.length >= nodeLimit) return false
+      if (!row.successors) {
+        row.successors = cardinal.flatMap(([dx,dz]) => [0,1,-1,-2,-3].map(dy => row.at.offset(dx,dy,dz)))
+        if (score !== null) row.successors.sort((a,b) => metric(a)-metric(b))
+        row.cursor = 0
       }
-      if (value === 0) break // BFS: first verified arrival has shortest unit-edge length.
-      if (row.steps >= depth || queue.length >= limit) continue
-      const successors = cardinal.flatMap(([dx,dz]) => [0,1,-1,-2,-3].map(dy => row.at.offset(dx,dy,dz)))
-      // For directional goals, visit equally short paths in their preferred
-      // direction first. Otherwise cardinal insertion order can keep taking
-      // the same axis until all the remaining radius is on the wrong side.
-      if (score !== null) successors.sort((a,b) => metric(a)-metric(b))
-      for (const next of successors) {
+      while (row.cursor < row.successors.length) {
+        if (queue.length >= nodeLimit) return false
+        const next = row.successors[row.cursor++]
         const key = navigationKey(next)
-        if (seen.has(key) || queue.length >= limit || !navigationEdge(map, row.at, next)) continue
+        if (seen.has(key) || !navigationEdge(map, row.at, next)) continue
         if (!eligible(row.at, next)) continue
         hadEdge = true
         if (avoid.has(key)) { excluded = true; continue }
@@ -81,13 +79,35 @@ export function planLocal (map, start, goal, {
         queue.push({ at: next, first: row.first ?? next,
           following: row.first ? row.following ?? next : null, steps: row.steps + 1 })
       }
+      return true
     }
+    let cursor = 0
+    const search = (nodeLimit, depthLimit) => {
+      const pending = deferred
+      deferred = []
+      // Deferred rows precede all newly reachable nodes in BFS order.
+      for (const row of pending) {
+        if (!expand(row, nodeLimit, depthLimit)) deferred.push(row)
+      }
+      for (; cursor < queue.length; cursor++) {
+        const row = queue[cursor]
+        const value = metric(row.at)
+        if (row.first && value < initial &&
+            (best === null || value < best.score || value === best.score && row.steps < best.steps)) {
+          best = { score:value, steps: row.steps, next: row.first, following: row.following }
+        }
+        if (value === 0) break
+        if (!expand(row, nodeLimit, depthLimit)) deferred.push(row)
+      }
+    }
+    search(limit, depth)
+    if (!best && deferred.length) search(detourLimit, detourDepth)
     if (best) {
       return { status: 'STEP', next: best.next, jump: best.next.y === start.y + 1,
         ...(lookahead ? { following: best.following } : {}) }
     }
     if (map.incomplete()) return { status: 'UNKNOWN' }
-    return { status: hadEdge || excluded || queue.length > 1 ? 'NO_PROGRESS' : 'BLOCKED' }
+    return { status: hadEdge || excluded || deferred.length > 0 || queue.length > 1 ? 'NO_PROGRESS' : 'BLOCKED' }
   } catch {
     return { status: 'UNKNOWN' }
   }

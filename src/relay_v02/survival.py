@@ -5,17 +5,27 @@ from .observations import LIMITS
 HUNGER_GOAL = "hunger:SATISFY_HUNGER:self"
 FOOD_RESERVE_GOAL = "acquisition:KEEP_FOOD:self"
 RECOVERY_GOAL = "recovery:RECOVER:self"
+BREATHING_GOAL = "breathing:ASCEND:self"
+# An emergency fallback, not the normal time to start breathing.
+REFLEX_OXYGEN_LIMIT = LIMITS["BodyOxygen"] // 4
 THREAT_GOAL = "threat:AVOID:self"
 COMBAT_GOAL = "combat:CONFRONT:self"
 REST_GOAL = "fatigue:REST:self"
 SLEEP_GOAL = "fatigue:SLEEP:self"
-SURVIVAL_GOALS = frozenset({THREAT_GOAL, COMBAT_GOAL, REST_GOAL, SLEEP_GOAL})
+SURVIVAL_GOALS = frozenset({BREATHING_GOAL, THREAT_GOAL, COMBAT_GOAL, REST_GOAL, SLEEP_GOAL})
 # A sampled interval or actual recovery, not a timer-triggered inference.
 _REST_SAMPLE_MS = 1000
 
 
 def meter_pressure(kind, value):
     return None if value is None else (LIMITS[kind] - value) / LIMITS[kind]
+
+
+def breathing_pressure(oxygen):
+    """Bounded reciprocal pressure; no urgency inferred from unknown oxygen."""
+    if oxygen is None:
+        return None
+    return min(1.0, (LIMITS["BodyOxygen"] - oxygen) / max(1, oxygen))
 
 
 class FatigueResponse:

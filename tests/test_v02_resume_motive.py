@@ -32,14 +32,17 @@ def test_cannot_transfer_motive(change):
     assert not book.match(replace(TARGET, **change), 2, True)
 
 
-def test_single_pending_and_expiry_do_not_allow_same_key_replay():
+def test_single_pending_survives_unrelated_frames_but_never_replays_when_consumed():
     book = ResumeBook()
     other = replace(TARGET, cell=(2, -60, 4))
     assert book.pause(TARGET, 1) and book.pause(other, 2)
     assert not book.match(TARGET, 3, True)
     assert book.match(other, 258, True)
-    assert not book.match(other, 259, True)
-    assert book.pending is None and not book.pause(other, 260)
+    assert book.match(other, 259, True)
+    assert book.match(other, 26000, True)
+    assert not book.match(other, 26001, False)
+    book.consume()
+    assert book.pending is None and not book.pause(other, 26002)
     book.clear()
     assert book.pause(other, 261)
 

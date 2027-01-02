@@ -1,18 +1,24 @@
 // A bounded local aquatic escape, not a land grant or a general underwater planner.
-// No flow, lava, waterlogged blocks, unknown columns, blind dives or teleport.
-import { terrain } from './v02_route.mjs'
+// Qualified route segments remain conservative. Emergency breathing may
+// request a short vertical input without a complete route or settled stance.
+import { knownReflexHazard, terrain } from './v02_route.mjs'
 import { observedRouteHistory, poseDistance as length } from './v02_route_history.mjs'
 const motion=['forward','left','right','back','jump','sneak','sprint']
 export const SWIM_EFFECT='swim_escape'
 const AIR=new Set(['air','cave_air'])
 const radius=.325
 const valid=p=>[p?.x,p?.y,p?.z].every(Number.isFinite)
-function cell(bot,columns,p){
+function observedBlock(bot,columns,p){
   if(!columns.level()||!columns.has(p))return null
   const b=bot.blockAt(p,false)
   if(!b||!valid(b.position)||b.position.x!==p.x||b.position.y!==p.y||b.position.z!==p.z||
       !Array.isArray(b.shapes)||!Number.isSafeInteger(b.stateId))return null
   if(bot.registry?.blocksByStateId?.[b.stateId]?.name!==b.name || b.missingStateShape)return null
+  return b
+}
+function cell(bot,columns,p){
+  const b=observedBlock(bot,columns,p)
+  if(!b)return null
   if(AIR.has(b.name)&&b.shapes.length===0)return 'air'
   if(b.name==='water'&&b.shapes.length===0&&[0,'0'].includes(b.getProperties?.().level))return 'water'
   return b.shapes.length?'solid':'blocked'
@@ -198,14 +204,28 @@ function returnControls(bot,p,q){
   const useL=horizontal&&Math.abs(l)>=axial*Math.abs(f)
   return {forward:useF&&f>0,back:useF&&f<0,left:useL&&l>0,right:useL&&l<0,jump:q.y-p.y>.18}
 }
-function readSwimView(bot,columns){
-  const e=bot.entity,p=e?.position
-  if(!valid(p)||!Number.isFinite(e.height)||e.height<1.5||e.height>2)return null
-  const head=p.offset(0,1.62,0).floored()
+function eyeOffset(entity){
+  if(!Number.isFinite(entity?.height)||entity.height<=0||entity.height>2)return null
+  const eye=entity.eyeHeight
+  if(Number.isFinite(eye)&&eye>0&&eye<=entity.height)return eye
+  // Older fixtures have no eye field. The pinned live player exposes it;
+  // do not invent an eye position for a genuinely unsupported small pose.
+  return eye===undefined&&entity.height>=1.62?1.62:null
+}
+function waterPose(bot,columns){
+  const e=bot.entity,p=e?.position,eye=eyeOffset(e)
+  if(!valid(p)||eye===null)return null
+  const head=p.offset(0,eye,0).floored()
   const headCell=cell(bot,columns,head)
   const footCell=cell(bot,columns,p.floored())
   const submerged=headCell==='water'?true:headCell==='air'?false:null
   const inWater=typeof e.isInWater==='boolean'&&(footCell==='air'||footCell==='water')?e.isInWater:null
+  return {p,submerged,inWater,headCell,footCell}
+}
+function readSwimView(bot,columns){
+  const pose=waterPose(bot,columns)
+  if(!pose)return null
+  const e=bot.entity,{p,submerged,inWater,headCell,footCell}=pose
   let plan=null, retrace={status:'NONE',distance:null,plan:null}, reason=headCell===null||footCell===null?'UNKNOWN':
     headCell==='solid'||footCell==='solid'?'OBSTRUCTED':
     headCell==='blocked'||footCell==='blocked'?'UNQUALIFIED':
@@ -244,8 +264,10 @@ export function waterLane(bot,columns,p,direction,reach,allowDry=false) {
   if(!valid(p)||!valid(v)||!Number.isFinite(reach)||reach<0||reach>2||
      Math.hypot(v.x,v.z)>.22||Math.abs(v.y)>.5)return {status:'UNKNOWN',cause:'STANCE'}
   const head=p.offset(0,1.62,0).floored()
-  const headKind=cell(bot,columns,head)
-  if((!allowDry&&e.isInWater!==true)||headKind!=='air')return {status:'UNKNOWN',cause:headKind===null?'TERRAIN_UNKNOWN':'STANCE'}
+  const headKind=cell(bot,columns,head),eye=eyeOffset(e)
+  const eyeKind=eye===null?null:cell(bot,columns,p.offset(0,eye,0).floored())
+  if((!allowDry&&e.isInWater!==true)||headKind!=='air'||eyeKind!=='air')
+    return {status:'UNKNOWN',cause:headKind===null||eyeKind===null?'TERRAIN_UNKNOWN':'STANCE'}
   const xs=[p.x,p.x+dx,p.x+v.x*5,p.x+dx+v.x*5], zs=[p.z,p.z+dz,p.z+v.z*5,p.z+dz+v.z*5]
   const bounds=[Math.min(...xs)-radius,Math.max(...xs)+radius,Math.min(...zs)-radius,Math.max(...zs)+radius]
   const cells=[], map=terrain(bot,at=>columns.has(at),true), origin=p.floored()
@@ -278,18 +300,98 @@ export function swimWire(bot,columns){
   if(view?.submerged===true)view=swimView(bot,columns)
   return view?{submerged:view.submerged,in_water:view.in_water,grounded:typeof bot.entity.onGround==="boolean"?bot.entity.onGround:null,escape:view.escape,escape_status:view.escape_status,...(view.submerged===true?{return_status:view.return_status,return_distance:view.return_distance}:{})}:null
 }
+// The emergency pulse is not a route grant. Only a positively observed
+// collision or immediate hazard in the head's short upward sweep vetoes it.
+// Missing cells, incomplete route, horizontal momentum and nonquiet posture
+// are not proof that jump input is impossible. Check again on each tick.
+function immediateRiseBlocked(bot,columns,p){
+  const height=bot.entity.height
+  const top=p.y+height
+  const physicsHeight=bot.physics?.playerHeight
+  const physicalTop=p.y+Math.max(height,Number.isFinite(physicsHeight)&&physicsHeight>0&&physicsHeight<=2?physicsHeight:height)
+  const vy=bot.entity.velocity?.y
+  const rise=Math.max(.6, Math.min(2,Number.isFinite(vy)?Math.max(0,vy)*4:0))
+  const axes=[p.x-radius,p.x+radius,p.z-radius,p.z+radius]
+  for(let x=Math.floor(axes[0]);x<=Math.floor(axes[1]);x++)
+    for(let z=Math.floor(axes[2]);z<=Math.floor(axes[3]);z++)
+      for(let y=Math.floor(top);y<=Math.floor(physicalTop+rise);y++){
+        const point=p.floored().offset(x-Math.floor(p.x),y-Math.floor(p.y),z-Math.floor(p.z))
+        const b=observedBlock(bot,columns,point)
+        if(!b)continue
+        const intersects=box=>Array.isArray(box)&&box.length===6&&box.every(Number.isFinite)&&
+          x+box[0]<axes[1]&&x+box[3]>axes[0]&&z+box[2]<axes[3]&&z+box[5]>axes[2]&&
+          y+box[1]<physicalTop+rise&&y+box[4]>top&&[0,1,2].every(i=>box[i]<box[i+3])
+        if(b.shapes.some(intersects)||
+           knownReflexHazard(b.name)&&intersects([0,0,0,1,1,1]))return true
+      }
+  return false
+}
+
+const validReflexPosition=p=>valid(p)&&Math.abs(p.y)<=2048&&Math.max(Math.abs(p.x),Math.abs(p.z))<=29999980
+
+// Shared native command boundary verifies the current scoped oxygen separately.
+// Input accepted and released is not itself evidence that air was reached.
+export function emergencySwimEscape(bot,columns,current,markDispatched,markReleased){
+  return swimEscape(bot,columns,'surface',current,markDispatched,markReleased,true)
+}
+
 // A physicsTick callback owns all writes, is removed in every terminal path,
 // and never issues a delayed write after the exact body is retired.
-export async function swimEscape(bot,columns,target,current,markDispatched,markReleased){
-  const first=swimView(bot,columns)
-  if(!current()||first?.escape!==target||motion.some(c=>bot.getControlState(c)!==false))return false
-  const plan=first.plan,start=bot.entity.position.clone(),yaw=bot.entity.yaw
-  let began=false,success=false
-  const h=plan.mode==='return'?history(bot,columns):null
-  if(h)h.returning=true
+export async function swimEscape(bot,columns,target,current,markDispatched,markReleased,emergency=false,continuous=true){
+  continuous=continuous&&!emergency&&target==='surface'
+  if(!current()||motion.some(c=>bot.getControlState(c)!==false))return false
+  let plan
+  if(emergency){
+    if(target!=='surface'||!validReflexPosition(bot.entity?.position)||
+       bot.game?.gameMode!=='survival'||bot.physicsEnabled!==true||
+       bot.vehicle||bot.isSleeping||bot.entity?.elytraFlying||bot.jumpQueued)return false
+    const pose=waterPose(bot,columns)
+    if(pose?.submerged!==true||pose.inWater!==true)return false
+    if(!immediateRiseBlocked(bot,columns,pose.p))plan={kind:'surface',mode:'input'}
+    else {
+      // An actual obstruction excludes upward thrust, not a positively
+      // qualified lateral route or a witnessed return toward air.
+      const route=swimView(bot,columns)
+      if(route?.escape!=='surface'||!['side','return'].includes(route.plan?.mode))return false
+      plan=route.plan
+    }
+  }else{
+    const first=swimView(bot,columns)
+    if(first?.escape!==target)return false
+    plan=first.plan
+  }
+  const start=bot.entity.position.clone()
+  let segmentStart=start,yaw=bot.entity.yaw,began=false,success=false,h=null
+  function bind(next){
+    if(h&&history(bot,columns)===h)h.returning=false
+    plan=next
+    h=plan?.mode==='return'?history(bot,columns):null
+    if(h)h.returning=true
+    segmentStart=bot.entity.position.clone()
+    yaw=bot.entity.yaw
+  }
+  bind(plan)
   try{
     await new Promise((resolve,reject)=>{
-      let ticks=0,done=false
+      let ticks=0,done=false,settling=0,progressAt=start
+      const limit=continuous?150:90
+      const advance=()=>{
+        // A new local segment stays inside the original native owner. No
+        // new command, new WAL, or deliberation between known segments.
+        if(!continuous)return end()
+        const previous=plan
+        const view=swimView(bot,columns)
+        if(view?.submerged===false){success=true;return end()}
+        const next=view?.escape==='surface'?view.plan:null
+        if(!next&&view?.escape_status!=='STANCE')return end()
+        const vertical=q=>q?.mode==='rise'||q?.mode==='air'
+        if(!vertical(previous)||!vertical(next)){
+          bot.clearControlStates()
+          bot.jumpQueued=false
+        }
+        bind(next)
+        settling=0
+      }
       const end=error=>{
         if(done)return
         done=true
@@ -301,7 +403,30 @@ export async function swimEscape(bot,columns,target,current,markDispatched,markR
         try{
           if(!current())return end()
           const p=bot.entity.position
-          if(!valid(p)||Math.abs(p.y-start.y)>7||Math.hypot(p.x-start.x,p.z-start.z)>2)return end()
+          if(!valid(p)||Math.abs(p.y-start.y)>(continuous?16:7)||
+             Math.hypot(p.x-start.x,p.z-start.z)>(continuous?8:2))return end()
+          if(continuous){
+            if(++ticks>limit)return end()
+            if(ticks%20===0){
+              if(length(p,progressAt)<.15)return end()
+              progressAt=p.clone()
+            }
+          }
+          if(!plan){
+            if(++settling>8)return end()
+            const view=swimView(bot,columns)
+            if(view?.submerged===false){success=true;return end()}
+            if(view?.escape==='surface')bind(view.plan)
+            else if(view?.escape_status!=='STANCE')return end()
+            return
+          }
+          if(plan.mode==='input'){
+            if(!validReflexPosition(p)||++ticks>4)return end()
+            const pose=waterPose(bot,columns)
+            if(pose?.submerged!==true||pose.inWater!==true||immediateRiseBlocked(bot,columns,p))return end()
+            if(!began){markDispatched();began=true;bot.setControlState('jump',true)}
+            return
+          }
           const view=swimView(bot,columns)
           if(target==='surface'&&view?.submerged===false){success=true;return end()}
           if(target==='shore'&&view?.in_water===false&&view.submerged===false&&bot.entity.onGround===true&&
@@ -310,23 +435,23 @@ export async function swimEscape(bot,columns,target,current,markDispatched,markR
           if(target==='surface'){
             if(view?.in_water!==true||view.submerged!==true)return end()
             if(plan.mode==='air'){
-              if(view.escape!=='surface'||view.plan.mode!=='air'||view.plan.aimY!==plan.aimY)return end()
+              if(view.escape!=='surface'||view.plan.mode!=='air'||view.plan.aimY!==plan.aimY)return advance()
             }else if(plan.mode==='rise'){
-              // End this segment at its fixed progress bound, independently
-              // of later air discovery. A subsequent fresh body observation
-              // may authorize another SWIM, without extending this writer.
-              if(p.y>=plan.aimY)return end()
+              // Continuous ordinary ascent extends only from a freshly
+              // qualified segment, never a guessed route or blind thrust.
+              if(p.y>=plan.aimY)return advance()
               if(volumeReason(bot,columns,p,p.y,plan.aimY+2.3)!=='CLEAR')return end()
             }else if(plan.mode==='return'){
               if(history(bot,columns)!==h||!h)return end()
               const q=plan.point
-              if(length(p,q)<=(plan.index===0?.015:.28)){h.points.length=Math.min(h.points.length,plan.index+1);return end()}
+              if(length(p,q)<=(plan.index===0?.015:.28)){h.points.length=Math.min(h.points.length,plan.index+1);return advance()}
               if(reverseSweep(bot,columns,p,q)!=='CLEAR')return end()
             }else if(plan.mode==='side'){
               const dx=plan.x-p.x,dz=plan.z-p.z
               const remaining=dx*plan.dx+dz*plan.dz
-              if(remaining<=.12||Math.abs(bot.entity.yaw-yaw)>.03||
-                 Math.abs(dx*plan.dz-dz*plan.dx)>.25||Math.abs(p.y-start.y)>1||
+              if(remaining<=.12)return advance()
+              if(Math.abs(bot.entity.yaw-yaw)>.03||
+                 Math.abs(dx*plan.dz-dz*plan.dx)>.25||Math.abs(p.y-segmentStart.y)>1||
                  sideVolume(bot,columns,p,dx,dz,plan.dx,plan.dz)!=='CLEAR')return end()
               const q=p.offset(dx,0,dz)
               if(!sourceColumn(bot,columns,q)||!ascentPlan(bot,columns,q).plan)return end()
@@ -347,7 +472,7 @@ export async function swimEscape(bot,columns,target,current,markDispatched,markR
               return
             }
           }
-          if(++ticks>90)return end()
+          if(!continuous&&++ticks>limit)return end()
           if(!began){markDispatched();began=true}
           if(plan.mode==='return'){
             for(const [control,value] of Object.entries(returnControls(bot,p,plan.point)))bot.setControlState(control,value)
@@ -357,7 +482,7 @@ export async function swimEscape(bot,columns,target,current,markDispatched,markR
           }
         }catch(e){end(e)}
       }
-      const timeout=setTimeout(()=>end(),5000)
+      const timeout=setTimeout(()=>end(),plan.mode==='input'?200:continuous?8000:5000)
       bot.on('physicsTick',tick)
       tick()
     })
@@ -373,5 +498,7 @@ export async function swimEscape(bot,columns,target,current,markDispatched,markR
       }
     }
   }
-  return success
+  // Low oxygen reports whether input operated, even if still submerged.
+  // The correlated Python readback decides whether breathing was achieved.
+  return emergency?began:success
 }

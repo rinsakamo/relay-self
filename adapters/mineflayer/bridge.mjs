@@ -1,3 +1,4 @@
+import { clientLanguages, publicDisplayNames } from './v02_display_names.mjs'
 import { bodyFence, controlsReleased, terminalAuthorityEffects } from './v02_body_fence.mjs'
 import { nativeMenu, menuEffects } from './v02_menu_physical.mjs'
 import { nativePlacedChest, serverPlacedChest } from './v02_placed_chest.mjs'
@@ -5,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import readline from 'node:readline'
 import { gatherObserver } from './v02_gather.mjs'
+import { observeCollections } from './v02_collection.mjs'
 import { agroEffects, nativeAgro } from './v02_agro.mjs'
 import { DROP_EFFECT, nativeRelease } from './v02_release.mjs'
 import { publicChat } from './v02_chat.mjs'
@@ -13,7 +15,7 @@ import { equipmentEffects, nativeEquipment } from './v02_equipment.mjs'
 import { checkedPlayerWindow } from './v02_player_window.mjs'
 import { adjacentOnce } from './v02_route.mjs'
 import { DESTINATION_WALK_MS, observedSteps } from './v02_walk.mjs'
-import { SWIM_EFFECT, swimWire, swimEscape, clearSwimHistory } from './v02_swim.mjs'
+import { SWIM_EFFECT, swimWire, swimEscape, emergencySwimEscape, clearSwimHistory } from './v02_swim.mjs'
 import { loadedLifeColumns, observeBed } from './v02_bed.mjs'
 import { environmentObserver } from './v02_environment.mjs'
 import { LOOK_EFFECT, nativeLook } from './v02_look.mjs'
@@ -76,6 +78,8 @@ try {
   process.exit(2)
 }
 
+const clientDisplayLanguages = clientLanguages(process.env.RELAY_MINECRAFT_CLIENT_ROOT,
+  config.version ?? '', (process.env.RELAY_MINECRAFT_LANGUAGES ?? 'ja_jp').split(','))
 const sessionId = randomUUID()
 let seq = 0
 let spawned = false
@@ -141,6 +145,10 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
       enrichObservedObjects(snapshot, items, seq, columns.level(), columns.epoch(), sight)
       if (kind === 'respawn') delete snapshot.observed_objects
     } else if (kind === 'surroundings') return
+    if (spawned && pulseReady && kind !== 'respawn' && config.version) {
+      const names = publicDisplayNames(snapshot, bot.registry, config.version, clientDisplayLanguages)
+      if (names.length) snapshot.display_names = names
+    }
     if (look) {
       const ready = kind !== 'respawn' && kind !== 'forcedMove' && kind !== 'death' &&
         lookAvailable()
@@ -159,12 +167,20 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
         : {submerged:null,in_water:null,grounded:null,escape:null,escape_status:"UNKNOWN"}
       snapshot.footing = spawned && pulseReady
         ? step.project(snapshot, seq, requestId, settledStep, destination,
-          !!fence.proof(requestId,actor,true), retreatDirection) : null
+          !!fence.proof(requestId,actor,true), retreatDirection, !!snapshot.control_release) : null
       if (spawned && pulseReady) {
+        if(retreatDirection!==undefined){
+          const input=step.reflexInput?.(seq,requestId)
+          if(input)snapshot.reflex_input=input
+          else {
+            const refusal=step.reflexRefusal?.(seq,requestId)
+            if(refusal)snapshot.reflex_input_refusal=refusal
+          }
+        }
         const qualification = step.qualification?.()
         // This observation does not authorize a MOVE. In particular, a
         // no-grant/unknown result is not automatically a physical obstacle.
-        if (qualification?.seq === seq) {
+        if (retreatDirection===undefined && qualification?.seq === seq) {
           snapshot.walk_qualification = qualification.reason
           // Independent unconfirmed directions may coexist with an ordinary
           // unissued footing for other directions, but never an owned MOVE.
@@ -195,10 +211,17 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
       if ((step || corridor) && witness) witness.footing = snapshot.footing
       if (defense && witness) witness.defense=defense.read()
       if (step && witness && requestId?.endsWith(':before')) {
+        if(snapshot.reflex_input){
+          witness.reflexInput=snapshot.reflex_input
+          witness.reflexBefore=step.captureReflex(snapshot.reflex_input,requestId)
+        }
         witness.moveBefore = step.captureMove(witness.footing)
         witness.directBefore = step.captureDirect(witness.footing)
       }
-      if(step&&witness) witness.waterState=snapshot.water_state
+      if(step&&witness){
+        witness.waterState=snapshot.water_state
+        witness.oxygenLevel=snapshot.oxygen_level
+      }
       if(menu&&witness)witness.menu=snapshot.menu
       if (creation && witness) witness.creation = snapshot.creation
       if (release && witness) witness.release = snapshot.release
@@ -387,6 +410,19 @@ const freshInventory = attachRestoreInventoryGate(bot, returning => {
 const gather = config.gather && gatherObserver(bot, columns, environment, freshInventory, () =>
   spawned && pulseReady && !closing && !ended && !parentGone && bot.health > 0 &&
   freshInventory.currentSelf(), config.gather)
+
+// Publish collection as a passive event, not a full probe or a new grant.
+// The same scoped fact feeds only currently matching skill witnesses.
+observeCollections(bot,freshInventory.serverIncarnation,()=>
+  spawned && pulseReady && !closing && !ended && !parentGone && !bodyAborted &&
+  bot.health>0 && freshInventory.currentSelf() && actor
+    ? {actor:actor.entity,body_spawn:actor.since,level:columns.level(),epoch:columns.epoch(),sequence:seq}
+    : null,
+(fact,duplicate)=>{
+  step?.noteCollection?.(fact,duplicate)
+  gather?.noteCollection(fact,duplicate)
+  if(!duplicate)emit('item_collection',{fact})
+},entity=>items.currentItem(entity))
 
 const sleep = config.sleep ? observedSleep(bot, columns, () =>
   spawned && pulseReady && !closing && !ended && !parentGone && bot.health > 0 &&
@@ -758,11 +794,21 @@ async function handleEffect (command) {
       const current=()=>!!prepared&&witness===bound&&samePreparedBody()&&
         prepared.world===bot.world&&prepared.level===columns.level()&&prepared.epoch===columns.epoch()&&
         !bot.currentWindow
-      if(!step||!current()||bound.stage!=='ready'||bound.waterState?.escape!==command.target||
-         swimWire(bot,columns)?.escape!==command.target){reject('aquatic_move_unavailable');return}
+      const lowOxygen=value=>Number.isFinite(value)&&value>=0&&value<6
+      const emergency=command.emergency===true
+      if(!step||!current()||bound.stage!=='ready'||(emergency?
+         bound.waterState?.submerged!==true||bound.waterState?.in_water!==true||
+         !lowOxygen(bound.oxygenLevel)||!lowOxygen(freshInventory.oxygenLevel()):
+         bound.waterState?.escape!==command.target||swimWire(bot,columns)?.escape!==command.target)){
+        reject('aquatic_move_unavailable');return
+      }
       bound.stage=SWIM_EFFECT
-      const success=await swimEscape(bot,columns,command.target,current,markDispatched,markAuthorityReleased)
-      if(success&&authorityReleased())applied()
+      // For the low-oxygen request the ACK settles the bounded input, not
+      // breathing. Only subsequent independent water observations certify air.
+      const completed=emergency?
+        await emergencySwimEscape(bot,columns,current,markDispatched,markAuthorityReleased):
+        await swimEscape(bot,columns,command.target,current,markDispatched,markAuthorityReleased)
+      if(completed&&authorityReleased())applied()
       else reject('aquatic_move_unconfirmed')
       return
     }

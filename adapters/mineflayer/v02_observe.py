@@ -21,6 +21,7 @@ from adapters.mineflayer.python_protocol import (
     MineflayerCommandError,
     MineflayerConnectionEnd,
     MineflayerEntityHurt,
+    MineflayerItemCollection,
     MineflayerLaunchConfig,
     MineflayerObservation,
     MineflayerSelfDamage,
@@ -138,6 +139,9 @@ class MineflayerObservationBody:
     def _damage(self, _event):
         return None
 
+    def _item_collection(self, _event):
+        return None
+
     def _attack_cue(self, _event):
         return None
 
@@ -165,6 +169,11 @@ class MineflayerObservationBody:
                 cue = None if spawn else self._attack_cue(event)
                 if cue is not None:
                     return Frame(*self._identity, event.seq, time_ns() // 1_000_000, (), attack_cue=cue)
+                continue
+            if isinstance(event, MineflayerItemCollection):
+                fact = None if spawn else self._item_collection(event)
+                if fact is not None:
+                    return Frame(*self._identity, event.seq, time_ns() // 1_000_000, (), item_collection=fact)
                 continue
             if isinstance(event, MineflayerSelfDamage):
                 damage = None if spawn else self._damage(event)
@@ -229,6 +238,8 @@ class MineflayerObservationBody:
                 tuple(_meters(event.snapshot)) + self._life(event),
                 body_change=transition,
                 observed_objects=event.snapshot.observed_objects,
+                display_names=tuple(row for row in event.snapshot.display_names
+                                    if row.domain == self.knowledge_domain),
             )
 
     def _life(self, event):

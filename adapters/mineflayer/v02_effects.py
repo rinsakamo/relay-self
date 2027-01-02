@@ -21,6 +21,7 @@ from relay_v02.look import LOOK_REASON
 from relay_v02.persistence import joined_io
 from relay_v02.plugins import ObservedReceipt, Receipt
 from relay_v02.release import DROP_EFFECT, DROP_REASON
+from relay_v02.survival import REFLEX_OXYGEN_LIMIT
 
 from .danger_profile import mob_danger
 from .python_protocol import MineflayerEffectResult, MineflayerEntityHurt
@@ -190,7 +191,7 @@ def fresh_release_prefix(operation, before, ref, acks, effect, after, issued, re
             and after.session_id == before.session_id and after.kind == "probe"
             and after.request_id == _id(ref, f"effect_release:{effect}")
             and after.seq > minimum
-            and (operation != "BRACE" or after.snapshot.defense_active is False))
+            and (operation != "BRACE" or after.snapshot.defense_active is not True))
 
 
 def _observed_scopes(snapshot):
@@ -400,7 +401,7 @@ def evidence(operation, target, before, after, hurt, ack_seq):
         a, b = before.snapshot, after.snapshot
         proof = b.effect_release
         if (target == "self" and a.actor is not None and a.actor == b.actor
-                and a.defense_available is True and a.defense_active is False
+                and a.defense_available is True and a.defense_active is not True
                 and b.defense_used is True and b.defense_active is False
                 and proof is not None and proof.actor == a.actor
                 and before.request_id is not None and before.request_id.endswith(":before")
@@ -412,13 +413,22 @@ def evidence(operation, target, before, after, hurt, ack_seq):
         return None
     if operation == "SWIM":
         a,b=before.snapshot.water_state,after.snapshot.water_state
-        if (a is None or b is None or a.escape != target or before.snapshot.actor != after.snapshot.actor
+        oxygen = before.snapshot.oxygen_level
+        emergency = (target == "surface" and oxygen is not None and 0 <= oxygen < REFLEX_OXYGEN_LIMIT + 1
+                     and a is not None and a.in_water is True and a.submerged is True)
+        if (a is None or b is None or not emergency and a.escape != target
+                or before.snapshot.actor is None or before.snapshot.actor != after.snapshot.actor
+                or before.session_id != after.session_id or not before.seq < ack_seq < after.seq
+                or len(_observed_scopes(before.snapshot) | _observed_scopes(after.snapshot)) > 1
                 or b.submerged is not False):
             return None
         origin,final=before.snapshot.position,after.snapshot.position
         rise=final.y-origin.y
         horizontal=math.hypot(final.x-origin.x,final.z-origin.z)
-        if target == "surface" and a.submerged is True and .1 < rise <= 7 and horizontal <= 2 or target == "shore" and (
+        if target == "surface" and a.submerged is True and (
+                a.escape == "surface" and abs(rise) <= 16 and horizontal <= 8
+                or emergency and abs(rise) <= 7 and horizontal <= 2
+        ) or target == "shore" and (
                 a.in_water is True and b.in_water is False and b.grounded is True and .1 < horizontal <= 2):
             return dict(target=target,submerged=[a.submerged,b.submerged],in_water=[a.in_water,b.in_water],
                         rise_blocks=rise,horizontal_blocks=horizontal)
@@ -480,7 +490,7 @@ def evidence(operation, target, before, after, hurt, ack_seq):
     return None
 
 
-async def perform_effect(channel, journal, ref, operation, target, valid, *, stopping=lambda: False):
+async def perform_effect(channel, journal, ref, operation, target, valid, *, stopping=lambda: False, emergency=False):
     """Single issue. Only independently observed effects close a reservation."""
     epoch = channel.epoch
     try:
@@ -510,7 +520,7 @@ async def perform_effect(channel, journal, ref, operation, target, valid, *, sto
     if operation == "BRACE":
         steps = (("brace_item", child.send_brace, {}),)
     elif operation == "SWIM":
-        steps = (("swim_escape",child.send_swim,dict(target=target)),)
+        steps = (("swim_escape",child.send_swim,dict(target=target, **({"emergency": True} if emergency else {}))),)
     elif operation == "EAT":
         steps = (
             ("equip_item", child.send_equip_item, dict(item_name=target)),

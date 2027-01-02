@@ -104,6 +104,7 @@ class LookInterest:
     scope: tuple[str, int]
     sequence: int
     subject: LookEntity | LookTerrain
+    origin: tuple[float, float, float] | None = None
 
     def view(self):
         subject = self.subject
@@ -113,15 +114,42 @@ class LookInterest:
         return {"source": "LOOK", "sample_sequence": self.sequence, "subject": fact}
 
     def present(self, frame):
-        # An ordinary frame not covering the distant subject is not disproof.
-        if not self.sequence <= frame.sequence <= self.sequence + 64 or frame.body_change:
+        # Ordinary unrelated frames do not expire an observed interest.
+        # A current contradiction, a new vantage without the same witnessed
+        # subject, or a genuinely covered absence retires it as a live topic.
+        if frame.sequence < self.sequence or frame.body_change or self.contradicted(frame):
             return False
-        return not self.contradicted(frame)
+        view, objects = frame.look_focus, frame.observed_objects
+        origin = frame.subject_origin or (view.origin if view is not None else None)
+        if isinstance(self.subject, LookEntity):
+            subject = self.subject
+            def same(row):
+                return (row.entity_id, row.born_seq, row.kind) == (subject.entity_id, subject.born_seq, subject.kind)
+            if ((view is not None and any(same(r) for r in view.entities))
+                    or any(same(r) for r in frame.nearby_subjects or ())):
+                return True
+            if (frame.nearby_subjects_complete is True and frame.subject_scope == self.scope
+                    and frame.nearby_subjects is not None and origin is not None
+                    and frame.nearby_subjects_range is not None
+                    and math.dist(origin, subject.position) <= frame.nearby_subjects_range
+                    and not any(r.entity_id == subject.entity_id and r.born_seq is None
+                                for r in frame.nearby_subjects)):
+                return False
+        else:
+            cell, block = self.subject.cell, self.subject.block
+            if ((objects is not None and any(r.key[:3] == cell and r.block == block for r in objects.current_blocks))
+                    or view is not None and any(r.cell == cell and r.block == block for r in view.terrain)):
+                return True
+        # A changed actual occupied cell is meaningful, unlike a raw frame
+        # number. A matching fresh sighting above can retain the interest.
+        return (self.origin is None or origin is None
+                or tuple(map(math.floor, self.origin)) == tuple(map(math.floor, origin)))
 
     def contradicted(self, frame):
         """Positive scope/identity/cell contradiction, not age or lack of coverage."""
         view, objects = frame.look_focus, frame.observed_objects
-        if (view is not None and view.scope != self.scope
+        if (frame.subject_scope is not None and frame.subject_scope != self.scope
+                or view is not None and view.scope != self.scope
                 or objects is not None and objects.scope != self.scope
                 or any(c.key[:2] != self.scope for c in frame.environment_cells)):
             return True

@@ -88,7 +88,8 @@ def test_unknown_closing_changes_l1_once_without_new_candidate_or_fake_threat(tm
             await let_runtime_settle(session, body)
             assert len(model.full_prompts) <= count + 1
             count = len(model.full_prompts)
-            for i in range(41):
+            # Remain within the observed-time DEFER preference band.
+            for i in range(5):
                 body.skeleton = replace(body.skeleton, relative_position=(2. + (-1)**i * .02, 0., 0.))
                 await session.perception.wait_through(body.publish())
             await let_runtime_settle(session, body)

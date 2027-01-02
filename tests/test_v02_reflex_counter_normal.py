@@ -117,6 +117,8 @@ class NormalCounterBody(ExchangeBody):
         try:
             if self.case == "changed_before_write":
                 self.health -= 1
+            if self.case == "stale_before_write":
+                self.clock_offset += 1500
             before = self.publish(probe=f"{ref.request_id}:before")
             await asyncio.wait_for(self.session.perception.wait_through(before), 2)
             if not guard():
@@ -127,7 +129,7 @@ class NormalCounterBody(ExchangeBody):
             self.counter_done.set()
 
 
-@pytest.mark.parametrize("case", ["favorable", "one_hit", "changed_before_write",
+@pytest.mark.parametrize("case", ["favorable", "one_hit", "changed_before_write", "stale_before_write",
                                   "unfavorable", "out_of_range", "wrong_generation", "hold"])
 def test_normal_counter_runtime_genuine_measured_exchange(tmp_path, case):
     async def scenario():
@@ -179,7 +181,7 @@ def test_normal_counter_runtime_genuine_measured_exchange(tmp_path, case):
                 damage=DamageEvent(body.skeleton.entity_id, body.skeleton.born_seq),
             ))
             await session.perception.wait_through(stimulus)
-            if case in ("favorable", "changed_before_write"):
+            if case in ("favorable", "changed_before_write", "stale_before_write"):
                 await asyncio.wait_for(body.counter_done.wait(), 2)
                 await until(lambda: session.reflex.running is None)
                 assert body.counter_requests == [REFERENCE]

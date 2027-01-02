@@ -1,0 +1,20 @@
+{
+  "profile_id": "relm-ja-111000",
+  "engine_revision": "00266a2db566cfd335278b7a91e7ea3b7fd276a2",
+  "trainer_revision": "3434ee5d6ce0ce844a524ae7e73387c321b34867",
+  "step": 111000,
+  "voices": ["yamato", "mio", "relay"],
+  "voice": "relay",
+  "name": "ReLM",
+  "aliases": ["tts-1", "relm-ja-111000"],
+  "language": "ja",
+  "sample_rate": 24000,
+  "phase_noise": 0.4,
+  "config_bytes": 3357,
+  "config_sha256": "0b8351f65a5379075301b8904874447797116d1ef969a1ced13e5b5befcfa8af",
+  "model_bytes": 18152428,
+  "model_sha256": "ddf0cc0912f0042f9c1b37a22536f37ce10f88c6fbfa98ba74513c833396b6d9",
+  "workers": 1,
+  "threads": 2,
+  "queue_size": 0
+}

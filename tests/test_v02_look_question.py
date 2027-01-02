@@ -15,7 +15,7 @@ from test_v02_c2_question import QuestionBackend
 from test_v02_c_explore_runtime import RegionWorld, quiet_one
 
 
-@pytest.mark.parametrize("selection", ["question", "defer", "empty", "stale", "expired", "invalid"])
+@pytest.mark.parametrize("selection", ["question", "defer", "empty", "stale", "unrelated-frames", "invalid"])
 def test_look_enters_one_normal_question(tmp_path, selection):
     async def scenario():
         root = tmp_path / "self"
@@ -23,7 +23,7 @@ def test_look_enters_one_normal_question(tmp_path, selection):
         world = RegionWorld(20, 0)
         world.walk = world.source = None
         world.sheep = selection != "empty"
-        backend = QuestionBackend(mode="hold" if selection in ("stale", "expired") else "normal")
+        backend = QuestionBackend(mode="hold" if selection in ("stale", "unrelated-frames") else "normal")
         begin = backend._http
 
         def choose(path, payload=None):
@@ -50,7 +50,7 @@ def test_look_enters_one_normal_question(tmp_path, selection):
                 assert goal["observed_look"]["subject"] == {"kind": "sheep"}
                 question_id = events(session, "RUN_ENDED")[-1]["question_id"]
                 assert question_id
-            elif selection in ("stale", "expired"):
+            elif selection in ("stale", "unrelated-frames"):
                 await until(backend.dispatched.is_set)
                 if selection == "stale":
                     world.look = replace(world.look, epoch=2)
@@ -61,14 +61,13 @@ def test_look_enters_one_normal_question(tmp_path, selection):
                 backend.release.set()
                 await until(lambda: len(events(session, "RUN_ENDED")) >= 2)
                 stale = events(session, "RUN_ENDED")[1]
-                if selection == "expired":
-                    assert stale["reason"] == "QUESTION_HISTORICAL" and stale["outcome"] == "SUCCESS"
+                if selection == "unrelated-frames":
+                    # No change in the retained LOOK evidence: unrelated frame
+                    # traffic cannot make the pending question historical.
+                    assert stale["reason"] == "QUESTION_REGISTERED" and stale["outcome"] == "SUCCESS"
                     record = session.memory.inspect(stale["question_id"])["payload"]
-                    assert record["observation"]["historical_context"] == "LOOK_AGED"
                     assert record["observation"]["observed_look"]["subject"] == {"kind": "sheep"}
-                    assert record["epistemic_status"] == "HYPOTHETICAL"
-                    assert record["result"]["hypotheses"][0]["status"] == "UNTESTED"
-                    assert not stale.get("inspection_offered")
+                    assert "historical_context" not in record["observation"]
                 else:
                     assert stale["reason"] == "STALE_QUESTION"
                     assert "question_id" not in stale and session.memory.inspect(stale["request_id"]) is None
@@ -79,7 +78,7 @@ def test_look_enters_one_normal_question(tmp_path, selection):
                             session.execution.cognition.latest.get("status") == "INVALID_IDENTIFIER")
             for _ in range(8):
                 await quiet_one(session, world)
-            if selection not in ("stale", "expired"):
+            if selection not in ("stale", "unrelated-frames"):
                 assert len(backend.selects) == (1 if selection == "empty" else 3 if selection == "invalid" else 2)
             if selection in ("empty", "defer", "invalid"):
                 assert backend.requests == []
@@ -98,7 +97,7 @@ def test_look_enters_one_normal_question(tmp_path, selection):
     asyncio.run(scenario())
 
 
-def test_retained_evidence_requires_no_nearby_presence_and_is_bounded():
+def test_retained_evidence_uses_scope_identity_and_not_frame_age():
     from relay_v02.look import LookView
     from relay_v02.observations import EnvironmentCell
     from relay_v02.perception import Frame
@@ -108,7 +107,8 @@ def test_retained_evidence_requires_no_nearby_presence_and_is_bounded():
     source = LookInterest(scope, 10, subject)
     frame = Frame("x", "y", 11, 1, ())
     assert source.present(frame)
-    assert not source.present(replace(frame, sequence=75))
+    assert source.present(replace(frame, sequence=75))
+    assert source.present(replace(frame, sequence=10000))
     assert not source.present(replace(frame, look_focus=LookView(
         *scope, 0, (0, 64, 0), entities=(replace(subject, born_seq=10),)
     )))

@@ -51,7 +51,7 @@ def test_conflict_is_an_exact_positive_limited_prompt_and_does_not_update_expect
     }
     assert world.matches(found, first, 0, 3)
     assert world.matches(found, first, 0, 67)
-    assert not world.matches(found, first, 0, 68)
+    assert world.matches(found, first, 0, 6800)
     repeated = sample(4, CHEST)
     assert world.observe(repeated, 0) is None
     assert world.matches(found, repeated, 0, 4)

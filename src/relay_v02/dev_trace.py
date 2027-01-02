@@ -239,6 +239,12 @@ def http_response(ident, path, status, value=None):
         if isinstance(usage, dict):
             result["usage"] = {k: usage.get(k) for k in
                                ("prompt_tokens", "completion_tokens", "total_tokens")}
+        timings = value.get("timings")
+        if isinstance(timings, dict):
+            # Only the bounded numeric fields needed for cache accounting.
+            result["timings"] = {k: timings[k] for k in
+                                 ("cache_n", "prompt_n", "predicted_n", "prompt_ms", "predicted_ms")
+                                 if type(timings.get(k)) in (int, float)}
     else:
         # Readiness responses can carry machine paths, slot prompts or unrelated metadata.
         emit("http.response", http_id=ident, path=path, method=method,

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import sqlite3
 from collections import OrderedDict
 from contextlib import closing, contextmanager
@@ -22,12 +23,26 @@ from .action_learning import (
     equivalent_action_probe,
 )
 from .agro import CROPS, AgroProof, AgroView, corroborates_agro
+from .chat import Speech, SpeechBinding
 from .classification_profiles import (
     MINECRAFT_FOOD_PROFILE,
     minecraft_classifications,
     minecraft_food_profile,
 )
 from .creation import corroborates_creation, placement_product
+from .dialogue_memory import (
+    DIALOGUE_KIND,
+    DIALOGUE_SOURCE,
+    DIALOGUE_WHERE,
+    MAX_DIALOGUE_EVIDENCE,
+    MAX_DIALOGUE_FACTS,
+    MAX_DIALOGUE_SOURCE_HISTORY,
+    DialogueClaim,
+    canonical_dialogue_time,
+    project_dialogue_fact,
+)
+from .disclosure import SharedContext
+from .display_names import DisplayName, valid_display_names
 from .dream_experience import DreamExperience, dream_projection
 from .experience_confidence import (
     combat_weight,
@@ -40,13 +55,28 @@ from .failure_review import PURPOSE_PROGRESS_STAGES
 from .home_knowledge import HistoricalBed, witnessed_bed_cell
 from .long_goal import LongGoalProposal
 from .menu import FOOD_CARRY_RESERVE
+from .move_evaluation import move_stop_class
 from .observations import LIMITS, observed_block_name, observed_entity_kind, valid_observed_objects
 from .observed_effects import measured_effect
 from .prerequisites import item_name
-from .state import now, require
+from .relationship import RELATIONSHIP_LIMIT, relationship_view
+from .semantic_recall import SemanticRecallIndex, create_indexes, dream_associations
+from .shared_reply import observed_changes
+from .state import now, require, valid_id
 from .survival import FOOD_RESERVE_GOAL, HUNGER_GOAL
+from .talk_recall import RecallCandidate, RecallQuery
 from .think import ImagineInput, MaterialEvidence
 from .walk import subject_target
+
+# The existing records table remains the one source of experience. Only
+# explicit, scoped observations enter the new bounded lookup; legacy
+# unscoped responses are not upgraded to stable relationship evidence.
+_RELATIONSHIP_WHERE = (
+    "kind='EXPERIENCE' AND source='Continuity' "
+    "AND json_extract(payload,'$.source')='Perception' "
+    "AND json_extract(payload,'$.payload.relationship')=1 "
+    "AND json_extract(payload,'$.event_type') IN ('SPEECH_CONTACT_OBSERVED','SPEECH_RESPONSE_OBSERVED')"
+)
 
 # A bounded, typed projection of outcomes, never the underlying free-form record.
 # These pairs are issued by the physical paths after their observed terminal.
@@ -249,6 +279,36 @@ def question_topic(observation):
     return None
 
 
+def _question_review_focus(review):
+    """Stable relatedness from bound evidence, not the model-facing view.
+
+    Retain exact target/plan identity. A changed observation may reopen the
+    question, but the historical answer is never evidence of a current grant.
+    """
+    from .failure_review import FailureEvidence
+    from .route_construction import RouteObstruction, ShelterReview
+    from .world_expectations import WorldMismatch
+
+    if isinstance(review, FailureEvidence):
+        strategy = review.strategy
+        recipe = strategy.recipe
+        if recipe[0] == "purpose":
+            # Drop the episode number, keep the exact material/method basis.
+            recipe = (recipe[0], *recipe[2:])
+        elif recipe[0] == "frontier":
+            # Body target cell/heading are stable; local observation digest
+            # and coverage revision are not. Prior measurement is historical.
+            recipe = recipe[:6]
+        return ["failure", strategy.goal_id, strategy.skill, *recipe]
+    if isinstance(review, ShelterReview):
+        return ["shelter", *review.geometry.anchor] if review.geometry is not None else None
+    if isinstance(review, RouteObstruction):
+        return ["route", *review.cell, list(review.heading) if review.heading is not None else None]
+    if isinstance(review, WorldMismatch):
+        return ["mismatch", *review.expected.key, *review.observed.key]
+    return None
+
+
 def _question_recall_query():
     return (f"SELECT id,payload FROM records WHERE {_Q_OPEN} AND ({_Q_TOPIC})=? "
             "ORDER BY json_extract(payload,'$.created_at') DESC,id DESC LIMIT 8")
@@ -318,6 +378,7 @@ class Experience:
     historical: bool = False
     subject_appraisal: tuple = ()
     purpose_progress: tuple = ()
+    movement_progress: tuple = ()
 
     @property
     def ref(self):
@@ -335,6 +396,8 @@ class Experience:
             view["subject_appraisal"] = dict(self.subject_appraisal)
         if self.purpose_progress:
             view["purpose_progress"] = [dict(row) for row in self.purpose_progress]
+        if self.movement_progress:
+            view["movement_progress"] = dict(self.movement_progress)
         return view
 
 
@@ -363,14 +426,17 @@ def _remembered_purpose_progress(row):
             or not row["before_sequence"] < evidence["after"] <= row["after_sequence"]):
         return ()
     outcome, reason = row.get("outcome"), row.get("reason")
-    limited = outcome == "UNKNOWN" and (reason, evidence.get("move_stop_reason")) in {
-        ("DESTINATION_LIMIT", "TIME_LIMIT"), ("DESTINATION_TARGET_LOST", "TARGET_LOST"),
+    arrived = (outcome, reason) == ("SUCCESS", "DESTINATION_ARRIVED")
+    partial = not arrived and (outcome, reason) in {
+        ("FAILED", "DESTINATION_BLOCKED"), ("FAILED", "DESTINATION_NO_PROGRESS"),
+        ("UNKNOWN", "DESTINATION_LIMIT"), ("UNKNOWN", "DESTINATION_TARGET_LOST"),
+        ("UNKNOWN", "DESTINATION_UNCONFIRMED"),
     }
-    if limited:
+    if partial:
         stopped = evidence.get("stopped_route")
         if not isinstance(stopped, dict) or stopped.get("observed_sequence") != evidence["after"]:
             return ()
-    elif (outcome, reason) != ("SUCCESS", "DESTINATION_ARRIVED"):
+    elif not arrived:
         return ()
     rows, motives = row.get("purpose_progress"), row.get("motive_refs", ())
     if not isinstance(rows, (list, tuple)) or not isinstance(motives, (list, tuple)):
@@ -388,7 +454,15 @@ def _remembered_purpose_progress(row):
                            for k in ("before_count", "after_count"))):
             continue
         stage = item["stage"]
-        if limited and stage != "APPROACH_UNFINISHED" or not limited and stage == "APPROACH_UNFINISHED":
+        if (partial and stage not in {"APPROACH_UNFINISHED", "RESOURCE_RECOGNIZED", "ACQUIRED", "GOAL_MET"}
+                or arrived and stage == "APPROACH_UNFINISHED"):
+            continue
+        # An earlier wire without explicit MOVE evaluation supports only
+        # its original, narrow unfinished-approach projection.
+        if partial and not isinstance(row.get("move_evaluation"), dict) and (
+                stage != "APPROACH_UNFINISHED" or (outcome, reason, evidence.get("move_stop_reason")) not in {
+                    ("UNKNOWN", "DESTINATION_LIMIT", "TIME_LIMIT"),
+                    ("UNKNOWN", "DESTINATION_TARGET_LOST", "TARGET_LOST")}):
             continue
         if (stage in {"ACQUIRED", "GOAL_MET"} and item["after_count"] <= item["before_count"]
                 or stage not in {"ACQUIRED", "GOAL_MET"} and item["after_count"] != item["before_count"]):
@@ -403,6 +477,41 @@ def _remembered_purpose_progress(row):
     return tuple(valid)
 
 
+def _remembered_movement_progress(row):
+    """Only the same matched Action receipt, with no historical coordinates in Context."""
+    proof, native = row.get("move_evaluation"), row.get("native_evidence")
+    if (row.get("skill_id") != "MOVE" or row.get("operation") != "MOVE"
+            or not isinstance(proof, dict) or not isinstance(native, dict)
+            or native.get("pose_confirmed") is False or not native.get("native_session")
+            or not all(type(n) is int for n in (row.get("before_sequence"), row.get("after_sequence"), native.get("after")))
+            or not row["before_sequence"] < native["after"] <= row["after_sequence"]
+            or (row.get("outcome"), row.get("reason")) != (proof.get("outcome"), proof.get("reason"))
+            or native.get("move_stop_reason") != proof.get("stop_cause")):
+        return ()
+    kind = move_stop_class(row["outcome"], row["reason"], native.get("move_stop_reason"))
+    if kind != proof.get("physical_assessment"):
+        return ()
+    facts = {"physical_assessment": kind, "arrival": proof.get("arrival") is True and row["outcome"] == "SUCCESS"
+             and row["reason"] in {"DESTINATION_ARRIVED", "OBSERVED_ARRIVAL"},
+             "basis": "PAST_MATCHED_OBSERVATION_CURRENT_UNVERIFIED"}
+    distance = proof.get("displacement_blocks")
+    if (proof.get("after_sequence") == native["after"] and type(proof.get("before_sequence")) is int
+            and row["before_sequence"] < proof["before_sequence"] < native["after"]
+            and type(distance) in (int, float) and math.isfinite(distance) and 0 <= distance <= 100_000):
+        facts["displacement_blocks"] = round(distance, 2)
+        facts["partial_displacement"] = not facts["arrival"] and distance >= .05
+    elif (native.get("frontier") and native.get("pose_confirmed") is True
+          and type(native.get("horizontal_blocks")) in (int, float)
+          and math.isfinite(native["horizontal_blocks"]) and 0 <= native["horizontal_blocks"] <= 16.01
+          and native["horizontal_blocks"] == proof.get("horizontal_blocks")):
+        facts["horizontal_blocks"] = round(native["horizontal_blocks"], 2)
+        facts["partial_displacement"] = not facts["arrival"] and native["horizontal_blocks"] >= .05
+    coverage = row.get("coverage_revision_gain")
+    if type(coverage) is int and 0 <= coverage < 2**31 and isinstance(native.get("frontier"), str):
+        facts["coverage_revision_gain"] = coverage
+    return tuple(facts.items())
+
+
 def _index_values(event, scope):
     if (not isinstance(scope, ExperienceScope) or event.get("event_type") != "RUN_ENDED"
             or event.get("source") != "Execution" or event.get("session_id") != scope.session_id):
@@ -412,7 +521,8 @@ def _index_values(event, scope):
     if not all(type(v) is str for v in (skill, outcome, reason)):
         return None
     if (reason not in _OUTCOME_REASONS.get(outcome, {}).get(skill, ())
-            and not (outcome == "UNKNOWN" and _remembered_purpose_progress(row))):
+            and not (outcome == "UNKNOWN" and (_remembered_purpose_progress(row)
+                or dict(_remembered_movement_progress(row)).get("partial_displacement") is True))):
         return None
     if skill == "SLEEP" and witnessed_bed_cell(event) is None:
         return None
@@ -462,7 +572,10 @@ class Memory:
         self._dream_session = None
         self._dream_generation = None
         self._lock = Lock()
+        self._semantic_recall = None
         self._judgement_cache = OrderedDict()
+        self._dialogue_sources = OrderedDict()
+        self._display_seen = OrderedDict()
         self.queue = asyncio.Queue(maxsize=64)
         self.dropped = 0
         self._accepted = self._written = 0
@@ -493,12 +606,29 @@ class Memory:
         except asyncio.QueueFull:
             self.dropped += 1
             trace.emit("memory.enqueue", event_id=event["event_id"], accepted=False)
+            return False
         else:
             self._accepted += 1
             trace.emit("memory.enqueue", event_id=event["event_id"], accepted=True)
+            return True
 
     def accept(self, event):
-        if event["event_type"] in ("RUN_ENDED", "BODY_DIED", "BODY_RESTORED"):
+        if (event.get("event_type") in ("SPEECH_CONTACT_OBSERVED", "SPEECH_RESPONSE_OBSERVED")
+                and event.get("source") == "Perception" and event["payload"].get("relationship") is True
+                and type(event["payload"].get("text")) is str):
+            # Synchronous trusted Continuity subscription: retain exact source
+            # evidence only for bounded currently accepted claims, not arbitrary LLM text.
+            key = (event["session_id"], event["payload"]["speech_sequence"],
+                   event["payload"]["target"], event["payload"]["route"])
+            self._dialogue_sources[key] = json.dumps(event, sort_keys=True, ensure_ascii=False)
+            self._dialogue_sources.move_to_end(key)
+            while len(self._dialogue_sources) > MAX_DIALOGUE_SOURCE_HISTORY:
+                self._dialogue_sources.popitem(last=False)
+        kind = event["event_type"]
+        if (kind in ("RUN_ENDED", "BODY_DIED", "BODY_RESTORED", "SPEECH_RESPONSE_OBSERVED")
+                or kind in ("SPEECH_CONTACT_OBSERVED", "SPEECH_SENT")
+                and (event["payload"].get("relationship") is True
+                     or kind == "SPEECH_SENT" and event["payload"].get("talk_episode") is not None)):
             self._enqueue(event, self._scope)
 
     def accept_combat_observation(self, scope, row):
@@ -515,7 +645,94 @@ class Memory:
                      payload=dict(target=row["subject"], combat_judgement={**row, "scope": scope.key}))
         self._enqueue(event, scope)
 
+    def accept_display_names(self, frame):
+        """Only accepted Perception frames from the current World Body.
+        Public type names are Knowledge, never new episodes, classifications,
+        personal names, or authority to disclose an ungranted experience.
+        """
+        if (frame.self_id != self._self_id or not valid_id(frame.session_id)
+                or not frame.percepts or frame.speech or frame.damage is not None
+                or frame.body_change == "DIED" or not valid_display_names(frame.display_names)):
+            return
+        fresh = tuple(row for row in frame.display_names
+                      if row.domain == self.knowledge_domain
+                      and (frame.session_id, row) not in self._display_seen)
+        if not fresh:
+            return
+        event = dict(event_type="DISPLAY_NAMES_OBSERVED", session_id=frame.session_id,
+                     event_id=f"display:{frame.sequence}", sequence=frame.sequence,
+                     observed_at=frame.observed_at, names=fresh)
+        if self._enqueue(event, None):
+            for row in fresh:
+                self._display_seen[(frame.session_id, row)] = None
+            while len(self._display_seen) > 4096:
+                self._display_seen.popitem(last=False)
+
+    @staticmethod
+    def _display_key(origin, kind, subject):
+        return sha256(json.dumps([origin, kind, subject], separators=(",", ":")).encode()).hexdigest()
+
+    @staticmethod
+    def _display_record_id(origin, row):
+        return "display:" + sha256(json.dumps([origin, asdict(row)], ensure_ascii=False,
+                                              sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def _store_display_names(self, event):
+        origin = event["session_id"]
+        with self._lock:
+            self._db.executemany(
+                "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, 'WorldBodyDisplay', ?) ON CONFLICT(id) DO NOTHING",
+                ((self._display_record_id(origin, row), self._display_key(origin, row.kind, row.subject),
+                  json.dumps(dict(session_id=origin, sequence=event["sequence"],
+                                  observed_at=event["observed_at"], name=asdict(row)),
+                             ensure_ascii=False))
+                 for row in event["names"])
+            )
+
+    def _display_subject_labels(self, origin, kinds):
+        # This helper is called only after exact experience-grant verification.
+        # Do not read another session, guess a subject role, or grant the
+        # Knowledge record itself. Conflicting provenance is omitted.
+        output = {}
+        for role, subject in kinds.items():
+            if role not in {"item", "material", "product"}:
+                continue
+            key = self._display_key(origin, "item", subject)
+            rows = self._db.execute(
+                "SELECT id,payload FROM records WHERE kind='KNOWLEDGE' AND source='WorldBodyDisplay'"
+                " AND target_type=? LIMIT 17", (key,)).fetchall()
+            if len(rows) > 16:
+                continue
+            names = []
+            for ident, raw in rows:
+                try:
+                    payload = json.loads(raw)
+                    name = DisplayName(**payload["name"])
+                    if (payload["session_id"] != origin or (name.kind, name.subject) != ("item", subject)
+                            or ident != self._display_record_id(origin, name)
+                            or type(payload["sequence"]) is not int or payload["sequence"] < 0
+                            or type(payload["observed_at"]) is not int or payload["observed_at"] < 0):
+                        continue
+                    names.append(name)
+                except (ValueError, TypeError, KeyError):
+                    continue
+            # Conflicting languages or domain switches cannot be silently
+            # interpreted as aliases. Prefer no match over wrong identity.
+            if len({name.domain for name in names}) > 1:
+                continue
+            by_lang = {}
+            for name in names:
+                by_lang.setdefault(name.language, set()).add(name.text)
+            forms = {language: next(iter(values)) for language, values in sorted(by_lang.items())[:4]
+                     if len(values) == 1}
+            if forms:
+                output[subject] = forms
+        return output
+
     def _store(self, event, scope=None):
+        if event.get("event_type") == "DISPLAY_NAMES_OBSERVED":
+            self._store_display_names(event)
+            return
         key = event["session_id"] + ":" + event["event_id"]
         projection = _index_values(event, scope) if self._owned_scope(scope) else None
         with self._lock:
@@ -564,7 +781,9 @@ class Memory:
                 or not detail["before_sequence"] <= issued < after <= detail["after_sequence"]
                 or not isinstance(evidence, dict) or evidence.get("after") != after
                 or evidence.get("pose_confirmed") is False
-                or evidence.get("move_stop_reason") == "PLAN_NO_PROGRESS"
+                or (sign == -1 and evidence.get("move_stop_reason") is not None
+                    and move_stop_class(detail.get("outcome"), detail.get("reason"), evidence.get("move_stop_reason"))
+                    not in {"LOCAL_CLEARANCE", "CONTROL_STALLED"})
                 or not isinstance(detail.get("request_id"), str) or not detail["request_id"]):
             return
         # The condition projection has only measured water, equipment and
@@ -734,7 +953,8 @@ class Memory:
                        (result.skill, result.outcome, result.reason)):
                 return result
             return replace(result, subject_appraisal=_remembered_subject_appraisal(detail),
-                           purpose_progress=_remembered_purpose_progress(detail))
+                           purpose_progress=_remembered_purpose_progress(detail),
+                           movement_progress=_remembered_movement_progress(detail))
         except (AttributeError, KeyError, TypeError, ValueError):
             return result
 
@@ -791,6 +1011,349 @@ class Memory:
             return tuple(self._experience(row, historical=True) for row in
                          self._db.execute(self._historical_query(exclude), params))
 
+    def relationship(self, binding, *, disclosure, recent=()):
+        """Only a bounded same-actor/route history; never retrieve raw speech.
+
+        Current speech is not a prior encounter. The bounded accepted ledger
+        tail covers the async writer lag without waiting or rereading all history.
+        """
+        speech = binding.speech
+        speaker = speech.speaker
+        if speaker is None and binding.talk is not None and binding.talk.audience.kind == "INDIVIDUAL":
+            speaker = binding.talk.audience.actors[0]
+        if (disclosure.self_id != self._self_id or disclosure.relationship_scope is None
+                or speech.route != disclosure.relationship_scope or speaker is None
+                or speaker == self._self_id):
+            return None
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id,json_extract(payload,'$.session_id'), json_extract(payload,'$.accepted_at'), "
+                "json_extract(payload,'$.sequence'),json_extract(payload,'$.payload.response_to'), "
+                "json_extract(payload,'$.payload.reaction') "
+                "FROM records WHERE " + _RELATIONSHIP_WHERE +
+                " AND target_type=? AND json_extract(payload,'$.payload.route')=? "
+                "AND (json_extract(payload,'$.session_id') != ? "
+                "OR json_extract(payload,'$.payload.speech_sequence') < ?) "
+                "ORDER BY json_extract(payload,'$.accepted_at') DESC, "
+                "json_extract(payload,'$.sequence') DESC,id DESC LIMIT ?",
+                (speaker, speech.route, binding.session_id, speech.sequence, RELATIONSHIP_LIMIT),
+            ).fetchall()
+        evidence = {key: (session, at, seq, response, reaction)
+                    for key, session, at, seq, response, reaction in rows}
+        included = 0
+        # The single-writer Continuity has an already bounded chronological
+        # history. Its tail may contain contacts still queued or dropped by
+        # Memory. Do not expose their raw messages, or count duplicates twice.
+        for event in reversed(recent):
+            if event.get("event_type") not in ("SPEECH_RESPONSE_OBSERVED", "SPEECH_CONTACT_OBSERVED"):
+                continue
+            payload = event["payload"]
+            session = event["session_id"]
+            if (event["source"] != "Perception" or payload.get("relationship") is not True
+                    or payload.get("target") != speaker or payload.get("route") != speech.route
+                    or session == binding.session_id and payload["speech_sequence"] >= speech.sequence):
+                continue
+            key = session + ":" + event["event_id"]
+            evidence[key] = (session, event["accepted_at"], event["sequence"],
+                             payload.get("response_to"), payload.get("reaction"))
+            included += 1
+            if included >= RELATIONSHIP_LIMIT:
+                break
+        ordered = sorted(evidence.items(), key=lambda entry: (entry[1][1], entry[1][2], entry[0]),
+                         reverse=True)[:RELATIONSHIP_LIMIT]
+        return relationship_view(((session, at, dict(response_to=response, reaction=reaction))
+                                  for _, (session, at, _, response, reaction) in ordered),
+                                 route=speech.route, speaker=speaker, at=now())
+
+    def _dialogue_scope(self, binding, disclosure):
+        if (type(binding) is not SpeechBinding or type(binding.speech) is not Speech
+                or type(disclosure) is not SharedContext or disclosure.self_id != self._self_id
+                or disclosure.relationship_scope is None or binding.speech.route != disclosure.relationship_scope
+                or binding.speech.speaker is None or binding.speech.speaker == self._self_id):
+            return None
+        try:
+            if not valid_id(binding.session_id):
+                return None
+        except (TypeError, ValueError):
+            return None
+        return binding.session_id, binding.speech.sequence, binding.speech.speaker, binding.speech.route
+
+    def register_dialogue_claim(self, binding, claim, event, *, disclosure):
+        """Register a model-selected lexical self-report only from actual accepted speech."""
+        key = self._dialogue_scope(binding, disclosure)
+        if key is None or type(claim) is not DialogueClaim or not claim.validate(binding.speech):
+            return False
+        session, sequence, actor, route = key
+        accepted = self._dialogue_sources.get(key)
+        try:
+            if (accepted is None or type(event) is not dict
+                    or json.dumps(event, sort_keys=True, ensure_ascii=False) != accepted
+                    or event["payload"]["text"] != binding.speech.text
+                    or event["payload"].get("response_to") != binding.speech.response_to
+                    or event["payload"].get("reaction") != binding.speech.reaction
+                    or not valid_id(event["event_id"])
+                    or type(event["sequence"]) is not int or event["sequence"] < 1):
+                return False
+            accepted_at = canonical_dialogue_time(event["accepted_at"])
+        except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
+            return False
+        # One claim at most per accepted speech sequence, even on repeated registration.
+        ident = f"dialogue:{session}:{sequence}"
+        payload = dict(type=DIALOGUE_KIND, epistemic_status="HEARD", self_id=self._self_id,
+                       actor=actor, route=route, session_id=session, speech_sequence=sequence,
+                       event_id=event["event_id"], accepted_at=accepted_at, sequence=event["sequence"],
+                       attribute=claim.attribute, value=claim.value, quote=claim.quote, interpretation="UNVERIFIED")
+        with self._lock:
+            inserted = self._db.execute(
+                "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (ident, actor, DIALOGUE_SOURCE, json.dumps(payload, ensure_ascii=False)),
+            )
+        return inserted.rowcount == 1
+
+    def dialogue_facts(self, binding, *, disclosure, limit=MAX_DIALOGUE_FACTS):
+        """Bounded typed same-actor self-reports. Exclude current/future same-session speech."""
+        key = self._dialogue_scope(binding, disclosure)
+        if key is None or type(limit) is not int or not 1 <= limit <= MAX_DIALOGUE_FACTS:
+            return ()
+        session, sequence, actor, route = key
+        accepted = self._dialogue_sources.get(key)
+        if accepted is None:
+            return ()
+        current_event = json.loads(accepted)
+        payload = current_event["payload"]
+        if (payload["text"], payload.get("response_to"), payload.get("reaction")) != (
+            binding.speech.text, binding.speech.response_to, binding.speech.reaction
+        ):
+            return ()
+        try:
+            current_at = canonical_dialogue_time(current_event["accepted_at"])
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return ()
+        where = (DIALOGUE_WHERE + " AND target_type=? AND json_extract(payload,'$.route')=? "
+                 "AND (json_extract(payload,'$.session_id')<>? OR json_extract(payload,'$.speech_sequence')<?) "
+                 "AND json_extract(payload,'$.accepted_at')<=?")
+        params = actor, route, session, sequence, current_at
+        with self._lock:
+            current = self._db.execute(
+                "SELECT attribute FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
+                "json_extract(payload,'$.accepted_at') AS at,json_extract(payload,'$.sequence') AS seq,id,"
+                "ROW_NUMBER() OVER (PARTITION BY json_extract(payload,'$.attribute') ORDER BY "
+                "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) AS rank "
+                "FROM records WHERE " + where + ") WHERE rank=1 ORDER BY at DESC,seq DESC,id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+            evidence = [self._db.execute(
+                "SELECT payload FROM records WHERE " + where
+                + " AND json_extract(payload,'$.attribute')=? "
+                  "ORDER BY json_extract(payload,'$.accepted_at') DESC, "
+                  "json_extract(payload,'$.sequence') DESC,id DESC LIMIT ?",
+                (*params, attribute, MAX_DIALOGUE_EVIDENCE),
+            ).fetchall() for (attribute,) in current]
+        results = []
+        for rows in evidence:
+            try:
+                values = [json.loads(row[0]) for row in rows]
+            except (ValueError, TypeError, RecursionError):
+                continue
+            if any(row.get("self_id") != self._self_id or row.get("actor") != actor
+                   or row.get("route") != route for row in values):
+                continue
+            if (fact := project_dialogue_fact(values, now(), route=route, speaker=actor)) is not None:
+                results.append(fact)
+        return tuple(results)
+
+    def _disclosed_experience(self, origin, event_id, session_id):
+        """Internal projection only, never the raw record."""
+        if origin == session_id:
+            return None
+        record_id = f"{origin}:{event_id}"
+        index = self._db.execute(
+            "SELECT id,scope,topic,at,skill,outcome,reason,session_id,event_id "
+            "FROM experience_index WHERE id=? AND session_id=? AND event_id=?",
+            (record_id, origin, event_id),
+        ).fetchone()
+        if index is None or index[5] not in ("SUCCESS", "FAILED"):
+            return None
+        try:
+            projection = self._dream_projection(index, session_id, include_derived_context=False)
+        except (ValueError, TypeError, KeyError):
+            return None
+        if projection is None:
+            return None
+        view = dict(skill=projection.skill, outcome=projection.outcome,
+                    reason=projection.reason, epistemic_status="REMEMBERED",
+                    scope_relationship="PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN")
+        kinds = {key: value for key, value in projection.target
+                 if key in ("item", "material", "product", "kind") and observed_entity_kind(value)}
+        if kinds:
+            view["subject"] = kinds
+        changes = observed_changes(projection.facts)
+        for attribute, subject in (("inventory", "item"), ("material", "material"), ("product", "product")):
+            if subject not in kinds:
+                changes.pop(attribute, None)
+        if changes:
+            view["changes"] = changes
+        return view, index[2], projection
+
+    def disclosed_experiences(self, refs, *, session_id):
+        """Legacy non-TALK L2 path, retaining its existing disclosure contract."""
+        result = []
+        with self._lock:
+            for origin, event_id in refs:
+                row = self._disclosed_experience(origin, event_id, session_id)
+                if row is not None:
+                    result.append(row[0])
+                    if len(result) >= RETRIEVED_LIMIT:
+                        break
+        return tuple(result)
+
+    def _disclosed_lifecycle(self, origin, event_id):
+        # These exact Continuity events have no physical index or durable
+        # world identity. Share only the source-validated lifecycle fact.
+        record = self._db.execute(
+            "SELECT payload FROM records WHERE id=? AND kind='EXPERIENCE' AND source='Continuity'",
+            (f"{origin}:{event_id}",),
+        ).fetchone()
+        if record is None:
+            return None
+        try:
+            event = json.loads(record[0])
+            body = event["payload"]
+            kind = event["event_type"]
+            if (event["session_id"] != origin or event["event_id"] != event_id
+                    or kind not in ("BODY_DIED", "BODY_RESTORED")
+                    or event["source"] != "Perception" or type(body) is not dict
+                    or set(body) != {"target", "body_epoch", "frame_sequence"}
+                    or body["target"] != "self" or type(body["body_epoch"]) is not int
+                    or body["body_epoch"] <= 0 or type(body["frame_sequence"]) is not int
+                    or body["frame_sequence"] < 0):
+                return None
+            at = canonical_dialogue_time(event["accepted_at"])
+            if at is None:
+                return None
+        except (ValueError, TypeError, KeyError):
+            return None
+        return dict(skill=kind, outcome="FAILED" if kind == "BODY_DIED" else "SUCCESS",
+                    reason=kind, epistemic_status="REMEMBERED",
+                    scope_relationship="PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN",
+                    observed_at=at, temporal_scope="HISTORICAL", kind="EXPERIENCE")
+
+    def _recall_knowledge(self, ident):
+        try:
+            payload = self._external_record(ident)
+            if payload is None:
+                return None
+            normalized = external.normalize({key: value for key, value in payload.items()
+                                             if key not in ("epistemic_status", "verification_status",
+                                                            "created_at", "latest_check")}, self._self_id)
+            if external.record_key(normalized) != ident:
+                return None
+            stamp = canonical_dialogue_time(payload["created_at"])
+            if stamp is None:
+                return None
+            view = dict(kind="KNOWLEDGE", source=normalized["source"], domain=normalized["domain"],
+                        topic=normalized["topic"], subjects=normalized["subjects"],
+                        text=normalized["text"], condition=normalized["condition"],
+                        epistemic_status="REMEMBERED", verification="UNVERIFIED",
+                        certainty="UNVERIFIED_CLAIM",
+                        temporal_scope="HISTORICAL" if "scope" in normalized else "UNKNOWN",
+                        remembered_at=stamp,
+                        **({"observed_level": normalized["level"]} if "level" in normalized else {}))
+            return RecallCandidate("KNOWLEDGE", view, (normalized["topic"],),
+                tuple(normalized["subjects"]), world=normalized.get("level", normalized["domain"]),
+                timestamp=stamp, identity=(ident,),
+                labels=tuple((field, key, tuple(values))
+                             for field, mapping in normalized.get("labels", {}).items()
+                             for key, values in mapping.items()),
+                label_level=normalized.get("level"))
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def _shared_recall_candidates(self, kind, disclosure, session_id):
+        # Caller holds the same Memory lock. Every row must pass the existing
+        # exact grant/projection check before becoming a lexical candidate.
+        if kind == "EXPERIENCE":
+            for origin, event_id in disclosure.experience_refs:
+                if origin == session_id:
+                    continue
+                row = self._disclosed_experience(origin, event_id, session_id)
+                if row is None:
+                    view = self._disclosed_lifecycle(origin, event_id)
+                    if view is None:
+                        continue
+                    topic, subjects, world = "body", (), None
+                else:
+                    view, topic, projection = row
+                    subjects = tuple(view.get("subject", {}).values())
+                    world = projection.observed_level if disclosure.experience_context else None
+                    view.update(kind="EXPERIENCE", temporal_scope="HISTORICAL",
+                                observed_at=projection.at, observed_level=projection.observed_level)
+                    if view["observed_level"] is None:
+                        view.pop("observed_level")
+                timestamp = canonical_dialogue_time(view["observed_at"])
+                if not disclosure.experience_context:
+                    view.pop("observed_at", None)
+                    view.pop("observed_level", None)
+                names = self._display_subject_labels(origin, view.get("subject", {}))
+                if names:
+                    view["display_names"] = {"source": "WorldBodyDisplay", "subjects": names}
+                yield RecallCandidate("EXPERIENCE", view, (topic,), subjects,
+                    skill=view["skill"], world=world, outcome=view["outcome"],
+                    timestamp=timestamp, identity=(origin, event_id),
+                    local_subject_labels=tuple((subject, tuple(forms.values()))
+                                               for subject, forms in sorted(names.items())))
+        elif kind == "KNOWLEDGE":
+            for ident in disclosure.knowledge_refs:
+                if (row := self._recall_knowledge(ident)) is not None:
+                    yield row
+
+    def recall_shared_candidates(self, disclosure, *, session_id):
+        """One bounded pass over the exact permitted records; no DB-wide scan."""
+        if not isinstance(disclosure, SharedContext) or disclosure.self_id != self._self_id:
+            return ()
+        with self._lock:
+            return tuple(row for kind in ("EXPERIENCE", "KNOWLEDGE")
+                         for row in self._shared_recall_candidates(kind, disclosure, session_id))
+
+    def prepare_semantic_recall(self, candidates, encoder, *, session_id=None, generation=None):
+        # A session's explicit disclosure is prepared once before cognition;
+        # raw Memory need not be scanned or embedded. Existing vectors are
+        # reusable by normalized content digest, never a grant.
+        if self._valid_dream_session(session_id,generation):
+            with self._lock:
+                if not self._prepare_dream_review(session_id,generation):
+                    raise ValueError("stale DREAM review generation")
+        index = SemanticRecallIndex(self._db, self._lock, encoder)
+        added = index.prepare(candidates)
+        self._semantic_recall = index
+        return added
+
+    @property
+    def semantic_recall_ready(self):
+        return self._semantic_recall is not None
+
+    def semantic_recall(self, candidates, query, *, limit):
+        index = self._semantic_recall
+        if index is None:
+            return ()
+        try:
+            return index.search(candidates, query, limit=limit, at=now())
+        except (sqlite3.Error, ValueError, RuntimeError, OSError):
+            # Index/model failure is not a reason to fabricate a hit, access
+            # an ungranted record, or halt an ordinary speech decision.
+            return ()
+
+    def recall_shared(self, query, disclosure, *, session_id):
+        """Explicit typed lookup retained for non-automatic diagnostic callers."""
+        if (not isinstance(query, RecallQuery) or not isinstance(disclosure, SharedContext)
+                or disclosure.self_id != self._self_id):
+            return ()
+        with self._lock:
+            result = [row for row in self._shared_recall_candidates(query.kind, disclosure, session_id)
+                      if row.matches(query)]
+        result.sort(key=lambda row: (row.timestamp, row.identity), reverse=True)
+        return tuple(row.projection for row in result[:RETRIEVED_LIMIT])
+
     @staticmethod
     def _valid_dream_session(session_id, generation):
         return (type(session_id) is str and bool(session_id) and len(session_id) <= 128
@@ -802,12 +1365,25 @@ class Memory:
         # committed before save publication; recover only those unpublished
         # reviews, not reviews whose Understanding update was made durable.
         if self._dream_session != session_id:
-            self._db.execute(
-                "UPDATE experience_index SET dream_generation=NULL,dream_session=NULL"
-                " WHERE json_valid(scope) AND json_extract(scope,'$[0]')=?"
-                " AND dream_generation>? AND dream_session<>?",
-                (self._self_id, generation, session_id),
-            )
+            predicate = (" WHERE json_valid(scope) AND json_extract(scope,'$[0]')=?"
+                         " AND dream_generation>? AND dream_session<>?")
+            parameters = (self._self_id, generation, session_id)
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN")
+            self._db.execute("SAVEPOINT dream_recover")
+            try:
+                # The derived link must not outlive an unpublished review.
+                self._db.execute(
+                    "DELETE FROM memory_association_evidence WHERE evidence IN "
+                    "(SELECT id FROM experience_index" + predicate + ")", parameters)
+                self._db.execute(
+                    "UPDATE experience_index SET dream_generation=NULL,dream_session=NULL" + predicate,
+                    parameters)
+            except sqlite3.Error:
+                self._db.execute("ROLLBACK TO dream_recover")
+                raise
+            finally:
+                self._db.execute("RELEASE dream_recover")
             self._dream_session, self._dream_generation = session_id, generation
         elif generation < self._dream_generation:
             return False
@@ -823,7 +1399,7 @@ class Memory:
             " ORDER BY CASE WHEN outcome='FAILED' THEN 0 ELSE 1 END, at DESC,id DESC LIMIT ?"
         )
 
-    def _dream_projection(self, index, session_id):
+    def _dream_projection(self, index, session_id, *, include_derived_context=True):
         if index is None:
             return None
         record_id, scope_key, topic, at, skill, outcome, reason, origin_session, event_id = index
@@ -856,10 +1432,13 @@ class Memory:
             projection = self._dream_linked_measurement(projection, event["payload"], scope)
         if projection is not None and skill in {"DIG", "PLACE", "MOVE"} and outcome in {"SUCCESS", "FAILED"}:
             projection = self._dream_linked_measurement(projection, event["payload"], scope)
-        if projection is not None:
+        if projection is not None and include_derived_context:
             appraisal = _remembered_subject_appraisal(event["payload"])
             if appraisal:
                 projection = replace(projection, facts=projection.facts + appraisal)
+            movement = _remembered_movement_progress(event["payload"])
+            if movement:
+                projection = replace(projection, facts=projection.facts + (("movement_progress", dict(movement)),))
             progress = _remembered_purpose_progress(event["payload"])
             if progress:
                 projection = replace(projection, facts=projection.facts + (
@@ -1109,6 +1688,13 @@ class Memory:
                     if cursor.rowcount != 1:
                         self._db.execute("ROLLBACK TO dream_review")
                         return False
+                    # Derived from this independently validated measured
+                    # record, in the same review transaction. Source remains
+                    # immutable; duplicate reviews cannot reinforce a link.
+                    self._db.executemany(
+                        "INSERT OR IGNORE INTO memory_association_evidence VALUES (?,?,?,?,?)",
+                        dream_associations(expected),
+                    )
             except sqlite3.Error:
                 self._db.execute("ROLLBACK TO dream_review")
                 raise
@@ -1274,6 +1860,68 @@ class Memory:
                     break
         return tuple(rows)
 
+    def recent_question_thought(self, ref_ids, *, scope, goal_id, context, review=None, plan_id=None):
+        """Bounded read of settled Continuity references, not a new retrieval store."""
+        if scope is None or scope.self_id != self._self_id:
+            return None
+        topic = question_topic(context)
+        will = context.get("will_evidence")
+        review_focus = _question_review_focus(review)
+        if context.get("review_evidence") is not None and review_focus is None:
+            return None
+        focus = (will.get("subject"), will.get("kind"), will.get("outcome")) if isinstance(will, dict) else None
+        expected_scope = [scope.session_id, scope.body_epoch, scope.level, scope.native_epoch]
+        for key in ref_ids:
+            row = self.inspect(key)
+            if row is None or row["kind"] != "QUESTION":
+                continue
+            payload = row["payload"]
+            source, observation = payload["source"], payload["observation"]
+            if (source.get("request_id") != key or source.get("self_id") != scope.self_id
+                    or source.get("skill_id") != "QUESTION"
+                    or source.get("thought_scope") != expected_scope
+                    or source.get("thought_goal") != goal_id):
+                continue
+            old_will = observation.get("will_evidence")
+            old_focus = ((old_will.get("subject"), old_will.get("kind"), old_will.get("outcome"))
+                         if isinstance(old_will, dict) else None)
+            if (focus != old_focus or topic != question_topic(observation)
+                    or plan_id != source.get("thought_plan")
+                    or review_focus != source.get("thought_review")
+                    or ((review_focus is None) != ("review_evidence" not in observation))):
+                continue
+            # The existing typed result is already a semantic summary. Do not
+            # build another free-text summary or elevate it to a fact.
+            result = payload["result"]
+            thought = dict(record_id=key, input_sequence=observation["input_sequence"],
+                           epistemic_status="HYPOTHETICAL", question=result["question"][:96])
+            if observation.get("historical_context"):
+                thought["historical_context"] = observation["historical_context"]
+            if proposal := observation.get("proposed_long_goal"):
+                thought["proposed_purpose"] = proposal["purpose"][:96]
+                if proposal.get("will_mode"):
+                    thought["will_mode"] = proposal["will_mode"]
+            elif proposal := observation.get("proposed_next_goal"):
+                thought["proposed_condition"] = {k: proposal[k] for k in
+                    ("operation", "product", "requires", "cell", "block", "desired") if k in proposal}
+            # Exactly one measured-or-untested hypothesis, with its status
+            # and explicit separation of the actual observation.
+            hypotheses = result["hypotheses"]
+            tested = next((h for h in hypotheses if h.get("status") in ("SUPPORTED", "REFUTED")
+                           and isinstance(h.get("evidence"), dict)), None)
+            h = tested or (hypotheses[0] if hypotheses else None)
+            if h is not None:
+                thought["hypothesis"] = dict(claim=h["claim"][:96], status=h["status"])
+                if tested is not None:
+                    evidence = tested["evidence"]
+                    thought["historical_measurement"] = {
+                        k: evidence[k] for k in ("predicate", "operation", "subject", "observed_outcome",
+                                                 "observed_delta", "observed_sequence", "reason")
+                        if k in evidence
+                    }
+            return thought
+        return None
+
     def register_question(self, result, *, historical_reason=None, deferred_prediction=None):
         # One attributed open question, committed by the existing Save Point.
         source, ref = result.source, result.source.ref
@@ -1312,6 +1960,26 @@ class Memory:
             observation["idle_landmark"] = source.landmark.view()
         else:
             identity["question_depth"] = source.depth.value
+            if source.long_goal_scope is not None:
+                identity.update(thought_scope=list(source.long_goal_scope), thought_goal=source.goal_id)
+                context = json.loads(source.prompt)
+                goal_data = context.get("goal", {})
+                if isinstance(goal_data, dict) and isinstance(goal_data.get("will_evidence"), dict):
+                    observation["will_evidence"] = goal_data["will_evidence"]
+                if review_focus := _question_review_focus(source.review):
+                    identity["thought_review"] = review_focus
+                if (source.review is None and not source.will_enabled and source.will_plan_ids
+                        and "will_evidence" not in observation):
+                    identity["thought_plan"] = source.will_plan_ids[0]
+                # Link the exact prior record presented by the compiler, not a
+                # model-generated ID or an inferred causal relationship.
+                recent = context.get("recent_thought")
+                if isinstance(recent, dict) and isinstance(recent.get("record_id"), str):
+                    prior = self.inspect(recent["record_id"])
+                    if (prior is not None and prior["kind"] == "QUESTION"
+                            and prior["payload"]["source"].get("self_id") == ref.self_id
+                            and prior["payload"]["source"].get("thought_scope") == list(source.long_goal_scope)):
+                        identity["prior_question_id"] = recent["record_id"]
             if external_refs := getattr(source, "external_knowledge_refs", ()):
                 if self.knowledge_domain is None:
                     raise ValueError("unbound external knowledge domain")
@@ -2436,5 +3104,16 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
             ON subject_judgement_index(level,operation,kind,condition,at DESC,id DESC)""")
         db.execute("""CREATE INDEX IF NOT EXISTS subject_judgement_individual_recent
             ON subject_judgement_index(scope,subject_ref,operation,kind,condition,at DESC,id DESC)""")
+        db.execute("CREATE INDEX IF NOT EXISTS relationship_contact_recent ON records("
+                   "target_type,json_extract(payload,'$.payload.route'),"
+                   "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) "
+                   "WHERE " + _RELATIONSHIP_WHERE)
+        db.execute("CREATE INDEX IF NOT EXISTS dialogue_claim_time_recent ON records("
+                   "target_type,json_extract(payload,'$.route'),json_extract(payload,'$.attribute'),"
+                   "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) "
+                   "WHERE " + DIALOGUE_WHERE)
+        db.execute("CREATE INDEX IF NOT EXISTS display_names_target ON records(target_type)"
+                   " WHERE kind='KNOWLEDGE' AND source='WorldBodyDisplay'")
         external.create_index(db)
+        create_indexes(db)
         yield Memory(db, self_id)

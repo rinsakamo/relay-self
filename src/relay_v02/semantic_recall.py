@@ -1,0 +1,320 @@
+"""Optional CPU semantic ranking and evidence-bound associative recall.
+
+These are disposable search indexes in the existing Memory database. Neither
+similarity nor a linked name establishes identity, truth, permission, or
+present World state. No network/download or generative inference at runtime.
+"""
+import os
+from dataclasses import replace
+from datetime import datetime
+from hashlib import sha256
+from math import isfinite
+from pathlib import Path
+from threading import Lock
+from unicodedata import normalize
+
+from .experience_confidence import decayed_weight
+
+MODEL_REVISION = "c721113d59a1d91b447450324f51c4b3332c924a"
+MODEL_FILES = {
+    "openvino/openvino_model.xml": "087070db9d3f9fbf00b61bd672aac28f046b316db5b073a4c25086ad1ce7d9e6",
+    "openvino/openvino_model.bin": "03330e53ab0dd085ff7e24e0dceb9669177f06414657b76276c130eb9e40d53a",
+    "tokenizer.json": "8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392",
+}
+DIMENSIONS = 128
+MIN_SIMILARITY = .34
+SIMILARITY_WINDOW = .10
+ASSOCIATION_MIN_SIMILARITY = .25
+ASSOCIATION_WINDOW = .20
+ASSOCIATION_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000
+MIN_ASSOCIATION_WEIGHT = .25
+# Typed item roles already backed by measured EXPERIENCE projections. No
+# game taxonomy, person's name, conversation content or free-text concept ID.
+ITEM_ROLES = frozenset(("item", "material", "product"))
+
+
+class BekkoCPU:
+    """Pinned MIT Bekko a8m, official OpenVINO CPU variant, mask mean pooling.
+
+    The release is prefix-free. Truncate/renormalize to 128 dimensions as
+    documented by the author; the local search index is explicitly versioned.
+    """
+
+    identity = f"bekko-a8m:{MODEL_REVISION}:openvino:mean:{DIMENSIONS}:v2"
+    dimensions = DIMENSIONS
+
+    def __init__(self, directory):
+        # Official openvino_telemetry 2026.5.1 honors this before setup
+        # and on every send. Opt out process-locally, before any import;
+        # retain it for possible runtime shutdown handlers as well.
+        os.environ["OPENVINO_TELEMETRY_OPTOUT"] = "1"
+        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        directory = Path(directory)
+        for name, expected in MODEL_FILES.items():
+            with (directory / name).open("rb") as stream:
+                digest = sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError("incompatible Bekko model artifact")
+        import numpy as np
+        from openvino import Core
+        from tokenizers import Tokenizer
+
+        self._np = np
+        self._tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
+        self._tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+        self._tokenizer.enable_truncation(max_length=128)
+        self._model = Core().compile_model(str(directory / "openvino/openvino_model.xml"), "CPU", {
+            "INFERENCE_NUM_THREADS": 2, "PERFORMANCE_HINT": "LATENCY",
+        })
+        self._lock = Lock()
+
+    def encode(self, texts):
+        np = self._np
+        with self._lock:
+            encoded = self._tokenizer.encode_batch(list(texts))
+            ids = np.asarray([x.ids for x in encoded], dtype=np.int64)
+            mask = np.asarray([x.attention_mask for x in encoded], dtype=np.int64)
+            hidden = self._model({"input_ids": ids, "attention_mask": mask})[0]
+            vectors = (hidden[:, :, :self.dimensions] * mask[:, :, None]).sum(axis=1)
+            vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+            return np.asarray(vectors, dtype="<f4")
+
+
+def candidate_text(row):
+    """Only fields from an independently granted, typed projection.
+
+    No hidden identifier, world detail, actor name, raw event or private
+    alias is pulled from another record to enrich a sentence.
+    """
+    components = []
+    for key in row.subjects:
+        if key:
+            components.append(key.replace("_", " "))
+    for key, names in row.local_subject_labels:
+        if key in row.subjects:
+            components.extend(names)
+    for field, key, names in row.labels:
+        if field == "subject" and key in row.subjects or field == "topic" and key in row.topics:
+            components.extend(names)
+    components.extend(row.topics)
+    if row.skill:
+        components.append(row.skill)
+    if type(row.projection.get("text")) is str:
+        components.append(row.projection["text"])
+    return " ".join(dict.fromkeys(normalize("NFKC", part) for part in components
+                                  if type(part) is str and part.strip()))[:1024]
+
+
+def candidate_record_id(row):
+    # Source IDs are internal only, not searchable text.
+    if row.kind == "EXPERIENCE" and len(row.identity) == 2:
+        return ":".join(row.identity)
+    return None
+
+
+def _item_subjects(row):
+    if row.kind != "EXPERIENCE":
+        return frozenset()
+    return frozenset(value for role, value in row.projection.get("subject", {}).items()
+                     if role in ITEM_ROLES and value in row.subjects)
+
+
+def create_indexes(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS semantic_recall_vectors(
+        model TEXT NOT NULL, digest TEXT NOT NULL, vector BLOB NOT NULL,
+        PRIMARY KEY(model, digest))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_association_evidence(
+        evidence TEXT NOT NULL REFERENCES records(id), level TEXT NOT NULL,
+        material TEXT NOT NULL, product TEXT NOT NULL, observed_at TEXT NOT NULL,
+        PRIMARY KEY(evidence, level, material, product))""")
+
+
+def dream_associations(experience):
+    """Learn a directed relation only from an independently measured DREAM source.
+
+    Review couples already checked material consumption and product gain in
+    the same experience. Free-text DREAM speculation and mere co-presentation
+    of two unrelated records never produce a stronger link.
+    """
+    target, facts = dict(experience.target), dict(experience.facts)
+    material, product = target.get("material"), target.get("product")
+    counts = tuple(facts.get(name) for name in (
+        "material_before", "material_after", "product_before", "product_after"))
+    if (experience.outcome != "SUCCESS" or not experience.observed_level
+            or not material or not product or material == product
+            or not all(type(n) is int and n >= 0 for n in counts)
+            or not counts[0] > counts[1] or not counts[2] < counts[3]):
+        return ()
+    return ((experience.record_id, experience.observed_level, material, product, experience.at),)
+
+
+def association_weights(eligible, evidence_rows, at):
+    """Evidence contributes once and only when its exact projected source is
+    also authorized. World-level scope cannot be inferred when hidden.
+    """
+    if type(at) is not str:
+        return {}
+    current = datetime.fromisoformat(at)
+    if current.tzinfo is None:
+        return {}
+    granted = {candidate_record_id(row): row for row in eligible if candidate_record_id(row)}
+    strengths, seen = {}, set()
+    for record_id, world, material, product, observed in evidence_rows:
+        row = granted.get(record_id)
+        if row is None or row.world != world or not row.world:
+            continue
+        subject = row.projection.get("subject", {})
+        changes = row.projection.get("changes", {})
+        if (subject.get("material") != material or subject.get("product") != product
+                or row.outcome != "SUCCESS" or not material or not product or material == product
+                or not {"material", "product"} <= changes.keys()):
+            continue
+        try:
+            if (not changes["material"]["before"] > changes["material"]["after"]
+                    or not changes["product"]["before"] < changes["product"]["after"]
+                    or datetime.fromisoformat(observed) != datetime.fromisoformat(row.timestamp)):
+                continue
+            key = (world, material, product)
+            if (record_id, key) in seen:
+                continue
+            seen.add((record_id, key))
+            elapsed = (current - datetime.fromisoformat(observed)).total_seconds() * 1000
+            if elapsed < 0:
+                continue
+            strengths[key] = strengths.get(key, 0.) + decayed_weight(
+                1, elapsed, half_life_ms=ASSOCIATION_HALF_LIFE_MS)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            continue
+    return {key: weight for key, weight in strengths.items() if weight >= MIN_ASSOCIATION_WEIGHT}
+
+
+def _hint(row, basis):
+    return replace(row, projection={**row.projection, "retrieval_basis": basis})
+
+
+def select_semantic(rows, scores, strengths, *, limit=2):
+    """One directly related seed, at most one one-hop relation or further
+    high-scoring candidate. A semantic hit is explicitly not identity proof.
+    """
+    ordered = sorted(((float(score), row.timestamp, row.identity, row)
+                      for row, score in zip(rows, scores, strict=True)
+                      if isfinite(float(score)) and float(score) >= ASSOCIATION_MIN_SIMILARITY),
+                     key=lambda item: item[:3], reverse=True)
+    if not ordered or limit < 1 or ordered[0][0] < MIN_SIMILARITY:
+        return ()
+    best, _, _, seed = ordered[0]
+    selected = [_hint(seed, "SEMANTIC_CANDIDATE")]
+    if limit == 1:
+        return tuple(selected)
+    # A linked second candidate must still be relevant and in the authorized
+    # set. No expansion through an ungranted intermediate or a second hop.
+    seed_items = _item_subjects(seed)
+    linked = []
+    for score, timestamp, identity, row in ordered[1:]:
+        if score < best - ASSOCIATION_WINDOW:
+            continue
+        linked_weight = 0.
+        if row.world and row.world == seed.world:
+            items = _item_subjects(row) - seed_items
+            for (world, left, right), strength in strengths.items():
+                if world == row.world and ((left in seed_items and right in items)
+                                             or (right in seed_items and left in items)):
+                    linked_weight = max(linked_weight, strength)
+        if linked_weight:
+            linked.append((linked_weight, score, timestamp, identity, row))
+    if linked:
+        row = max(linked, key=lambda item: item[:4])[-1]
+        selected.append(_hint(row, "ASSOCIATIVE_CANDIDATE"))
+    else:
+        for score, _, _, row in ordered[1:]:
+            if score < max(MIN_SIMILARITY, best - SIMILARITY_WINDOW):
+                break
+            selected.append(_hint(row, "SEMANTIC_CANDIDATE"))
+            if len(selected) >= limit:
+                break
+    return tuple(selected[:limit])
+
+
+class SemanticRecallIndex:
+    """One model and a durable digest-keyed cache in Memory, not a new DB.
+
+    Preparation is off the ordinary cognition path. At recall, missing or
+    malformed vectors are ignored, never re-encoded from records on demand.
+    """
+    def __init__(self, db, lock, encoder):
+        import numpy as np
+
+        self.db, self.lock, self.encoder, self.np = db, lock, encoder, np
+
+    def _digest(self, text):
+        return sha256(text.encode("utf-8")).hexdigest()
+
+    def _get(self, texts):
+        keys = tuple(dict.fromkeys(self._digest(text) for text in texts if text))
+        found = {}
+        with self.lock:
+            for i in range(0, len(keys), 256):
+                batch = keys[i:i+256]
+                if not batch:
+                    continue
+                for digest, raw in self.db.execute(
+                    "SELECT digest,vector FROM semantic_recall_vectors WHERE model=? AND digest IN ("
+                    + ",".join("?" for _ in batch) + ")", (self.encoder.identity, *batch)
+                ):
+                    if type(raw) is bytes and len(raw) == 4 * self.encoder.dimensions:
+                        vector = self.np.frombuffer(raw, dtype="<f4")
+                        norm = float(self.np.linalg.norm(vector))
+                        if self.np.isfinite(vector).all() and .98 <= norm <= 1.02:
+                            found[digest] = vector
+        return found
+
+    def _encode(self, texts):
+        matrix = self.np.asarray(self.encoder.encode(texts), dtype="<f4")
+        if matrix.shape != (len(texts), self.encoder.dimensions) or not self.np.isfinite(matrix).all():
+            raise ValueError("invalid semantic vectors")
+        norms = self.np.linalg.norm(matrix, axis=1, keepdims=True)
+        if not self.np.all(norms > 0):
+            raise ValueError("zero semantic vector")
+        return matrix / norms
+
+    def prepare(self, rows):
+        texts = tuple(dict.fromkeys(candidate_text(row) for row in rows))
+        found = self._get(texts)
+        pending = [text for text in texts if text and self._digest(text) not in found]
+        for i in range(0, len(pending), 32):
+            batch = pending[i:i+32]
+            matrix = self._encode(batch)
+            with self.lock:
+                self.db.executemany("INSERT OR REPLACE INTO semantic_recall_vectors VALUES (?,?,?)",
+                    ((self.encoder.identity, self._digest(text), vector.tobytes())
+                      for text, vector in zip(batch, matrix, strict=True)))
+        return len(pending)
+
+    def search(self, rows, query, *, limit, at):
+        if type(query) is not str or not query.strip() or not rows:
+            return ()
+        texts = [candidate_text(row) for row in rows]
+        found = self._get(texts)
+        usable = [(row, found[self._digest(text)]) for row, text in zip(rows, texts, strict=True)
+                  if text and self._digest(text) in found]
+        if not usable:
+            return ()
+        # Exactly one query embedding for this selected TALK episode.
+        vector = self._encode((normalize("NFKC", query)[:512],))[0]
+        matrix = self.np.stack([x for _, x in usable])
+        scores = matrix @ vector
+        allowed = tuple(row for row, _ in usable)
+        refs = tuple(dict.fromkeys(candidate_record_id(row) for row in allowed
+                                   if row.world and candidate_record_id(row)))
+        associations = []
+        if refs:
+            with self.lock:
+                for i in range(0, len(refs), 256):
+                    batch = refs[i:i+256]
+                    associations.extend(self.db.execute(
+                        "SELECT evidence,level,material,product,observed_at FROM memory_association_evidence "
+                        "JOIN experience_index ON experience_index.id=evidence "
+                        "WHERE dream_generation IS NOT NULL AND evidence IN (" + ",".join("?" for _ in batch) + ")", batch))
+        return select_semantic(allowed, scores, association_weights(allowed, associations, at), limit=limit)

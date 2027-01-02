@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {readFileSync} from 'node:fs'
+import {EventEmitter} from 'node:events'
+import {nativeDefense} from './v02_defense.mjs'
 import * as hooks from './bridge_hooks.mjs'
 import {makeEnvelope} from './protocol.mjs'
 import {bodyFence,controlsReleased,terminalAuthorityEffects} from './v02_body_fence.mjs'
@@ -52,7 +54,7 @@ function fixture(operation, mode) {
     if(mode!=='dig-no-marker')markAuthorityReleased()
     if(mode.startsWith('dig-stopped'))throw Error('dig_scope_changed')
   }}
-  const defense=operation==='BRACE'?{
+  let defense=operation==='BRACE'?{
     perform:async(_command,_bound,_current,markDispatched,markAuthorityReleased)=>{
       if(mode==='before')throw Error('defense_unavailable')
       markDispatched();writes++;markAuthorityReleased()
@@ -60,6 +62,34 @@ function fixture(operation, mode) {
     },
     releaseCurrent:()=>mode==='released'
   }:null
+  if(operation==='BRACE'&&mode.startsWith('native-')){
+    // Actual provider and bridge dispatch entry share one exact physical
+    // body, witness and transport; no server contact is used.
+    bot.inventory.slots=Array(46).fill(null)
+    bot.quickBarSlot=0
+    bot.inventory.slots[36]=bot.heldItem
+    if(mode!=='native-main-only')bot.inventory.slots[45]={name:'shield'}
+    else {bot.inventory.slots[36]={name:'shield'};bot.heldItem=bot.inventory.slots[36]}
+    bot.version='1.21.8'
+    bot.entity.metadata={}
+    bot.registry={entitiesByName:{player:{metadataKeys:['living_entity_flags']}}}
+    bot.once=(event,fn)=>{assert.equal(event,'inject_allowed');fn()}
+    bot._client=Object.assign(new EventEmitter(),bot._client)
+    const meta=value=>{
+      bot.entity.metadata[0]=value
+      bot._client.emit('entity_metadata',{entityId:actor.id,metadata:[{key:0,type:'byte',value}]})
+    }
+    bot.activateItem=off=>{
+      assert.equal(off,true);writes++;bot.usingHeldItem=true
+      if(mode==='native-flags')meta(3)
+    }
+    bot.deactivateItem=()=>{
+      writes++;bot.usingHeldItem=false
+      if(mode==='native-flags')meta(0)
+    }
+    defense=nativeDefense(bot,()=>({actor,world:bot.world,level:'overworld',epoch:1}),()=>true,()=>{},async()=>{})
+    witness.defense=defense.read()
+  }
   const env={fence,gather,config:{menu:mode==='active-menu'},menu:null,menuEffects,seenActionIds:new Set(),emit:(type,payload)=>receipts.push(makeEnvelope('native',seq++,type,payload)),
     spawned:true,freshInventory:{currentSelf:()=>true,handKnown:()=>true},sleep:null,pulseReady:true,closing:false,ended:false,parentGone:false,bodyAborted:false,nativeErrorVersion:0,terminalAuthorityEffects,controlsReleased,
     lastLifeTick:0,step:operation==='MOVE'?{admit:current=>mode==='subject-drop'?current.observed_objects?.drops?.[0]?.item==='oak_log':mode!=='before',retireUnissued:()=>mode==='before'}:null,corridor:null,homeProbe:null,bot,actor,
@@ -69,7 +99,7 @@ function fixture(operation, mode) {
     witness,currentMobs,issuedNpc:null,columns:{level:()=> 'overworld',epoch:()=>1},sameEntity:hooks.sameEntity,admitWitnessedEffect:hooks.admitWitnessedEffect,resolveAttackEntity:hooks.resolveAttackEntity,attackableMob:hooks.attackableMob}
   const handler=new Function(...Object.keys(env),entry+'\nreturn handleEffect;')(...Object.values(env))
   const run=async cmd=>{fence.capture(cmd);fence.begin();try{return await handler(cmd)}finally{fence.end()}}
-  return {run,command,receipts,bot,writes:()=>writes,fence,actor}
+  return {run,command,receipts,bot,writes:()=>writes,fence,actor,defense}
 }
 for(const operation of ['MOVE','ATTACK','EAT']) test('only exact pre-effect refusal proves NOT_APPLIED: '+operation,async()=>{
   const pre=fixture(operation,'before')
@@ -228,5 +258,28 @@ test('actual BRACE bridge entry preserves definite refusal and correlated indepe
     assert.equal(f.fence.effectProof('run:after:0',f.actor),null)
     const proof=f.fence.effectProof('run:effect_release:brace_item',f.actor)
     assert.equal(proof?.action_id,mode==='released'?'run:brace_item':undefined)
+  }
+})
+
+
+test('actual bridge and actual defense provider execute offhand input without initial idle metadata',async()=>{
+  for(const mode of ['native-no-flags','native-flags','native-main-only']){
+    const f=fixture('BRACE',mode)
+    await f.run(f.command)
+    const ack=f.receipts[0], proof=f.fence.effectProof('run:effect_release:brace_item',f.actor)
+    if(mode==='native-main-only'){
+      assert.equal(f.writes(),0)
+      assert.equal(ack.dispatch,'NOT_APPLIED')
+      assert.equal(proof,null)
+    }else{
+      assert.equal(f.writes(),2)
+      assert.equal(ack.result,'applied')
+      assert.equal(ack.authority_released,true)
+      assert.deepEqual(proof,{action_id:'run:brace_item',actor:{entity_id:1,spawn_seq:1}})
+      assert.equal(f.defense.used(f.command),mode==='native-flags'?true:null)
+      assert.equal(f.fence.effectProof('other:effect_release:brace_item',f.actor),null)
+      f.fence.invalidate()
+      assert.equal(f.fence.effectProof('run:effect_release:brace_item',f.actor),null)
+    }
   }
 })

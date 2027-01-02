@@ -88,12 +88,12 @@ def test_subject_on_neighboring_height_can_be_offered_from_fresh_body_route(dy, 
     assert not place.reached((0, 64, 6))
 
 
-def test_expired_missing_or_unavailable_subject_cannot_take_a_ranked_slot():
+def test_current_qualified_subject_persists_but_missing_or_unavailable_cannot_take_a_slot():
     cap = capability("MOVE")
     publish(cap, 2, SHEEP)
     assert cap.approach_candidate()
     publish(cap, 67, SHEEP)
-    assert APPROACH_GOAL not in cap.goals and not cap.approach_candidate()
+    assert APPROACH_GOAL in cap.goals and cap.approach_candidate()
     publish(cap, 68, replace(SHEEP, seq=68, subject=None))
     assert APPROACH_GOAL not in cap.goals  # Old unbranded place still works.
     assert next(cap.candidates()).skill.target == "place:68:0:64:6"
@@ -102,14 +102,21 @@ def test_expired_missing_or_unavailable_subject_cannot_take_a_ranked_slot():
     assert not tuple(cap.candidates())
 
 
-def test_later_admitted_sequences_can_expire_the_sample_without_a_new_body_frame():
+def test_unrelated_sequences_preserve_latest_body_grant_actual_withdrawal_removes_candidate():
     cap = capability("MOVE")
     publish(cap, 2, SHEEP)
     assert cap.approach_candidate()
     p = cap.perception
     assert p.receive(Frame(p.self_id, p.session_id, 67, 67, ()))
     assert p.body_sequence == 2
-    assert APPROACH_GOAL in cap.goals and not cap.approach_candidate()
+    assert APPROACH_GOAL in cap.goals and cap.approach_candidate()
+    assert APPROACH_GOAL in {g.goal_id for g in cap.selection_goals()}
+    # A later Body observation actually withdraws the grant.
+    assert p.receive(Frame(p.self_id, p.session_id, 68, 68, (
+        State("BodyHealth", 20), State("StepOpen", 0), State("AtStep", 0),
+        State("StepTarget", None), State("NearbyReady", 1),
+    )))
+    assert not cap.approach_candidate()
     assert APPROACH_GOAL not in {g.goal_id for g in cap.selection_goals()}
 
 
