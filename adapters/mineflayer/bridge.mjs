@@ -1,4 +1,5 @@
 import { clientLanguages, publicDisplayNames } from './v02_display_names.mjs'
+import { prepareMicrosoft, silenceMicrosoftDiagnostics, microsoftDiagnostic, MICROSOFT_BODY_UNVERIFIED } from './v02_microsoft_auth.mjs'
 import { bodyFence, controlsReleased, terminalAuthorityEffects } from './v02_body_fence.mjs'
 import { nativeMenu, menuEffects } from './v02_menu_physical.mjs'
 import { nativePlacedChest, serverPlacedChest } from './v02_placed_chest.mjs'
@@ -55,6 +56,22 @@ import {
   snapshotFromBot
 } from './protocol.mjs'
 
+let config
+try {
+  config = parseArgs(process.argv.slice(2))
+} catch (error) {
+  process.stderr.write('invalid adapter arguments: ' + String(error.message || error) + '\n')
+  process.exit(2)
+}
+
+// Before requiring any auth/debug libraries. Offline behavior is unchanged.
+if(config.auth==='microsoft'){
+  silenceMicrosoftDiagnostics()
+  const failUnexpected=()=>{process.stderr.write('MICROSOFT_ADAPTER_ERROR\n');process.exit(2)}
+  process.once('uncaughtException',failUnexpected)
+  process.once('unhandledRejection',failUnexpected)
+}
+
 const EXPECTED_MINEFLAYER_VERSION = '4.39.0'
 const require = createRequire(import.meta.url)
 const mineflayer = require('mineflayer')
@@ -70,13 +87,6 @@ if (mineflayerPackage.version !== EXPECTED_MINEFLAYER_VERSION) {
   process.exit(2)
 }
 
-let config
-try {
-  config = parseArgs(process.argv.slice(2))
-} catch (error) {
-  process.stderr.write('invalid adapter arguments: ' + String(error.message || error) + '\n')
-  process.exit(2)
-}
 
 const clientDisplayLanguages = clientLanguages(process.env.RELAY_MINECRAFT_CLIENT_ROOT,
   config.version ?? '', (process.env.RELAY_MINECRAFT_LANGUAGES ?? 'ja_jp').split(','))
@@ -109,7 +119,9 @@ function emit (type, payload = {}) {
 }
 
 function emitAdapterError (error) {
-  const message = String(error && error.message ? error.message : error)
+  const message = config.auth==='microsoft'
+    ? microsoftDiagnostic(error,config.port)
+    : String(error && error.message ? error.message : error)
   process.stderr.write(message + '\n')
   emit('adapter_error', { message })
 }
@@ -304,6 +316,25 @@ emit('adapter_started', {
   config
 })
 
+let microsoft=null
+if(config.auth==='microsoft'){
+  try {
+    const prepared=prepareMicrosoft(config)
+    microsoft=prepared.connection
+    // The auth lease remains owned until the Native child exits; pending
+    // upstream auth cannot race an owner's separate profile login.
+    process.once('exit',()=>{try{prepared.release()}catch{}})
+    process.once('SIGTERM',()=>process.exit(143))
+    process.once('SIGINT',()=>process.exit(130))
+    Object.assign(options,microsoft.options)
+  } catch(error){
+    emitAdapterError(error)
+    // Flush the bounded startup diagnostic before exiting, with no game
+    // socket or body authority granted. No device-code text is emitted.
+    await new Promise(resolve=>process.stdout.write('',resolve))
+    process.exit(2)
+  }
+}
 const bot = mineflayer.createBot(options)
 const columns = loadedLifeColumns(bot)
 const playerWindow = config.creation || config.equipment || config.release || config.agro
@@ -378,6 +409,18 @@ const step = config.move === 'observed_steps' ? observedSteps(bot, movePulse, co
 const corridor = config.move === 'home_corridor' ? homeCorridor(bot, columns, movePulse) : null
 const freshInventory = attachRestoreInventoryGate(bot, returning => {
   if (closing || ended || parentGone || bodyAborted) return
+  // Match the authenticated Java session to the server's actual encrypted
+  // body before any spawn observation, fence or action can be granted.
+  if(microsoft&&!microsoft.admits(bot)){
+    microsoft.stop()
+    fence.invalidate()
+    spawned=pulseReady=false
+    bodyAborted=true
+    clearBodyControls()
+    emitAdapterError(new Error(MICROSOFT_BODY_UNVERIFIED))
+    bot.end(MICROSOFT_BODY_UNVERIFIED)
+    return
+  }
   // Keep old coordinates and slots off the wire even on the lifecycle marker.
   if (returning) emitObservation('respawn')
   spawned = true
@@ -629,12 +672,14 @@ bot.on('respawn', () => {
 })
 
 bot.on('error', (error) => {
+  if(microsoft&&!spawned)microsoft.stop()
   nativeErrorVersion++
   fence.clearEffectRelease()
   emitAdapterError(error)
 })
 
 bot.on('end', (reason) => {
+  microsoft?.stop()
   fence.invalidate()
   release?.invalidate()
   menu?.invalidate()
@@ -646,7 +691,9 @@ bot.on('end', (reason) => {
   pulseReady = false
   movePulse.stop()
   spawned = false
-  emit('connection_end', { reason: String(reason || 'connection ended') })
+  const endedReason = config.auth==='microsoft' && !['Server closed','Server shutting down'].includes(reason)
+    ? (closing?'RelaySelf adapter shutdown':'authenticated connection ended') : String(reason || 'connection ended')
+  emit('connection_end', { reason: endedReason })
   if (inputReader !== null) inputReader.close()
   process.exitCode = closing && !parentGone ? 0 : 3
 })
@@ -1027,6 +1074,7 @@ async function handleEffect (command) {
 function handleShutdown () {
   // Latch before any callback can resume; no in-flight command retains authority.
   closing = true
+  microsoft?.stop()
   fence.invalidate()
   pulseReady = false
   try {
@@ -1118,6 +1166,7 @@ inputReader = readline.createInterface({
 
 const lostParent = onParentLoss(bot, movePulse, () => {
   closing = parentGone = true
+  microsoft?.stop()
   fence.invalidate()
   gather?.cancel()
   sleep?.clear()

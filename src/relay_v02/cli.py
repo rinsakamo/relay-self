@@ -308,6 +308,7 @@ async def launch(
                 "outbound Minecraft requires the budgeted Backend",
             )
     private_presentation = isinstance(world, AituberStartup)
+    authenticated_minecraft = isinstance(world, ObservationStartup) and world.auth == "microsoft"
     require(arm_private_aituber == private_presentation,
             "private presentation requires explicit local start")
     if private_presentation and isinstance(backend, LlamaBackend):
@@ -362,7 +363,7 @@ async def launch(
             return dict(status="REJECTED")
         if stop.is_set():
             return dict(status="BUSY")
-        if op == "restart" and isinstance(world, (DevStartup, AituberStartup)):
+        if op == "restart" and (authenticated_minecraft or isinstance(world, (DevStartup, AituberStartup))):
             return dict(status="REJECTED", reason="LOCAL_DEV_START_REQUIRED")
         if op == "restart" and session_id is None:
             return dict(status="REJECTED", reason="NOT_RUNNING")
@@ -384,7 +385,7 @@ async def launch(
                         stop,
                         on_active,
                         interval=interval,
-                        timeout=120 if private_presentation else (60 if profile_preparation else 10),
+                        timeout=120 if private_presentation else (60 if profile_preparation else (30 if authenticated_minecraft else 10)),
                         profile_preparation=profile_preparation,
                         budget_targets=budget_targets,
                         backup_options=backup_options,
@@ -393,7 +394,7 @@ async def launch(
                         idle_explore_seconds=idle_explore_seconds,
                     )
                 except (ConnectionError, ExceptionGroup) as exc:
-                    if stop.is_set() or isinstance(world, (DevStartup, AituberStartup)):
+                    if stop.is_set() or authenticated_minecraft or isinstance(world, (DevStartup, AituberStartup)):
                         raise  # One explicitly armed DEV launch never reconnects or retries.
                     if (
                         active_since is not None
@@ -562,6 +563,8 @@ def main():
                 require(lan is None and isinstance(world, ObservationStartup),
                         "Paper management needs a local Minecraft target")
                 directory = (args.config.parent / args.paper_directory).resolve(strict=True)
+                require(world.auth == "offline",
+                        "managed Paper does not yet bind authenticated generations; use explicitly owned local Paper")
                 require(not (directory.is_relative_to(root) or root.is_relative_to(directory)),
                         "Paper directory must be separate from the Self directory")
                 console_options.update(

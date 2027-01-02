@@ -349,3 +349,11 @@ PYTHONPATH=src:. pytest tests/test_v02_e12_world_display_names.py
 ```
 The optional actual-language case requires the environment configured as
 above; without it the English/no-Japanese case still runs.
+
+## Optional explicitly authenticated local Java Body
+
+The original offline isolated adapter is unchanged by default. See
+[owner-local Java authentication and Native mode](account/README.md) for
+the manual profile setup and the opt-in authenticated, owned loopback
+Paper connection. No login credential or account UUID is placed in the
+Native wire/config; a genuine session is verified before spawn admission.

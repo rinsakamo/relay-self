@@ -26,6 +26,7 @@ class ObservationStartup:
     port: int
     username: str
     life_view: str = field(default="off", kw_only=True)
+    auth: str = field(default="offline", kw_only=True)
 
     def __post_init__(self):
         require(
@@ -38,6 +39,11 @@ class ObservationStartup:
         )
 
         require(self.life_view in ("off", "v1", "paper_home_v1", "paper_home_return_v1"), "invalid Minecraft life view")
+        require(
+            self.auth in ("offline", "microsoft") and (self.auth == "offline" or
+                (self.port >= 1024 and self.life_view != "paper_home_return_v1")),
+            "Microsoft requires isolated local Java profile and no legacy return binding",
+        )
 
     def native(
         self, chat="off", move="off", *, creation="off", gather="off",
@@ -47,7 +53,7 @@ class ObservationStartup:
 
         return MineflayerLaunchConfig(
             host="127.0.0.1", port=self.port, username=self.username, version="1.21.8",
-            chat=chat, move=move, life_view=self.life_view, creation=creation, gather=gather,
+            auth=self.auth, chat=chat, move=move, life_view=self.life_view, creation=creation, gather=gather,
             sleep=sleep, release=release, equipment=equipment, look=look, agro=agro,
             **({"menu": True, "menu_extended": menu_extended} if menu else {}),
         )
@@ -164,6 +170,9 @@ def configured_world(data, backend_type, *, return_binding=None):
     )
     settings = data[kind]
     fields = {"isolated_dev", "port", "username"}
+    if isinstance(settings, dict) and "auth" in settings:
+        require(settings["auth"] in ("offline", "microsoft"), "invalid Minecraft authentication mode")
+        fields.add("auth")
     if isinstance(settings, dict) and "life_view" in settings:
         require(settings["life_view"] in ("v1", "paper_home_v1", "paper_home_return_v1"), "invalid Minecraft life view")
         fields.add("life_view")
@@ -186,7 +195,8 @@ def configured_world(data, backend_type, *, return_binding=None):
     if kind == "minecraft_observe":
         require(backend_type == "mock", "observation DEV requires the mock Backend")
         return ObservationStartup(
-            settings["port"], settings["username"], life_view=settings.get("life_view", "off")
+            settings["port"], settings["username"], life_view=settings.get("life_view", "off"),
+            auth=settings.get("auth", "offline"),
         )
     ops = settings["operations"]
     require(
@@ -199,6 +209,7 @@ def configured_world(data, backend_type, *, return_binding=None):
         settings["port"], settings["username"], frozenset(ops), settings["chat"],
         settings.get("move", "off"), life_view=settings.get("life_view", "off"),
         return_binding=return_binding, menu_view=settings.get("menu_view", "off"),
+        auth=settings.get("auth", "offline"),
     )
     if world.sends:
         backend = data.get("llama_cpp")

@@ -75,11 +75,13 @@ class MineflayerObservationBody:
         *,
         bridge_path: Path | None = None,
         node_executable: str = "node",
-        startup_timeout_s: float = 8,
+        startup_timeout_s: float | None = None,
         allow_respawn: bool = False,
     ):
         if config.host != "127.0.0.1":
             raise ValueError("B2 observation DEV requires an isolated IPv4 loopback world")
+        if startup_timeout_s is None:
+            startup_timeout_s = 30 if config.auth == "microsoft" else 8
         if type(startup_timeout_s) not in (int, float) or not 0 < startup_timeout_s <= 30:
             raise ValueError("invalid B2 startup timeout")
         if type(allow_respawn) is not bool:
@@ -161,6 +163,13 @@ class MineflayerObservationBody:
             if isinstance(event, MineflayerAdapterErrorMessage):
                 if event.message == f"connect ECONNREFUSED 127.0.0.1:{self.config.port}":
                     raise PaperUnavailable("local Paper connection refused")
+                if self.config.auth == "microsoft" and event.message in {
+                    "MICROSOFT_AUTH_REQUIRED", "MICROSOFT_PROFILE_MISMATCH",
+                    "MICROSOFT_AUTH_CACHE_UNSAFE", "MICROSOFT_AUTH_CACHE_BUSY",
+                    "MICROSOFT_TARGET_UNVERIFIED", "MICROSOFT_BODY_UNVERIFIED",
+                    "MICROSOFT_ADAPTER_ERROR", "MICROSOFT_AUTH_STOPPED",
+                }:
+                    raise ConnectionError(event.message)
                 raise ConnectionError("Mineflayer adapter error")
             if isinstance(event, MineflayerEntityHurt):
                 # A raw damage event is not a qualified v0.2 Threat observation.

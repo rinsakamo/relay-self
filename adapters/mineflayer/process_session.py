@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -148,8 +149,15 @@ class MineflayerProcessSession:
             )
 
         try:
+            # Do not allow inherited Node debug/preload options to print
+            # Microsoft account responses or tokens before native redaction.
+            env_options = {}
+            if config.auth == "microsoft":
+                blocked = {"DEBUG", "DEBUG_COLORS", "NODE_DEBUG", "NODE_OPTIONS"}
+                env_options["env"] = {key: value for key, value in os.environ.items() if key not in blocked}
             process = await asyncio.create_subprocess_exec(
                 *config.argv(bridge, node_executable=node_executable),
+                **env_options,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=None,
@@ -180,6 +188,9 @@ class MineflayerProcessSession:
                 "Mineflayer bridge did not produce adapter_started"
             )
 
+        if config.auth == "microsoft" and started.config != config:
+            await session.terminate()
+            raise MineflayerProcessStartError("authenticated Mineflayer launch mismatch")
         session._started = started
         return session
 

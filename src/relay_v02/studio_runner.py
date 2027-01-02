@@ -460,7 +460,7 @@ async def studio_session(
                 runtime_task = asyncio.create_task(start(
                     root, backend, body, stop, active, locked=True, control=runtime_window,
                     interval=interval, backup_options=backup_options,
-                    timeout=120 if profile_preparation else 10,
+                    timeout=120 if profile_preparation else (30 if getattr(world.activity, "auth", None) == "microsoft" else 10),
                     profile_preparation=profile_preparation, budget_targets=budget_targets,
                     semantic_recall_model_dir=model_dir, idle_explore_seconds=idle_explore_seconds,
                 ))

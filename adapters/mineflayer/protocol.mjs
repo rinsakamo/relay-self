@@ -138,6 +138,9 @@ export function parseArgs (argv) {
       config.port = parsePort(value)
     } else if (key === '--username') {
       config.username = requireText('username', value)
+    } else if (key === '--auth') {
+      if(config.auth!==undefined||!['offline','microsoft'].includes(value))throw new Error('invalid explicit authentication mode')
+      config.auth=value
     } else if (key === '--chat') {
       if (config.chat !== undefined || !['receive', 'reply_public'].includes(value)) {
         throw new Error('invalid chat mode')
@@ -182,6 +185,10 @@ export function parseArgs (argv) {
       throw new Error('unknown argument: ' + key)
     }
   }
+
+  if(config.auth==='microsoft'&&(config.host!=='127.0.0.1'||config.port<1024||
+    config.port===25565||config.version!=='1.21.8'||!/^[A-Za-z0-9_]{3,16}$/.test(config.username)||
+    config.life_view==='paper_home_return_v1'))throw new Error('Microsoft mode requires isolated local Java profile and no legacy return binding')
 
   if ((config.chat || config.gather) && (config.host !== '127.0.0.1' || config.port === 25565 || config.version !== '1.21.8')) {
     throw new Error('chat and gather require a dedicated loopback DEV world')

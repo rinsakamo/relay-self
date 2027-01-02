@@ -149,6 +149,7 @@ class MineflayerLaunchConfig:
     agro: bool = False
     menu: bool = False
     menu_extended: bool = False
+    auth: str = "offline"
 
     def __post_init__(self) -> None:
         _require_text("host", self.host)
@@ -156,6 +157,12 @@ class MineflayerLaunchConfig:
         _require_text("username", self.username)
         if self.version is not None:
             _require_text("version", self.version)
+        if self.auth not in ("offline", "microsoft") or self.auth == "microsoft" and (
+            self.host != "127.0.0.1" or self.port < 1024 or self.port == 25565
+            or self.version != "1.21.8" or not re.fullmatch(r"[A-Za-z0-9_]{3,16}", self.username)
+            or self.life_view == PAPER_HOME_RETURN_VIEW
+        ):
+            raise MineflayerAdapterProtocolError("invalid isolated Microsoft authentication mode")
         if self.chat != "off" and (
             self.chat not in ("receive", "reply_public")
             or self.host != "127.0.0.1"
@@ -245,6 +252,8 @@ class MineflayerLaunchConfig:
         ]
         if self.version is not None:
             values.extend(["--version", self.version])
+        if self.auth == "microsoft":
+            values.extend(["--auth", "microsoft"])
         if self.chat != "off":
             values.extend(["--chat", self.chat])
         if self.move != "off":
@@ -2328,8 +2337,10 @@ def _decode_launch_config(value: object) -> MineflayerLaunchConfig:
     _require_exact_keys(
         "adapter config",
         payload,
-        {"host", "port", "username", "version"} | (payload.keys() & {"chat", "move", "life_view", "creation", "gather", "sleep", "release", "equipment", "look", "agro", "menu", "menu_extended"}),
+        {"host", "port", "username", "version"} | (payload.keys() & {"chat", "move", "life_view", "creation", "gather", "sleep", "release", "equipment", "look", "agro", "menu", "menu_extended", "auth"}),
     )
+    if "auth" in payload and payload["auth"] not in ("offline", "microsoft"):
+        raise MineflayerAdapterProtocolError("unexpected explicit authentication mode")
     if "move" in payload and payload["move"] not in _MOVE_MODES:
         raise MineflayerAdapterProtocolError("invalid MOVE startup mode")
     if "life_view" in payload and payload["life_view"] not in _LIFE_VIEWS:
@@ -2367,6 +2378,7 @@ def _decode_launch_config(value: object) -> MineflayerLaunchConfig:
         look=payload.get("look", False),
         agro=payload.get("agro", False),
         menu=payload.get("menu", False), menu_extended=payload.get("menu_extended", False),
+        auth=payload.get("auth", "offline"),
     )
 
 
