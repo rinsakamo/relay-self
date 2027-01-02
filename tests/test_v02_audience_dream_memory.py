@@ -1,8 +1,11 @@
 """Audience identity, source-bound recall cues and isolated ordinary DREAM."""
 import json
+from dataclasses import replace
 from uuid import uuid4
 
-from relay_v02.calibration import viewer_claim_calibration_input
+import pytest
+
+from relay_v02.calibration import viewer_claim_calibration_input, viewer_dream_calibration_input
 from relay_v02.dialogue_memory import DialogueClaim
 from relay_v02.disclosure import SharedContext
 from relay_v02.llama_think import dream_payload, reply_payload
@@ -10,7 +13,7 @@ from relay_v02.memory import memory
 from relay_v02.plugins import Ref
 from relay_v02.state import Continuity
 from relay_v02.storage import create
-from relay_v02.think import DreamInput, parse_dream, parse_reply
+from relay_v02.think import DreamInput, inspect_dialogue_dream, parse_dream, parse_reply
 from test_v02_e6_dialogue_memory import contact
 
 
@@ -74,8 +77,11 @@ def test_unclaimed_source_dream_recovery_and_cutoff(tmp_path):
         assert row.record_id == raw_id and row.claim is None
         req = dream_input(sid, dream_session, row)
         wire = dream_payload(req, model="fixture", max_tokens=256)
-        assert not any(k in wire["response_format"]["schema"]["properties"]["result"]["properties"]
-                       for k in ("changes", "evaluated_ids", "evaluated_experience_refs"))
+        variants = wire["response_format"]["schema"]["properties"]["result"]["anyOf"]
+        assert all(set(branch["properties"]) == {"ref", "claim", "cues"} for branch in variants)
+        assert variants[0]["properties"]["claim"] == {"type": "null"}
+        assert variants[0]["properties"]["cues"]["maxItems"] == 0
+        assert variants[1]["properties"]["claim"]["type"] == "object"
         assert a not in str(row.view()) and route not in str(row.view())
         assert dream_result(req, claim=dict(attribute="名前", value="捏造", quote="名前は捏造。")) is None
         assert dream_result(req, cues=("偽の名前",)) is None
@@ -216,3 +222,65 @@ def test_verified_viewer_account_remains_required_for_dreamed_claim(tmp_path):
         for seq, acct in enumerate((account, other, None), start=2):
             result = db.dialogue_facts(bound(seq, acct, "名前は何？"), disclosure=grant)
             assert [r.value for r in result] == (["ミナ"] if acct == account else [])
+
+def test_existing_viewer_report_schema_and_diagnostic_noop():
+    req = viewer_dream_calibration_input()
+    props = dream_payload(req, model="fixture", max_tokens=256)["response_format"]["schema"]
+    result = props["properties"]["result"]
+    assert result["properties"]["claim"] == {"type": "null"}
+    assert result["properties"]["cues"]["maxItems"] == 3
+    assert result["required"] == ["ref", "claim", "cues"]
+    parsed, status = inspect_dialogue_dream(
+        req, '{"result":{"ref":"dialogue:1","claim":null,"cues":[]}}')
+    assert parsed is not None and not parsed.dialogue_cues
+    assert status == {"status": "NO_OP", "claim_shape": "NULL",
+                      "proposed_cues": 0, "accepted_cues": 0}
+    raw = json.dumps({"result": {"ref": "dialogue:1", "claim": None, "cues": ["岩壁で運動"]}})
+    parsed, status = inspect_dialogue_dream(req, raw)
+    assert parse_dream(req, raw) == parsed and parsed.dialogue_cues == ("岩壁で運動",)
+    assert status == {"status": "CUES_VALID", "claim_shape": "NULL",
+                      "proposed_cues": 1, "accepted_cues": 1}
+    assert "岩壁" not in str(status)
+
+
+@pytest.mark.parametrize(("raw", "status"), [
+    ('{', "INVALID_JSON"),
+    ('{"result":{},"result":{}}', "INVALID_JSON"),
+    ('{"result":[]}', "INVALID_ROOT"),
+    ('{"result":{"ref":"dialogue:2","claim":null,"cues":[]}}', "INVALID_BINDING"),
+    ('{"result":{"ref":"dialogue:1","claim":null,"cues":"x"}}', "INVALID_CUE_TYPE"),
+    ('{"result":{"ref":"dialogue:1","claim":{},"cues":["x"]}}', "EXISTING_CLAIM_REPLACEMENT"),
+    ('{"result":{"ref":"dialogue:1","claim":null,"cues":["x","x"]}}', "INVALID_CUES"),
+    ('{"result":{"ref":"dialogue:1","claim":null,"cues":[" "]}}', "INVALID_CUES"),
+    ('{"result":{"ref":"dialogue:1","claim":null,"cues":[5]}}', "INVALID_CUES"),
+])
+def test_invalid_dream_output_diagnostic_retains_rejection(raw, status):
+    req = viewer_dream_calibration_input()
+    result, diagnostic = inspect_dialogue_dream(req, raw)
+    assert result is None and parse_dream(req, raw) is None
+    assert diagnostic["status"] == status and diagnostic["accepted_cues"] == 0
+
+
+def test_unreported_viewer_dream_claim_or_noop_and_no_unbound_cues():
+    original = viewer_dream_calibration_input()
+    req = replace(original, dialogue_ref=replace(original.dialogue_ref, claim=None))
+    report = original.dialogue_ref.claim
+    claim = {k: getattr(report, k) for k in ("attribute", "value", "quote")}
+    wire = dream_payload(req, model="fixture", max_tokens=256)
+    branches = wire["response_format"]["schema"]["properties"]["result"]["anyOf"]
+    assert branches[0]["properties"]["claim"] == {"type": "null"}
+    assert branches[0]["properties"]["cues"]["maxItems"] == 0
+    assert branches[1]["properties"]["claim"]["type"] == "object"
+    for proposal, cues, status, valid in (
+            (None, [], "NO_OP", True),
+            (None, ["趣味"], "CUES_WITHOUT_REPORT", False),
+            (claim, [], "CLAIM_ONLY", True),
+            (claim, ["趣味"], "CUES_VALID", True),
+            ({**claim, "quote": "無関係なボルダリング"}, [], "CLAIM_NOT_SOURCE_BOUND", False),
+            ({"attribute":"趣味"}, [], "INVALID_CLAIM_SHAPE", False)):
+        raw = json.dumps({"result": {"ref": "dialogue:1", "claim": proposal, "cues": cues}})
+        result, diagnostic = inspect_dialogue_dream(req, raw)
+        assert (result is not None) is valid
+        assert parse_dream(req, raw) == result
+        assert diagnostic["status"] == status
+        assert diagnostic["accepted_cues"] == (len(cues) if valid else 0)

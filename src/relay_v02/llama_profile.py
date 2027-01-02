@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -18,7 +19,7 @@ from .calibration import (
 )
 from .llama_backend import BUILD, CONTEXT, SWA_FIXED_BUILD, validate_engine
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
-from .think import parse_dream, parse_question, parse_reply
+from .think import inspect_dialogue_dream, parse_dream, parse_question, parse_reply
 
 
 async def _sample(handle):
@@ -108,9 +109,17 @@ async def measure_llama_profile(backend, configuration):
     record("THINK", viewer.prompt, usage)
     viewer_dream = viewer_dream_calibration_input()
     raw, usage = await _sample(backend.begin_dream(viewer_dream, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
-    parsed = parse_dream(viewer_dream, raw)
-    if parsed is None or not parsed.dialogue_cues:
-        raise ValueError("invalid calibration viewer DREAM cue result")
+    parsed, diagnostic = inspect_dialogue_dream(viewer_dream, raw)
+    if parsed is None:
+        raise ValueError(f"invalid calibration viewer DREAM cue result: {diagnostic}")
+    # This profile measures structural compatibility and budget, not whether
+    # the model chooses a useful optional tag. Keep this distinct from the
+    # positive semantic DREAM experiment and never treat an empty tag as one.
+    if not parsed.dialogue_cues:
+        logging.getLogger(__name__).warning(
+            "Viewer DREAM calibration structurally valid; cue production unverified: %s", diagnostic)
+    else:
+        logging.getLogger(__name__).info("Viewer DREAM calibration cue output: %s", diagnostic)
     record("THINK", viewer_dream.prompt, usage)
 
     # Store only the largest span observed to succeed, not 8192 as a claimed
@@ -154,7 +163,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v24-viewer-dream-cues:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v25-viewer-dream-contract:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     if engine_build == SWA_FIXED_BUILD:

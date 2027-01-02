@@ -647,3 +647,27 @@ def test_v18_partial_append_never_publishes_profile(tmp_path, failed_probe):
             await backend.close()
 
     asyncio.run(case())
+
+def test_viewer_dream_valid_noop_measures_structure_not_tags(tmp_path, caplog):
+    class NoOpDream(FakeLlama):
+        def _http(self, path, payload=None):
+            response = super()._http(path, payload)
+            if path == "/v1/chat/completions" and len(self.probes) == 20:
+                response["choices"][0]["message"]["content"] = (
+                    '{"result":{"ref":"dialogue:1","claim":null,"cues":[]}}'
+                )
+            return response
+
+    async def case():
+        backend = NoOpDream()
+        await backend.connect()
+        try:
+            profile = llama_profile_preparation(tmp_path, RIG)
+            measured = await profile.prepare(backend)
+            assert len(backend.probes) == len(measured.samples) == 20
+            assert profile.store.load(await profile.identify(backend)) == measured
+        finally:
+            await backend.close()
+
+    asyncio.run(case())
+    assert "cue production unverified" in caplog.text and "'status': 'NO_OP'" in caplog.text

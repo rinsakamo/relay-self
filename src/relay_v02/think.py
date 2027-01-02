@@ -1,6 +1,7 @@
 """Structured results for the ordinary shared THINK path."""
 
 import json
+import logging
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -1047,7 +1048,70 @@ def _parse_hypotheses(source, raw, limit, inspection_refs):
         return None
 
 
+def inspect_dialogue_dream(source, raw):
+    """One viewer DREAM parser; return the result and content-free diagnostics.
+
+    The status distinguishes an invalid response from a valid no-op, new
+    report, or cue-producing review. Diagnostics are never memory or authority.
+    """
+    from .semantic_recall import validate_cues
+
+    diagnostic = dict(status="INVALID_OUTPUT", claim_shape="UNKNOWN",
+                      proposed_cues=None, accepted_cues=0)
+    if source.dialogue_ref is None or not isinstance(raw, str) or len(raw) > MAX_OUTPUT_CHARS:
+        return None, diagnostic
+
+    def reject(reason):
+        diagnostic["status"] = reason
+        return None, diagnostic
+
+    try:
+        doc = json.loads(raw, object_pairs_hook=_object, parse_constant=_constant)
+    except (ValueError, TypeError, RecursionError):
+        return reject("INVALID_JSON")
+    if not isinstance(doc, dict) or set(doc) != {"result"} or type(doc["result"]) is not dict:
+        return reject("INVALID_ROOT")
+    main = doc["result"]
+    if "claim" in main:
+        diagnostic["claim_shape"] = ("NULL" if main["claim"] is None else
+                                     "OBJECT" if type(main["claim"]) is dict else "OTHER")
+    if type(main.get("cues")) is list:
+        diagnostic["proposed_cues"] = len(main["cues"])
+    if set(main) != {"ref", "claim", "cues"} or main["ref"] != "dialogue:1":
+        return reject("INVALID_BINDING")
+    if type(main["cues"]) is not list:
+        return reject("INVALID_CUE_TYPE")
+    raw_claim = main["claim"]
+    claim = None
+    if raw_claim is not None:
+        if source.dialogue_ref.claim is not None:
+            return reject("EXISTING_CLAIM_REPLACEMENT")
+        if type(raw_claim) is not dict or set(raw_claim) != {"attribute", "value", "quote"}:
+            return reject("INVALID_CLAIM_SHAPE")
+        try:
+            claim = DialogueClaim(**raw_claim)
+        except (ValueError, TypeError):
+            return reject("INVALID_CLAIM_VALUE")
+        if not reported_sentence(source.dialogue_ref.text, claim.quote):
+            return reject("CLAIM_NOT_SOURCE_BOUND")
+    cues = tuple(main["cues"])
+    if cues and source.dialogue_ref.claim is None and claim is None:
+        return reject("CUES_WITHOUT_REPORT")
+    if cues and not validate_cues((("dialogue:1", cues),), {"dialogue:1"}):
+        return reject("INVALID_CUES")
+    diagnostic.update(status="CUES_VALID" if cues else "CLAIM_ONLY" if claim else "NO_OP",
+                      accepted_cues=len(cues))
+    return DreamResult(source, (), (), dialogue_claim=claim, dialogue_cues=cues), diagnostic
+
+
 def parse_dream(source, raw):
+    if source.dialogue_ref is not None:
+        result, diagnostic = inspect_dialogue_dream(source, raw)
+        logging.getLogger(__name__).log(
+            logging.INFO if result is not None else logging.WARNING,
+            "Viewer DREAM result: %s", diagnostic,
+            extra={"viewer_dream_diagnostic": diagnostic})
+        return result
     if not isinstance(raw, str) or len(raw) > MAX_OUTPUT_CHARS:
         return None
     try:
@@ -1055,25 +1119,6 @@ def parse_dream(source, raw):
         if not isinstance(doc, dict) or set(doc) != {"result"}:
             return None
         main = doc["result"]
-        if source.dialogue_ref is not None:
-            from .semantic_recall import validate_cues
-
-            if (type(main) is not dict or set(main) != {"ref", "claim", "cues"}
-                    or main["ref"] != "dialogue:1" or type(main["cues"]) is not list):
-                return None
-            raw_claim = main["claim"]
-            claim = None
-            if raw_claim is not None:
-                if source.dialogue_ref.claim is not None or type(raw_claim) is not dict or set(raw_claim) != {"attribute", "value", "quote"}:
-                    return None
-                claim = DialogueClaim(**raw_claim)
-                if not reported_sentence(source.dialogue_ref.text, claim.quote):
-                    return None
-            cues = tuple(main["cues"])
-            if cues and (source.dialogue_ref.claim is None and claim is None
-                         or not validate_cues((("dialogue:1", cues),), {"dialogue:1"})):
-                return None
-            return DreamResult(source, (), (), dialogue_claim=claim, dialogue_cues=cues)
         experience = dict(source.experience_refs)
         fields = {"evaluated_ids", "changes"}
         if experience:

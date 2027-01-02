@@ -673,7 +673,7 @@ def viewer_dream_calibration_input():
     from .dialogue_memory import DialogueClaim, DreamDialogue
 
     self_id, session = _id(920), _id(921)
-    report = DialogueClaim("名前", "ミナ", "わたしの名前はミナだよ。")
+    report = DialogueClaim("趣味", "ボルダリング", "わたしの趣味はボルダリングだよ。")
     dialogue = DreamDialogue(f"{_id(922)}:{_id(923)}", session, "a"*64, report.quote, report)
     owner = SimpleNamespace(self_id=self_id, session_id=session, body_epoch=1, body_sequence=5)
     state = SimpleNamespace(generation=2, understanding=_notes(()),

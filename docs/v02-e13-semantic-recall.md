@@ -189,5 +189,12 @@ retrieve such records.
 
 The changed ordinary TALK and private viewer DREAM schemas add calibration
 probes 19 and 20 after the existing 18; profile signature
-`llama-profile-v24-viewer-dream-cues`. They verify actual extraction and
-nonempty viewer cues rather than accepting any well-formed JSON.
+`llama-profile-v25-viewer-dream-contract`. Probe 19 qualifies actual
+self-report extraction; probe 20 qualifies the same viewer DREAM parser with
+the schema's claim/source constraints. With an existing report, claim is
+always null. Without a report, null claim permits only empty cues.
+Valid empty cues are a structural qualification, not evidence of a useful
+tag. Bounded content-free diagnostic status distinguishes invalid JSON,
+claim/source/cue rejection, a valid no-op and a nonempty cue result. Actual
+retrieval improvement requires separately observing nonempty accepted cues and
+answering the same questions before/after ordinary DREAM.
