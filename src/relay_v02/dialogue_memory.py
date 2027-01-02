@@ -51,24 +51,17 @@ def reported_sentence(text, quote):
     return False
 
 
-def declarative_quotes(text):
-    """Exact source-derived bounded sentence choices, not generated prose.
+def has_reported_sentence(text):
+    """Eligible source contains a nonempty non-question span.
 
-    Keep the terminal punctuation as one option and the same complete
-    sentence without it as another. Interrogative spans are never offered.
-    This is a mechanical form check, not semantic self-report recognition.
+    The model may select a bounded verbatim excerpt of a long/multi-sentence
+    report. Exact membership and question boundaries are checked against the
+    immutable accepted source again, not inferred from the generated excerpt.
     """
-    if not isinstance(text, str):
-        return ()
-    choices = []
-    for match in finditer(r"[^。.!?！？]+[。.!?！？]*", text):
-        sentence = match.group().strip()
-        if any(ch in sentence for ch in "?？"):
-            continue
-        for quote in (sentence, sentence.rstrip("。.!！")):
-            if _clean(quote, DIALOGUE_QUOTE_CHARS) and quote not in choices:
-                choices.append(quote)
-    return tuple(choices)
+    return isinstance(text, str) and any(
+        match.group().strip() and not any(ch in match.group() for ch in "?？")
+        for match in finditer(r"[^。.!?！？]+[。.!?！？]*", text)
+    )
 
 
 def viewer_fact_views(facts):

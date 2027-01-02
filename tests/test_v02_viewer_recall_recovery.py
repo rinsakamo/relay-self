@@ -8,7 +8,7 @@ import json
 import shutil
 
 from relay_v02.calibration import viewer_claim_calibration_input
-from relay_v02.dialogue_memory import declarative_quotes
+from relay_v02.dialogue_memory import has_reported_sentence, reported_sentence
 from relay_v02.llama_think import reply_payload
 from relay_v02.memory import memory
 from relay_v02.perception import State
@@ -22,16 +22,24 @@ from test_v02_c2_dream import DreamBackend
 from test_v02_e9_automatic_talk import TalkProxy, close, ends, make_world, running
 
 
-def test_finite_quote_and_viewer_evidence_contract():
+def test_source_span_and_viewer_evidence_contract():
     # No language dictionary or model-inferred identity. A question can
     # contain a name without being an accepted self-report.
-    assert declarative_quotes("海は好きだったかな？ わたしの趣味は陶芸。") == (
-        "わたしの趣味は陶芸。", "わたしの趣味は陶芸")
-    assert declarative_quotes("名前？") == ()
+    assert has_reported_sentence("海は好きだったかな？ わたしの趣味は陶芸。")
+    assert not has_reported_sentence("名前？")
+    assert reported_sentence("海は好きだったかな？ わたしの趣味は陶芸。", "趣味は陶芸")
+    assert not reported_sentence("海は好きだったかな？ わたしの趣味は陶芸。", "海は好き")
+    assert not reported_sentence("海は好きだったかな？ わたしの趣味は陶芸。", "かな？ わたしの趣味")
+    assert has_reported_sentence("長い報告です、"*30+"趣味は陶芸。")
     claim = viewer_claim_calibration_input()
     schema = reply_payload(claim, model="fixture", max_tokens=256)["response_format"]["schema"]
     quote = schema["anyOf"][0]["properties"]["claim"]["anyOf"][1]["properties"]["quote"]
-    assert quote["enum"] == list(declarative_quotes(claim.binding.speech.text))
+    assert quote["type"] == "string" and quote["maxLength"] == 64
+    # Partial exact quotes are legitimate, including in long sentences. The
+    # actual TALK parser still rejects fabricated content before persistence.
+    partial = dict(next="END", claim=dict(attribute="名前", value="ミナ", quote="名前はミナ"),
+                   say=dict(kind="OPEN", refs=[], speech="こんにちは。"))
+    assert parse_reply(claim, json.dumps(partial, ensure_ascii=False)).dialogue_claim_status == "PROPOSED"
     malformed = dict(next="END", claim=dict(attribute="名前", value="ミナさん", quote=claim.binding.speech.text),
                      say=dict(kind="OPEN", refs=[], speech="こんにちは。"))
     parsed = parse_reply(claim, json.dumps(malformed, ensure_ascii=False))
@@ -101,7 +109,7 @@ class ReviewFixture(DreamBackend):
                     # Same malformed result as the previous real model
                     # failure condition: value is not an original substring.
                     value = "星空を見ること" if self.star_attempts == 1 else "星空を見る"
-                    claim = dict(attribute="趣味", value=value, quote=text)
+                    claim = dict(attribute="趣味", value=value, quote="星空を見るのが好き")
                     cues = ["天体観測"]
                 elif "工作" in text:
                     claim = dict(attribute="趣味", value="工作", quote=text)

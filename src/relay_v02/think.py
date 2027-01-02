@@ -23,7 +23,7 @@ from .dialogue_memory import (
     DialogueClaim,
     DialogueFact,
     DreamDialogue,
-    declarative_quotes,
+    reported_sentence,
     viewer_fact_views,
 )
 from .failure_review import FailureEvidence
@@ -717,8 +717,7 @@ def parse_reply(source, raw):
                 if not isinstance(proposed, dict) or set(proposed) != {"attribute", "value", "quote"}:
                     raise ValueError("invalid claim shape")
                 claim = DialogueClaim(**proposed)
-                if (claim.validate(source.binding.speech) is False
-                        or source.binding.talk is not None and claim.quote not in declarative_quotes(source.binding.speech.text)):
+                if claim.validate(source.binding.speech) is False:
                     raise ValueError("claim not grounded")
                 claim_status = "PROPOSED"
             except (TypeError, ValueError):
@@ -1099,7 +1098,7 @@ def inspect_dialogue_dream(source, raw):
             claim = DialogueClaim(**raw_claim)
         except (ValueError, TypeError):
             return reject("INVALID_CLAIM_VALUE")
-        if claim.quote not in declarative_quotes(source.dialogue_ref.text):
+        if not reported_sentence(source.dialogue_ref.text, claim.quote):
             return reject("CLAIM_NOT_SOURCE_BOUND")
     cues = tuple(main["cues"])
     if cues and source.dialogue_ref.claim is None and claim is None:

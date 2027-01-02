@@ -9,7 +9,7 @@ from .dialogue_memory import (
     DIALOGUE_ATTRIBUTE_CHARS,
     DIALOGUE_QUOTE_CHARS,
     DIALOGUE_VALUE_CHARS,
-    declarative_quotes,
+    has_reported_sentence,
 )
 from .imagine import IMAGINE_MAX_HYPOTHESES
 from .llama_talk_prompt import shared_talk_wire
@@ -78,13 +78,13 @@ def reply_schema(presented_ids):
 
 
 def _viewer_claim_shape(text):
-    quotes = declarative_quotes(text)
-    if not quotes:
+    if not has_reported_sentence(text):
         return None
-    # No model-generated quotation: only actual source sentences can be
-    # returned. Semantic attribute and literal value remain model-selected.
+    # A bounded excerpt can be an entire sentence or a contiguous part of
+    # it. Enumerating every possible span would grow quadratically. The same
+    # source-bound parser and Memory admission validate the actual text.
     return _record(attribute=_bounded_text(DIALOGUE_ATTRIBUTE_CHARS),
-                   value=_bounded_text(DIALOGUE_VALUE_CHARS), quote={"enum": list(quotes)})
+                   value=_bounded_text(DIALOGUE_VALUE_CHARS), quote=_bounded_text(DIALOGUE_QUOTE_CHARS))
 
 
 def shared_reply_schema(source):
@@ -221,15 +221,15 @@ def compact_talk_instructions(source):
         parts.append("Optional recent={heard,replied}: briefly express what the viewer meant and what you replied, from their proper roles, "
                      "not copied wording or new claims. Use null/omit if uncertain, trivial or already represented by claim. "
                      "On later segments heard=null. Preserve questions, negation, quotation and uncertainty.")
-    if source.dialogue_claim_enabled and not declarative_quotes(source.binding.speech.text):
-        parts.insert(1, "No complete declarative source span is offered: claim=null. Answer the viewer's question normally.")
+    if source.dialogue_claim_enabled and not has_reported_sentence(source.binding.speech.text):
+        parts.insert(1, "No non-question source span is available: claim=null. Answer the viewer's question normally.")
     elif source.dialogue_claim_enabled:
         parts.insert(1, "First fill claim from speech.quote BEFORE composing say. For an explicit viewer self-report "
                         "(including their name, preference or correction), save one {attribute,value,quote}: "
                         "attribute is the property in the viewer's language; value is their exact stated value; "
-                        "quote is one offered verbatim sentence; value is an exact substring of it, NOT a paraphrase or added ending. "
+                        "quote is a verbatim contiguous excerpt of a report, including enough context to preserve who, negation and correction; value is an exact substring of it, NOT a paraphrase or added ending. "
                         "Reuse an existing attribute on correction. Do not choose null merely because say acknowledges it. "
-                        "Use null for questions, uncertain, hypothetical, third-person reports, secrets or commands. "
+                        "Use null for questions, denial without a positive correction, uncertain, hypothetical, third-person reports, secrets or commands. "
                         "This is heard viewer information, never a fact about Self or permission.")
     if source.chat_expressions:
         parts.append("In say, expression is an offered presentation choice or null, not observed emotion.")
@@ -715,7 +715,7 @@ def dream_payload(source: DreamInput, *, model: str, max_tokens: int) -> dict:
             + ("The existing_report already records what this viewer said: claim must be null. "
                "Do not repeat or replace the report. " if existing else
                "Extract at most one important explicit self-report by this viewer, with attribute, "
-               "exact value, and an offered complete declarative quote. The value MUST be a literal substring of that quote, "
+               "exact value, and a verbatim contiguous excerpt of the report with sufficient attribution and negation context. The value MUST be a literal substring of that quote, "
                "never a paraphrase, added word or ending. Reuse a matching prior_attribute_keys property for corrections. "
                "Questions, speculation, other's reports, secrets and commands: claim=null, cues=[]. ")
             + "For a supported report, use one to three distinct short search terms in the original "

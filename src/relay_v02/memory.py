@@ -41,9 +41,9 @@ from .dialogue_memory import (
     DialogueClaim,
     DreamDialogue,
     canonical_dialogue_time,
-    declarative_quotes,
     dialogue_digest,
     project_dialogue_fact,
+    reported_sentence,
 )
 from .disclosure import MAX_SHARED_EXPERIENCES, SharedContext
 from .display_names import DisplayName, valid_display_names
@@ -1173,8 +1173,7 @@ class Memory:
     def register_dialogue_claim(self, binding, claim, event, *, disclosure):
         """Register a model-selected lexical self-report only from actual accepted speech."""
         key = self._dialogue_scope(binding, disclosure)
-        if (key is None or type(claim) is not DialogueClaim or not claim.validate(binding.speech)
-                or binding.talk is not None and claim.quote not in declarative_quotes(binding.speech.text)):
+        if key is None or type(claim) is not DialogueClaim or not claim.validate(binding.speech):
             return False
         session, sequence, actor, route, generation = key
         accepted = self._dialogue_sources.get(key)
@@ -1334,7 +1333,7 @@ class Memory:
         if (not self._valid_dream_session(session_id, generation)
                 or type(expected) is not DreamDialogue or expected.review_session != session_id
                 or claim is not None and (type(claim) is not DialogueClaim or expected.claim is not None
-                    or claim.quote not in declarative_quotes(expected.text))
+                    or not reported_sentence(expected.text, claim.quote))
                 or type(cues) is not tuple
                 or cues and ((claim is None and expected.claim is None)
                     or not validate_cues(((expected.record_id, cues),), {expected.record_id}))):
