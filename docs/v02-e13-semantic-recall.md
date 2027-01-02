@@ -238,3 +238,35 @@ reference status are independent study evidence. A failed or unqualified
 answer is not a positive result; it does not prevent an unrelated Minecraft
 startup when the mandatory profile and backend terminal/idle safety are
 established. No study reply can populate Self, Memory, or its profile.
+
+### v29 single-source TALK grounding
+
+A reference already specifies the evidence namespace: current viewer's
+scoped prior report or Self's disclosed past observation. The new generated
+TALK `say` contains a single `ground` array followed by `speech` instead of
+separately selecting `kind` and `refs`. For example, `["viewer:1"]` derives
+internal VIEWER_RECALL/HEARD; `["exp:1"]` derives PAST_SELF/OBSERVED.
+`["UNKNOWN_VIEWER"]`, `["UNKNOWN_PAST"]` and `["OPEN"]` reference no
+memory. A segment can refer to two distinct presented aliases of the same
+type; another evidence type needs another existing TALK segment. There is
+no free text reference, cross-subject evidence binding, post-hoc promotion
+of OPEN, new LLM call, extra lookup or canned utterance.
+
+Parser and grammar use the same finite choices. The viewer's exact value
+must occur in the **completed speech** selected for delivery. Facts are
+HEARD and interpreted, not proved. Internal operator-only reply inspection
+resolves viewer aliases to the selected compact report projections without
+raw viewer quotes or actor/route identifiers. Source quote admission,
+correction order, DREAM tag-only indexing, storage and authority rules are
+unchanged. The existing exact SpeechBinding continues to validate individual Audience
+for viewer reads. An arbitrary model utterance may still be semantically
+wrong; neither a literal value nor an alias verifies the entire prose.
+Compare the separate actual-model semantic probes.
+
+The only new formal input wire is THINK_REPLY with TALK (mandatory probes
+17 and 19). Previous profile measurements remain distinct from
+`llama-profile-v29-talk-ground-20-required`. Non-TALK, REPLY and DREAM
+wires, the 20 formal probe count, optional quality probes 21/22,
+persisted report data, internal epistemic fields and historical audit
+interpretation do not change. Legacy TALK packets are not accepted as new
+results; an old OPEN reply cannot become a grounded new reply.

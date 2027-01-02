@@ -137,7 +137,7 @@ def test_partial_long_tail_preserves_observation_and_requalifies_without_timer(t
     monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
 
     async def case():
-        stop, worker, session = await started(root, model, body)
+        stop, worker, session = await started(root, model, body, explore_regions=False)
         p = session.perception
         try:
             await until(lambda: child.look_reads == 1)

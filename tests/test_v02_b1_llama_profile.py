@@ -58,12 +58,11 @@ class FakeLlama(LlamaBackend):
         if context.get("talk"):
             if context["speech"]["quote"] == "わたしの名前はミナだよ。":
                 answer = json.dumps(dict(next="END", claim=dict(attribute="名前", value="ミナ", quote=context["speech"]["quote"]),
-                                         say=dict(kind="OPEN", refs=[], speech="ミナさんですね。")), ensure_ascii=False)
+                                         say=dict(ground=["OPEN"], speech="ミナさんですね。")), ensure_ascii=False)
             elif "viewer_facts" in context:
-                answer = json.dumps(dict(next="END", claim=None, say=dict(kind="VIEWER_RECALL",
-                    refs=["viewer:1"], speech="ミナさんだね。")), ensure_ascii=False)
+                answer = json.dumps(dict(next="END", claim=None, say=dict(ground=["viewer:1"], speech="ミナさんだね。")), ensure_ascii=False)
             else:
-                answer = '{"next":"END","say":{"kind":"UNKNOWN_PAST","refs":[],"speech":"まだ確認できないな。"}}'
+                answer = '{"next":"END","say":{"ground":["UNKNOWN_PAST"],"speech":"まだ確認できないな。"}}'
         elif context["profile"] == "DREAM" and "dialogue" in context:
             row = context["dialogue"]["dialogue:1"]
             claim = None if "existing_report" in row else dict(attribute="趣味", value="ボルダリング", quote=row["words"])
@@ -285,7 +284,7 @@ def test_representative_calibration_uses_real_context_and_the_exact_presented_la
         assert all(key in json.dumps(body["response_format"]) for key in request.presented_ids)
 
 
-@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13, 14, "15-external", "15-structured", 16, 17, 18, 21, 22])
+@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13, 14, "15-external", "15-structured", 16, 17, 18, 21, 22, 28])
 def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revision):
     from hashlib import sha256
 
@@ -304,10 +303,11 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
                    16: "llama-profile-v16-structured-question-external-knowledge",
                    17: "llama-profile-v17-structured-question-knowledge-purpose",
                    18: "llama-profile-v18-move-intent-direction-uncertainty",
-                   21: "llama-profile-v21-brace-crisis", 22: "llama-profile-v22-grounded-talk"}.get(
+                   21: "llama-profile-v21-brace-crisis", 22: "llama-profile-v22-grounded-talk",
+                   28: "llama-profile-v28-viewer-spans-20-required"}.get(
             revision, f"llama-profile-v{revision}"
         )
-        structured = "512:20:" if revision in ("15-structured", 16, 17, 18, 21, 22) else ""
+        structured = "512:20:" if revision in ("15-structured", 16, 17, 18, 21, 22, 28) else ""
         old_key = f"{old_tag}:{THINK_DEV_TOKENS}:{structured}{RIG['settings_sha256']}"
         old = replace(current, settings_sha256=sha256(old_key.encode()).hexdigest())
         stale = Measurements(
@@ -681,9 +681,10 @@ def test_viewer_dream_valid_noop_measures_structure_not_tags(tmp_path, caplog):
 
 @pytest.mark.parametrize("recall_output,expected", [
     ('{"next":"WAIT"}', "UNQUALIFIED"),
-    ('{"next":"END","say":{"kind":"UNKNOWN_VIEWER","refs":[],"speech":"もう一度教えて？"},"claim":null}', "UNQUALIFIED"),
-    ('{"next":"END","say":{"kind":"OPEN","refs":[],"speech":"覚えているよ。"},"claim":null}', "UNQUALIFIED"),
-    ('{"next":"END","say":{"kind":"VIEWER_RECALL","refs":["viewer:2"],"speech":"ミナさん。"},"claim":null}', "INVALID"),
+    ('{"next":"END","say":{"ground":["UNKNOWN_VIEWER"],"speech":"もう一度教えて？"},"claim":null}', "UNQUALIFIED"),
+    ('{"next":"END","say":{"ground":["OPEN"],"speech":"覚えているよ。"},"claim":null}', "UNQUALIFIED"),
+    ('{"next":"END","say":{"ground":["OPEN"],"speech":"はい、ミナさんですね。覚えていますよ。"},"claim":null}', "UNQUALIFIED"),
+    ('{"next":"END","say":{"ground":["viewer:2"],"speech":"ミナさん。"},"claim":null}', "INVALID"),
     ('{"result":{"bad":true}}', "INVALID"),
 ])
 def test_viewer_optional_quality_distinct_from_structural_profile(tmp_path, recall_output, expected):

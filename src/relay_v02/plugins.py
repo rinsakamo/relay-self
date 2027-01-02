@@ -391,7 +391,7 @@ class MockBackend:
         if request.shared_context:
             if request.binding.talk is not None:
                 return json.dumps({"next": "END",
-                                   "say": {"kind": "OPEN", "refs": [], "speech": "聞いてるよ。",
+                                   "say": {"ground": ["OPEN"], "speech": "聞いてるよ。",
                                            **({"expression": None} if request.chat_expressions else {})},
                                    **({"claim": None} if request.dialogue_claim_enabled else {})})
             return json.dumps({"result": {"purpose": "SOCIAL", "basis": "NONE",

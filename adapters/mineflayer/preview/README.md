@@ -55,6 +55,45 @@ it or losing its parent closes the service; an optional preview failure
 does not prevent the ordinary game from running. Game diagnostics remain
 JSONL-only stdout; preview diagnostics go to stderr.
 
+## Windows / WSL localhost preflight
+
+A successful Linux HTTP reply, a Windows TCP/HTTP reply, a connected
+browser socket and a rendered image are separate checks. While the preview
+is **live**, first check the same loopback URL from WSL and from the
+Windows host. For example, use direct IPv4 requests without a proxy:
+
+```sh
+# WSL terminal (preview already running)
+curl --noproxy '*' -4 --max-time 3 http://127.0.0.1:8877/preview-status
+```
+
+```powershell
+# Windows PowerShell / command prompt (same running preview)
+curl.exe --noproxy "*" -4 --max-time 3 http://127.0.0.1:8877/preview-status
+```
+
+A ready preview reports `live:true`; `connected:true` confirms a viewer
+socket, not WebGL pixels. Only open the normal browser after the Native
+spawn and live status have been confirmed. A timeout after the game has
+already stopped is not evidence of a network fault.
+
+If the WSL reply works but the Windows reply fails, test a small synthetic
+loopback-only HTTP listener and a synthetic viewer, without starting
+Minecraft, authentication, or the LLM. Separate a port conflict from
+general host-to-WSL reachability. If only one port is occupied, choose
+another unused distinct preview port before the next launch; use that
+same port in the browser URL. Do not weaken the viewer's loopback
+binding or Host/Origin checks to compensate for a TCP routing failure.
+
+In [WSL mirrored networking](https://learn.microsoft.com/en-us/windows/wsl/networking),
+IPv4 localhost is normally available without extra host-IP routing.
+[hostAddressLoopback](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)
+is for additional host IP addresses, not a requirement for 127.0.0.1.
+If basic loopback transport still fails, an administrator can inspect
+[the applied Hyper-V loopback policy](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/hyper-v-firewall)
+without modifying it. Any firewall/WSL change is a separate owner decision;
+do not expose the preview to LAN or the internet as a workaround.
+
 ## Renderer and assets
 
 Prismarine Viewer 1.33.0 renders its latest supported 1.21.4 model set for

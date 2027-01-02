@@ -121,7 +121,7 @@ def test_complete_long_segment_and_unknown_past_share_single_typed_wire():
     clipped=first+"言葉が途中で終わってしまうような文章を作って"*4
     clipped=clipped[:TALK_SPEECH_CHARS]
     assert len(clipped)>=96 and complete_talk_segment(clipped)==first
-    raw=json.dumps(dict(next="END",say=dict(kind="UNKNOWN_PAST",refs=[],speech=clipped)))
+    raw=json.dumps(dict(next="END",say=dict(ground=["UNKNOWN_PAST"],speech=clipped)))
     result=parse_reply(talk_request(),raw)
     assert result.text==first and result.reply_epistemic=="UNKNOWN"
     assert result.shared_utterance.model_speech==clipped
@@ -215,7 +215,7 @@ def test_runtime_sends_only_completed_prefix_and_not_omitted_recent(tmp_path):
                 self.replies.append(request)
                 assert not request.shared_observations
                 packet=json.loads(say(request,clipped))
-                packet["say"]["kind"]="UNKNOWN_PAST"
+                packet["say"]["ground"]=["UNKNOWN_PAST"]
                 packet["recent"]={"heard":"過去の出来事について質問された",
                                   "replied":"未送信部分の要約を混ぜた"}
                 return json.dumps(packet,ensure_ascii=False)

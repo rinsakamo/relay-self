@@ -14,7 +14,12 @@ from .dialogue_memory import (
 from .imagine import IMAGINE_MAX_HYPOTHESES
 from .llama_talk_prompt import shared_talk_wire
 from .observations import LIMITS
-from .shared_reply import RENDER_LANGUAGES, TALK_SPEECH_CHARS, shared_reply_shapes, talk_reply_refs
+from .shared_reply import (
+    RENDER_LANGUAGES,
+    TALK_SPEECH_CHARS,
+    shared_reply_shapes,
+    talk_ground_choices,
+)
 from .state import LENSES
 from .think import CHAT_EPISTEMIC, DreamInput, ImagineInput, QuestionInput, ReplyInput
 
@@ -103,13 +108,13 @@ def shared_reply_schema(source):
                 autonomous=isinstance(source.binding.speech, SpeakingOpportunity))
         ]
     else:
-        variants = [
-            _record(kind={"const": kind}, refs={"enum": [list(refs) for refs in choices]},
-                    speech=_bounded_text(TALK_SPEECH_CHARS),
-                    **({"expression": {"enum": [None, *source.chat_expressions]}} if source.chat_expressions else {}))
-            for kind, choices in talk_reply_refs(source.shared_observations, source.viewer_facts,
-                                                viewer_read=source.dialogue_read_enabled).items()
-        ]
+        # A reference already identifies the evidence type and subject. Ask
+        # for it once, before speech; no separate classification can disagree.
+        ground = talk_ground_choices(source.shared_observations, source.viewer_facts,
+                                     viewer_read=source.dialogue_read_enabled)
+        talk_say = _record(ground={"enum": [list(choice) for choice in ground]},
+                           speech=_bounded_text(TALK_SPEECH_CHARS),
+                           **({"expression": {"enum": [None, *source.chat_expressions]}} if source.chat_expressions else {}))
     claim = {"anyOf": [{"type": "null"}, _record(
         attribute=_bounded_text(DIALOGUE_ATTRIBUTE_CHARS), value=_bounded_text(DIALOGUE_VALUE_CHARS),
         quote=_bounded_text(DIALOGUE_QUOTE_CHARS))]}
@@ -130,7 +135,7 @@ def shared_reply_schema(source):
     next_values = ["CONTINUE", "END"] if source.talk_remaining > 1 else ["END"]
     segment = _record(next={"enum": next_values},
                       **({"claim": claim} if source.dialogue_claim_enabled else {}),
-                      say={"anyOf": variants})
+                      say=talk_say)
     if getattr(source,"dialogue_read_enabled",False):
         # A short optional interpretation, not an extra mandatory generation.
         # Keep speech/claim first; WAIT retains its exact contract.
@@ -179,18 +184,16 @@ def compact_talk_instructions(source):
         +
         "shared_experience is your own observed past, not current Body state. "
         "shared_knowledge is sourced teaching, not firsthand action; understanding is interpretation; will is purpose, not achievement.",
-        "Classify all assertions in this segment before composing speech. "
-        "PAST_SELF requires exact matching firsthand shared_experience refs; a viewer's question or report, "
-        "your previous utterance, retrieval similarity and teaching are not firsthand evidence. "
-        "When asked whether you remember or personally experienced an event and the supplied evidence does not "
-        "confirm it, choose UNKNOWN_PAST with refs=[] and express inability to confirm naturally. "
-        "OPEN is for ordinary social speech, current identity/feelings, attributed reports, general knowledge, "
-        "questions or imagination, never for confirming a past personal event. "
+        "Choose say.ground BEFORE speech: use the exact relevant shared_experience ref(s) for your own observed past. "
+        "A viewer's question/report, prior utterance, retrieval similarity or teaching is not firsthand evidence. "
+        "If the requested personal event is unconfirmed, ground=[UNKNOWN_PAST] and express uncertainty naturally. "
+        "ground=[OPEN] is ordinary social speech, present identity/feelings, general knowledge, questions or imagination; "
+        "not a claim to recall a specific prior experience or viewer report. "
         "Do not invent events, people, places, results, or measurements. Say whose experience it is.",
         "For full original input, WAIT if unwanted or not useful. "
         "Aim for a short finished thought (around 72 characters or less); complete each sentence "
         "well before the hard limit. CONTINUE only for useful unspoken content, not a cut-off clause; END when done. "
-        "Output next=END/CONTINUE and say={kind,refs,speech}; WAIT only next.",
+        "Output next=END/CONTINUE and say={ground,speech}; ground is one allowed array: exact evidence refs or one no-evidence marker. WAIT only next.",
     ]
     if not source.shared_observations:
         parts.append("No firsthand past observation is supplied for this segment. "
@@ -209,12 +212,11 @@ def compact_talk_instructions(source):
     if source.dialogue_read_enabled:
         parts.insert(1, "In speech.quote the first person (I, my, わたし) is the CURRENT VIEWER, not Self. "
                         "Answer from Self to that viewer: their name or preference is theirs, never yours. "
-                        "For their past self-report, select VIEWER_RECALL with the relevant viewer_facts ref "
-                        "and state its exact value naturally as what this viewer told you; use their newest correction. "
-                        "Do not merely say you remember if you can give the value. If there is no relevant report, "
-                        "choose UNKNOWN_VIEWER and express uncertainty, without claiming they never said it. "
-                        "A question, speculation or third-person report is not evidence of this viewer's preference. "
-                        "Only answer PAST_SELF/UNKNOWN_PAST about your own past. OPEN is ordinary speech, not recalled viewer facts.")
+                        "To recall this viewer's past self-report, put its exact viewer_facts.ref in say.ground, "
+                        "then state the corresponding value naturally as what the viewer told you (newest correction; HEARD, not verified truth). "
+                        "Give the relevant value rather than just saying you remember. If no relevant report was supplied, "
+                        "ground=[UNKNOWN_VIEWER] and express uncertainty without claiming they never said it. "
+                        "A question, speculation or third-person report is not evidence of this viewer's preference.")
     if source.dialogue_quote is not None:
         parts.append("dialogue_evidence quotes only the exact earlier Self reply this viewer referenced; words said are not proof of world events.")
     if source.dialogue_read_enabled:

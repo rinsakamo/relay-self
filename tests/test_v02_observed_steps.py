@@ -214,7 +214,8 @@ def test_normal_move_then_real_bound_question_and_a_separate_verified_move(tmp_p
 
     async def scenario():
         backend = Decide("normal")
-        stop, worker, session = await started(path, backend, world)
+        # Exercise independently qualified short-step MOVE, not the frontier profile.
+        stop, worker, session = await started(path, backend, world, explore_regions=False)
         seen = []
 
         def offered(frame):
@@ -272,7 +273,8 @@ def test_no_extra_move_when_progress_or_the_fresh_grant_is_missing(
 
     async def scenario():
         backend = Decide(mode)
-        stop, worker, session = await started(path, backend, world)
+        # Exercise independently qualified short-step MOVE, not the frontier profile.
+        stop, worker, session = await started(path, backend, world, explore_regions=False)
         try:
             await until(lambda: events(session, "RUN_ENDED"))
             event, = events(session, "RUN_ENDED")

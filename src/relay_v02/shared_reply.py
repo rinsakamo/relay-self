@@ -9,6 +9,7 @@ from math import isfinite
 from re import escape, finditer, fullmatch, search
 
 from .chat import MAX_CHAT_CHARS, SpeakingOpportunity, SpeechBinding, valid_text
+from .dialogue_memory import DialogueFact
 from .disclosure import SharedContext
 from .display_names import valid_localized_name
 from .observations import observed_block_name, observed_entity_kind, valid_value
@@ -57,9 +58,9 @@ CHAT_EXPRESSIONS = ("neutral", "happy", "angry", "sad", "relaxed", "surprised")
 REPLY_PURPOSES = ("ANSWER", "SOCIAL", "QUESTION")
 REPLY_BASES = ("OBSERVED", "UNKNOWN", "GENERAL_KNOWLEDGE", "INFERRED", "FEELING", "HEARD", "NONE")
 CANONICAL_REPLY_BASES = ("OBSERVED", "UNKNOWN", "HEARD")
-# TALK only classifies whether natural speech asserts a past Self event.
-# OPEN is ordinary speech, not proof of truth or a different epistemic authority.
-TALK_KINDS = ("PAST_SELF", "OPEN", "UNKNOWN_PAST", "VIEWER_RECALL", "UNKNOWN_VIEWER")
+# Evidence-free speech choices. Internal TALK kind and basis are derived
+# from one ground selection, never a second independent model declaration.
+# OPEN does not establish any claim as truth.
 TALK_SPEECH_CHARS = 128
 # At the old clipping boundary, prefer a complete sentence, never synthesize
 # a suffix or transcribe a clipped clause as if it were fully delivered.
@@ -373,19 +374,23 @@ def shared_reply_shapes(observations, *, autonomous=False):
     return tuple(shapes)
 
 
-def talk_reply_refs(observations, viewer_facts=(), *, viewer_read=False):
-    """Finite source-specific aliases, not interchangeable observation/report refs."""
+def talk_ground_choices(observations, viewer_facts=(), *, viewer_read=False):
+    """One finite evidence choice. The exact alias namespace determines kind.
+
+    A segment may cite multiple distinct sources of the same type, but cannot
+    combine observation with heard report or a no-evidence marker. The model
+    can express another epistemic kind in a subsequent TALK segment.
+    """
     aliases = tuple(row.ref for row in observations)
     viewers = tuple(f"viewer:{i}" for i, _ in enumerate(viewer_facts, 1))
     return {
-        **({"VIEWER_RECALL": tuple(choice for n in range(1, min(2, len(viewers)) + 1)
-            for choice in permutations(viewers, n))} if viewers and viewer_read else {}),
-        **({"PAST_SELF": tuple(choice
-            for n in range(1, min(MAX_SHARED_OBSERVATIONS, len(aliases)) + 1)
-            for choice in permutations(aliases, n))} if aliases else {}),
-        "OPEN": ((),),
-        **({"UNKNOWN_VIEWER": ((),)} if viewer_read else {}),
-        "UNKNOWN_PAST": ((),),
+        **({choice: "VIEWER_RECALL" for n in range(1, min(2, len(viewers)) + 1)
+            for choice in permutations(viewers, n)} if viewer_read else {}),
+        **{choice: "PAST_SELF" for n in range(1, min(MAX_SHARED_OBSERVATIONS, len(aliases)) + 1)
+           for choice in permutations(aliases, n)},
+        **({("UNKNOWN_VIEWER",): "UNKNOWN_VIEWER"} if viewer_read else {}),
+        ("UNKNOWN_PAST",): "UNKNOWN_PAST",
+        ("OPEN",): "OPEN",
     }
 
 
@@ -403,6 +408,7 @@ class SharedUtterance:
     expression: str | None = None
     talk_kind: str | None = None
     viewer_refs: tuple[str, ...] = ()
+    viewer_reports: tuple[DialogueFact, ...] = ()
 
     def audit_view(self):
         view = dict(purpose=self.purpose, basis=self.basis, refs=list(self.observation_refs),
@@ -416,6 +422,10 @@ class SharedUtterance:
             view["talk_kind"] = self.talk_kind
         if self.viewer_refs:
             view["viewer_refs"] = list(self.viewer_refs)
+            # Alias resolution for this operator-only proposal inspection.
+            # Never expose original quotes, actor/route IDs or DREAM cues.
+            view["viewer_reports"] = [dict(row.recent_view(), ref=ref)
+                                      for ref, row in zip(self.viewer_refs, self.viewer_reports, strict=True)]
         return view
 
 
@@ -547,39 +557,40 @@ def complete_talk_segment(speech):
 
 
 def parse_talk_utterance(result, observations, *, handles=(), expressions=(), viewer_facts=(), viewer_read=False):
-    """Validate a direct speech proposal, without claiming to verify its prose."""
-    fields = {"kind", "refs", "speech"} | ({"expression"} if expressions else set())
+    """Validate a single ground choice without claiming to verify its prose."""
+    fields = {"ground", "speech"} | ({"expression"} if expressions else set())
     if type(result) is not dict or set(result) != fields:
         return None
-    kind, refs, speech = (result[key] for key in ("kind", "refs", "speech"))
+    ground, speech = result["ground"], result["speech"]
     expression = result.get("expression")
     if (expression is not None and (type(expression) is not str or expression not in expressions)
-            or type(kind) is not str or kind not in TALK_KINDS
-            or type(refs) is not list or not all(type(ref) is str for ref in refs)
-            or tuple(refs) not in talk_reply_refs(observations, viewer_facts, viewer_read=viewer_read).get(kind, ())
+            or type(ground) is not list or not all(type(item) is str for item in ground)
             or not valid_text(speech) or len(speech) > TALK_SPEECH_CHARS
             or _protocol_echo(speech, observations, handles)
             or search(r"(?<![A-Za-z_])(?:PAST_SELF|UNKNOWN_PAST|VIEWER_RECALL|UNKNOWN_VIEWER)(?![A-Za-z_])", speech)
-            or search(r'["\'](?:kind|recall|recall_query|temporal_scope|observed_at|observed_level|remembered_at|verification|lenses|display_names|retrieval_basis)["\']\s*:', speech)):
+            or search(r'["\'](?:ground|kind|recall|recall_query|temporal_scope|observed_at|observed_level|remembered_at|verification|lenses|display_names|retrieval_basis)["\']\s*:', speech)):
+        return None
+    kind = talk_ground_choices(observations, viewer_facts, viewer_read=viewer_read).get(tuple(ground))
+    if kind is None:
         return None
     completed = complete_talk_segment(speech)
     if not completed:
         return None
-    viewer_refs = tuple(refs) if kind == "VIEWER_RECALL" else ()
-    if viewer_refs:
-        reports = {f"viewer:{i}": row for i, row in enumerate(viewer_facts, 1)}
-        # A recalled detail must actually be present in the delivered speech;
-        # a vague "I remember" or a clipped value is not a grounded recall.
-        # This is literal evidence use, not validation of arbitrary prose.
-        if any(reports[alias].value not in completed for alias in viewer_refs):
-            return None
-    observation_refs = tuple(refs) if kind == "PAST_SELF" else ()
+    viewer_refs = tuple(ground) if kind == "VIEWER_RECALL" else ()
+    reports = {f"viewer:{i}": row for i, row in enumerate(viewer_facts, 1)}
+    selected = tuple(reports[alias] for alias in viewer_refs)
+    # A recalled detail must actually be present in the delivered speech;
+    # vague recollection or a clipped value is not grounded recall. Literal
+    # use of an authorized report does not validate arbitrary prose.
+    if any(report.value not in completed for report in selected):
+        return None
+    observation_refs = tuple(ground) if kind == "PAST_SELF" else ()
     by_ref = {row.ref: row for row in observations}
     facts = tuple(by_ref[ref] for ref in observation_refs)
     return SharedUtterance(completed, "TALK", {"PAST_SELF": "OBSERVED", "OPEN": "OPEN",
                                              "UNKNOWN_PAST": "UNKNOWN", "VIEWER_RECALL": "HEARD",
                                              "UNKNOWN_VIEWER": "UNKNOWN"}[kind],
-                           observation_refs, facts, "", speech, True, expression, kind, viewer_refs)
+                           observation_refs, facts, "", speech, True, expression, kind, viewer_refs, selected)
 
 
 def parse_shared_utterance(result, observations, *, handles=(), expressions=(), autonomous=False,

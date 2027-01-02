@@ -212,7 +212,7 @@ def test_real_runtime_continues_only_with_existing_authority_contract(
         monkeypatch.setattr(MineflayerProcessSession, "launch", launch)
         monkeypatch.setattr(v02_move, "monotonic_ns", count(1_000_000_000, 220_000_000).__next__)
         world = LiveBody(CONFIGURED, journal=journal, operations=frozenset({"MOVE"}))
-        stop, worker, session = await started(root, ChooseTwice(), world)
+        stop, worker, session = await started(root, ChooseTwice(), world, explore_regions=False)
         try:
             await until(lambda: child.once)
             await session.perception.wait_through(child.seq)

@@ -6,9 +6,12 @@ Context, parser, scope, Runtime, and delivery paths are product code.
 import asyncio
 import json
 import shutil
+from dataclasses import replace
+
+import pytest
 
 from relay_v02.calibration import viewer_claim_calibration_input
-from relay_v02.dialogue_memory import has_reported_sentence, reported_sentence
+from relay_v02.dialogue_memory import has_reported_sentence, reported_sentence, viewer_fact_views
 from relay_v02.llama_think import reply_payload
 from relay_v02.memory import memory
 from relay_v02.perception import State
@@ -38,17 +41,17 @@ def test_source_span_and_viewer_evidence_contract():
     # Partial exact quotes are legitimate, including in long sentences. The
     # actual TALK parser still rejects fabricated content before persistence.
     partial = dict(next="END", claim=dict(attribute="名前", value="ミナ", quote="名前はミナ"),
-                   say=dict(kind="OPEN", refs=[], speech="こんにちは。"))
+                   say=dict(ground=["OPEN"], speech="こんにちは。"))
     assert parse_reply(claim, json.dumps(partial, ensure_ascii=False)).dialogue_claim_status == "PROPOSED"
     malformed = dict(next="END", claim=dict(attribute="名前", value="ミナさん", quote=claim.binding.speech.text),
-                     say=dict(kind="OPEN", refs=[], speech="こんにちは。"))
+                     say=dict(ground=["OPEN"], speech="こんにちは。"))
     parsed = parse_reply(claim, json.dumps(malformed, ensure_ascii=False))
     assert parsed.dialogue_claim_status == "REJECTED" and parsed.text == "こんにちは。"
 
     source = viewer_claim_calibration_input(recall=True)
     wire = reply_payload(source, model="fixture", max_tokens=256)
     answer = {"next": "END", "claim": None,
-              "say": {"kind": "VIEWER_RECALL", "refs": ["viewer:1"], "speech": "ミナさんだね。"}}
+              "say": {"ground":["viewer:1"], "speech": "ミナさんだね。"}}
     result = parse_reply(source, json.dumps(answer, ensure_ascii=False))
     assert result.text == answer["say"]["speech"]
     assert result.shared_utterance.viewer_refs == ("viewer:1",)
@@ -57,17 +60,86 @@ def test_source_span_and_viewer_evidence_contract():
     assert json.loads(source.prompt)["viewer_facts"][0]["ref"] == "viewer:1"
     assert "I, my" in wire["messages"][0]["content"]
     for invalid in (
-            dict(kind="VIEWER_RECALL", refs=["viewer:2"], speech="ミナさんだね。"),
-            dict(kind="VIEWER_RECALL", refs=["viewer:1"], speech="名前、覚えているよ。"),
-            dict(kind="VIEWER_RECALL", refs=["exp:1"], speech="ミナさんだね。"),
-            dict(kind="PAST_SELF", refs=["viewer:1"], speech="ミナさんだね。"),
-            dict(kind="VIEWER_RECALL", refs=["viewer:1"], speech="ミナさん、viewer:1"),
+            dict(ground=["viewer:2"], speech="ミナさんだね。"),
+            dict(ground=["viewer:1"], speech="名前、覚えているよ。"),
+            dict(ground=["exp:1"], speech="ミナさんだね。"),
+            dict(ground=["viewer:1","UNKNOWN_PAST"], speech="ミナさんだね。"),
+            dict(ground=["viewer:1"], speech="ミナさん、viewer:1"),
     ):
         assert parse_reply(source, json.dumps(dict(answer, say=invalid), ensure_ascii=False)) is None
     # Ordinary talk is not mechanically misclassified by the presence of
     # viewer facts; only explicit claimed recall has the value requirement.
-    ordinary = dict(kind="OPEN", refs=[], speech="こんにちは。")
+    ordinary = dict(ground=["OPEN"], speech="こんにちは。")
     assert parse_reply(source, json.dumps(dict(answer, say=ordinary))).text == "こんにちは。"
+
+
+def test_single_ground_choice_binds_two_reports_and_rejects_unqualified_inference():
+    source = viewer_claim_calibration_input(recall=True)
+    name, = source.viewer_facts
+    hobby = replace(name, attribute="趣味", value="陶芸", quote="趣味は陶芸です。", corrected=False)
+    facts = (name, hobby)
+    prompt = json.loads(source.prompt)
+    prompt["viewer_facts"] = viewer_fact_views(facts)
+    source = replace(source, viewer_facts=facts, prompt=json.dumps(prompt, ensure_ascii=False))
+    schema = reply_payload(source, model="fixture", max_tokens=256)["response_format"]["schema"]
+    say = schema["anyOf"][0]["properties"]["say"]
+    assert set(say["required"]) == {"ground", "speech"}
+    choices = say["properties"]["ground"]["enum"]
+    assert choices == [["viewer:1"], ["viewer:2"], ["viewer:1","viewer:2"],
+                       ["viewer:2","viewer:1"], ["UNKNOWN_VIEWER"], ["UNKNOWN_PAST"], ["OPEN"]]
+
+    def answer(ground, speech):
+        return parse_reply(source, json.dumps(dict(next="END", claim=None,
+                                                   say=dict(ground=ground, speech=speech)), ensure_ascii=False))
+
+    # The exact same natural reply can have different epistemic checks.
+    # OPEN is never upgraded from matching the name text, and v28 raw
+    # packets do not silently acquire the new protocol's evidence.
+    text = "はい、ミナさんですね。覚えていますよ。"
+    assert answer(["OPEN"], text).shared_utterance.viewer_refs == ()
+    recorded = answer(["viewer:1"], text)
+    assert recorded.text == text and recorded.shared_utterance.viewer_refs == ("viewer:1",)
+    assert parse_reply(source, json.dumps(dict(next="END", claim=None,
+              say=dict(kind="OPEN", refs=[], speech=text)), ensure_ascii=False)) is None
+
+    # Multiple references are allowed if all the disclosed values are
+    # actually delivered. Neither source can be repeated or mixed with a
+    # no-evidence option or foreign namespace.
+    paired = answer(["viewer:2", "viewer:1"], "ミナさんは陶芸が趣味だったね。")
+    assert paired and paired.shared_utterance.viewer_reports == (hobby, name)
+    audit = paired.shared_utterance.audit_view()
+    assert audit["viewer_refs"] == ["viewer:2", "viewer:1"]
+    assert [row["value"] for row in audit["viewer_reports"]] == ["陶芸", "ミナ"]
+    assert all(row["subject"] == "CURRENT_VIEWER" and row["epistemic_status"] == "HEARD"
+               and row["interpretation"] == "UNVERIFIED" and "quote" not in row
+               and "speaker" not in row and "route" not in row for row in audit["viewer_reports"])
+    assert not audit["model_speech_verified"]
+    invalid = (["viewer:1","viewer:1"], ["viewer:1","exp:1"], ["OPEN","viewer:1"],
+               ["viewer:3"], ["PAST_SELF"], [], "viewer:1", [False], [None])
+    assert all(answer(ground, "ミナさんは陶芸が趣味だったね。") is None for ground in invalid)
+    assert answer(["viewer:2", "viewer:1"], "ミナさんですね。") is None
+    assert answer(["viewer:1"], ("わからないな。" + "あ"*120 + "ミナ")[:128]) is None
+    assert answer(["UNKNOWN_VIEWER"], "もう一回教えてくれる？").reply_epistemic == "UNKNOWN"
+    assert answer(["OPEN"], "こんにちは。").text == "こんにちは。"
+    # Scope is not an L2 choice; even a forged request projection cannot
+    # bind another actor's same-named report or another route.
+    for foreign in (replace(name, speaker="another"), replace(name, route="another")):
+        data = dict(prompt, viewer_facts=viewer_fact_views((foreign, hobby)))
+        with pytest.raises(ValueError):
+            replace(source, viewer_facts=(foreign, hobby), prompt=json.dumps(data, ensure_ascii=False))
+
+
+def test_viewer_ground_does_not_cross_individual_audience():
+    from relay_v02.talk import Audience
+
+    source = viewer_claim_calibration_input(recall=True)
+    # Existing SpeechBinding is the owner of this gate. A different audience
+    # is rejected before Context or L2 could see the private report.
+    for audience in (Audience("GROUP", ("viewer", "other")),
+                     Audience("INDIVIDUAL", ("other",)), Audience("ALL")):
+        target = replace(source.binding.talk, audience=audience)
+        with pytest.raises(ValueError):
+            replace(source.binding, talk=target)
 
 
 class ControlledRest(SurvivalWorld):
@@ -131,7 +203,7 @@ class StudioFixture(TalkProxy):
         self.replies.append(request)
         text = request.binding.speech.text
         claim = None
-        answer = dict(kind="OPEN", refs=[], speech="教えてくれてありがとう。", expression=None)
+        answer = dict(ground=["OPEN"], speech="教えてくれてありがとう。", expression=None)
         if not self.recall:
             if text in ("わたしの名前はミオだよ。", "わたしの名前もミオだよ。"):
                 claim = dict(attribute="名前", value="ミオ", quote=text)
@@ -142,11 +214,11 @@ class StudioFixture(TalkProxy):
                 attr = "名前" if "名前" in text else "趣味"
                 wanted = next((f for f in facts if f["attribute"] == attr), None)
                 if wanted:
-                    answer = dict(kind="VIEWER_RECALL", refs=[wanted["ref"]],
+                    answer = dict(ground=[wanted["ref"]],
                                   speech=wanted["value"]+"、だね。", expression=None)
                     self.used.append((request.binding.speech.speaker, attr, wanted["value"]))
                 else:
-                    answer = dict(kind="UNKNOWN_VIEWER", refs=[], speech="思い出せないな。", expression=None)
+                    answer = dict(ground=["UNKNOWN_VIEWER"], speech="思い出せないな。", expression=None)
         return json.dumps(dict(next="END", claim=claim, say=answer), ensure_ascii=False)
 
 
@@ -191,6 +263,7 @@ def test_actual_world_switch_rotates_invalid_dream_and_uses_corrected_scoped_mem
                 await until(lambda: len(ends(s)) == i and len(studio.sent) == i)
             assert [row.text for row in studio.sent] == [
                 "ミオ、だね。", "ミオ、だね。", "思い出せないな。", "思い出せないな。"]
+            assert [e["payload"].get("reply_viewer_ref_count", 0) for e in ends(s)] == [1,1,0,0]
         finally:
             await close(stop, task)
         body, reviewer = ControlledRest(), ReviewFixture()
@@ -226,6 +299,12 @@ def test_actual_world_switch_rotates_invalid_dream_and_uses_corrected_scoped_mem
                 await until(lambda: len(ends(s)) == i and len(studio.sent) == i)
             assert [value for _, _, value in backend.used] == ["ユイ", "ミオ", "工作", "星空を見る"]
             assert [row.text for row in studio.sent] == ["ユイ、だね。", "ミオ、だね。", "工作、だね。", "星空を見る、だね。"]
+            assert [e["payload"]["reply_viewer_ref_count"] for e in ends(s)] == [1,1,1,1]
+            audit = s.execution.cognition.latest_think["reply_audit"]
+            assert [row["value"] for row in audit["viewer_reports"]] == ["星空を見る"]
+            assert "quote" not in audit["viewer_reports"][0]
+            assert not audit["model_speech_verified"]
+            assert len(control.replies) == len(backend.replies) == len(queries)
             for req in backend.replies:
                 if req.binding.speech.speaker == backend.used[0][0]:
                     assert all(f.value not in ("ミオ", "星空を見る") for f in req.viewer_facts)

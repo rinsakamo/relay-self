@@ -56,7 +56,7 @@ def test_claim_before_speech_and_minimum_preserves_acceptance():
     assert "BEFORE composing say" in wire["messages"][0]["content"]
     value = {"attribute": "名前", "value": "ミナ", "quote": req.binding.speech.text}
     parsed = parse_reply(req, json.dumps({"next": "END", "claim": value,
-                            "say": {"kind": "OPEN", "refs": [], "speech": "よろしくね！"}}, ensure_ascii=False))
+                            "say": {"ground":["OPEN"], "speech": "よろしくね！"}}, ensure_ascii=False))
     assert parsed.dialogue_claim == DialogueClaim(**value)
 
 

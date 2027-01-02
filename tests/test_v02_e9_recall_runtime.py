@@ -21,8 +21,7 @@ from test_v02_e9_automatic_talk import TalkProxy
 
 def say(request, text, *, refs=(), basis="UNKNOWN", claim=None, more=False):
     return json.dumps(dict(next="CONTINUE" if more else "END",
-                           say=dict(kind="PAST_SELF" if basis=="OBSERVED" else "OPEN",
-                                    refs=list(refs), speech=text, expression=None),
+                           say=dict(ground=list(refs) if basis=="OBSERVED" else ["OPEN", *refs], speech=text, expression=None),
                            **({"claim":claim} if request.dialogue_claim_enabled else {})),
                       ensure_ascii=False)
 

@@ -39,7 +39,7 @@ def envelope(
     claim=None,
     **kwargs,
 ):
-    doc = dict(next="END", say=dict(kind=kind, refs=[], speech=speech))
+    doc = dict(next="END", say=dict(ground=[] if kind=="PAST_SELF" else [kind], speech=speech))
     if source.chat_expressions:
         doc["say"]["expression"] = None
     if source.dialogue_claim_enabled:

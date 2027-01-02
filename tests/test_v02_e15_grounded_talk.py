@@ -2,7 +2,6 @@
 import asyncio
 import json
 from dataclasses import replace
-from itertools import product
 
 import pytest
 
@@ -17,7 +16,8 @@ from test_v02_e9_conversation_repair import observed, talk_request
 
 
 def packet(kind, refs, speech="そうだったかな？", *, expression=False, claim=False):
-    say = dict(kind=kind, refs=list(refs), speech=speech)
+    ground = list(refs) if kind == "PAST_SELF" else [kind, *refs]
+    say = dict(ground=ground, speech=speech)
     if expression:
         say["expression"] = None
     return dict(next="END", say=say, **({"claim": None} if claim else {}))
@@ -25,7 +25,7 @@ def packet(kind, refs, speech="そうだったかな？", *, expression=False, c
 
 def talk_schema(source):
     schema = reply_payload(source, model="fixture", max_tokens=256)["response_format"]["schema"]
-    return next(branch["properties"]["say"]["anyOf"] for branch in schema["anyOf"]
+    return next(branch["properties"]["say"] for branch in schema["anyOf"]
                 if "say" in branch["properties"])
 
 
@@ -33,20 +33,22 @@ def talk_schema(source):
 def test_exhaustive_talk_lane_and_exact_parser(number):
     facts = tuple(replace(observed(), ref=f"exp:{i+1}") for i in range(number))
     source = talk_request(observations=facts)
-    choices = talk_schema(source)
-    refs_choices = ((), ("exp:1",), ("exp:2",), ("exp:1", "exp:2"),
-                    ("exp:2", "exp:1"), ("exp:1", "exp:1"), ("exp:3",), ("knowledge:1",))
-    for kind, refs in product(("PAST_SELF","OPEN","UNKNOWN_PAST","INVALID"), refs_choices):
-        doc = packet(kind, refs)
+    choices = talk_schema(source)["properties"]["ground"]["enum"]
+    grounds = ([], ["exp:1"], ["exp:2"], ["exp:1", "exp:2"], ["exp:2", "exp:1"],
+               ["exp:1", "exp:1"], ["exp:3"], ["knowledge:1"], ["OPEN"], ["UNKNOWN_PAST"],
+               ["OPEN", "exp:1"], ["UNKNOWN_PAST", "OPEN"], ["UNKNOWN_VIEWER"], ["viewer:1"],
+               ["PAST_SELF"], ["INVALID"], "OPEN", [1], [None])
+    for ground in grounds:
+        doc = dict(next="END", say=dict(ground=ground, speech="そうだったかな？"))
         actual = parse_reply(source, json.dumps(doc))
-        valid_refs = bool(refs) and len(refs)==len(set(refs)) and set(refs)<={r.ref for r in facts}
-        should_pass = (kind=="PAST_SELF" and valid_refs) or (kind in ("OPEN","UNKNOWN_PAST") and not refs)
+        valid_refs = (type(ground) is list and bool(ground) and len(ground)==len(set(ground))
+                      and set(ground)<={r.ref for r in facts})
+        should_pass = valid_refs or ground in (["OPEN"], ["UNKNOWN_PAST"])
         assert bool(actual)==should_pass
-        admitted = any(branch["properties"]["kind"]["const"]==kind
-                       and list(refs) in branch["properties"]["refs"]["enum"] for branch in choices)
-        assert admitted==should_pass
+        assert (ground in choices)==should_pass
         if actual:
-            assert actual.shared_utterance.talk_kind==kind
+            expect_kind = "PAST_SELF" if valid_refs else ground[0]
+            assert actual.shared_utterance.talk_kind==expect_kind
             assert not actual.shared_utterance.audit_view()["model_speech_verified"]
 
 
@@ -76,7 +78,7 @@ def test_required_lane_old_wire_and_semantic_limit():
     bad = packet("OPEN", (), "昔のことは分からないよ。")
     bad["say"].update(scope="UNASSERTED", basis="UNKNOWN", purpose="ANSWER", language="ja")
     assert parse_reply(source, json.dumps(bad)) is None
-    del bad["say"]["kind"]
+    del bad["say"]["ground"]
     assert parse_reply(source, json.dumps(bad)) is None
     # Deliberately false natural wording under OPEN remains semantically
     # unchecked. Do not promote it into evidence or misreport as solved.
@@ -140,7 +142,7 @@ def test_only_issued_open_or_experience_fields_and_knowledge_cannot_claim_histor
     doc["recall"]={"available":False,"kinds":[],"level_filter":False,"kind":"RELATED","status":"MATCHED"}
     doc["shared_knowledge"]=[fact.view()]
     source=replace(source,prompt=json.dumps(doc),recall_kind="RELATED",recall_status="MATCHED",recall_facts=(fact,))
-    assert [row["properties"]["kind"]["const"] for row in talk_schema(source)]==["OPEN","UNKNOWN_PAST"]
+    assert talk_schema(source)["properties"]["ground"]["enum"]==[["UNKNOWN_PAST"], ["OPEN"]]
     for refs in ([],["exp:1"],["knowledge:1"]):
         assert parse_reply(source,json.dumps(packet("PAST_SELF",refs,"泳いで魚を見たよ。"))) is None
     result=parse_reply(source,json.dumps(packet("OPEN",(),"手引きには魚がいるって書いてあったよ。")))
@@ -243,7 +245,7 @@ def test_invalid_envelope_wait_and_disabled_claim_never_write():
     for malformed in (
         dict(next="WAIT",claim=valid),
         dict(next="RECALL",claim=valid),
-        dict(next="END",say={"kind":"OPEN","refs":[],"speech":"hello"},claim=valid,understanding_delta=[]),
+        dict(next="END",say={"ground":["OPEN"],"speech":"hello"},claim=valid,understanding_delta=[]),
     ):
         assert parse_reply(source,json.dumps(malformed)) is None
     assert parse_reply(source,'{"next":"WAIT"}').dialogue_claim_status=="NONE"

@@ -56,7 +56,7 @@ class TalkProxy(Proxy):
         if len(request.talk_prior) > 1:
             speech = "最後のお話です。"
         more = self.force_continue or len(request.talk_prior) + 1 < self.segments
-        doc = dict(next="CONTINUE" if more else "END", say=dict(kind="OPEN",refs=[], speech=speech, expression="happy"))
+        doc = dict(next="CONTINUE" if more else "END", say=dict(ground=["OPEN"], speech=speech, expression="happy"))
         if request.dialogue_claim_enabled:
             doc["claim"] = None
         return json.dumps(doc)
@@ -430,7 +430,7 @@ def test_name_correction_actor_isolation_and_no_secret_retrieve(tmp_path):
                 elif speech=="僕の名前は？":
                     assert data["viewer_facts"][0]["value"]=="ケン"
                     assert "リノ" not in request.prompt
-                return json.dumps(dict(next="END",say=dict(kind="OPEN",refs=[],speech="教えてくれてありがとう。",expression=None),
+                return json.dumps(dict(next="END",say=dict(ground=["OPEN"],speech="教えてくれてありがとう。",expression=None),
                   **({"claim":claim} if request.dialogue_claim_enabled else {})))
         backend=Names(segments=1)
         stop,task,session=await running(tmp_path/"self",body,backend)
