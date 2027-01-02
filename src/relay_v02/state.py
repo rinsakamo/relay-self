@@ -416,6 +416,7 @@ class Continuity:
             self._bytes -= self.size(self.history.pop(0))
         for listener in tuple(self._listeners):
             listener(event)
+        return event
 
     def recent(self, limit=4, *, include=None):
         """Read from the bounded ledger; filters precede the result limit."""
@@ -448,6 +449,8 @@ class Continuity:
             and state._bytes <= cls.max_bytes
             and len(state.history) <= cls.max_events
         )
+        from .channels import channel_fields_valid
+        channel_fields = {"channel_generation", "channel_kind", "channel_visibility"}
         current = None
         sessions = set()
         talk_progress = {}
@@ -491,10 +494,15 @@ class Continuity:
                 has_text = isinstance(body, dict) and "text" in body
                 if response or has_text:
                     base.add("text")
-                scoped = isinstance(body, dict) and set(body) == base | {"relationship", "reaction"}
+                scope_fields = channel_fields | {"relationship_actor"}
+                scoped = isinstance(body, dict) and set(body) - scope_fields == base | {"relationship", "reaction"}
                 require(
                     event["source"] == "Perception" and isinstance(body, dict)
-                    and (scoped or (response or has_text) and set(body) == base)
+                    and channel_fields_valid(body)
+                    and ("relationship_actor" not in body or scoped and type(body["relationship_actor"]) is str
+                         and len(body["relationship_actor"]) == 64
+                         and all(c in "0123456789abcdef" for c in body["relationship_actor"]))
+                    and (scoped or (response or has_text) and set(body) - scope_fields == base)
                     and (not scoped or body["relationship"] is True
                          and (body["reaction"] is None or response and body["reaction"] in REACTIONS))
                     and all(nonempty(body[key]) and len(body[key]) <= 512
@@ -508,7 +516,8 @@ class Continuity:
             if kind == "SPEECH_SENT":
                 body = event["payload"]
                 require(event["source"] == "Execution" and type(body) is dict
-                        and set(body) - {"relationship", "talk_episode", "segment_index", "audience_kind", "audience_members"}
+                        and channel_fields_valid(body)
+                        and set(body) - channel_fields - {"relationship", "talk_episode", "segment_index", "audience_kind", "audience_members"}
                             == {"target", "route", "speech_sequence", "text", "request_id"}
                         and (set(body) & {"talk_episode", "segment_index", "audience_kind", "audience_members"}
                              in (set(), {"talk_episode", "segment_index", "audience_kind", "audience_members"}))
@@ -531,7 +540,7 @@ class Continuity:
                     key = session, body["talk_episode"]
                     receipt = session, body["request_id"]
                     evidence = (body["target"], body["route"], body["speech_sequence"],
-                                body["audience_kind"], tuple(body["audience_members"]))
+                                body["audience_kind"], tuple(body["audience_members"]), body.get("channel_generation"))
                     ordinal = body["segment_index"]
                     previous = talk_progress.get(key)
                     require(receipt not in talk_requests

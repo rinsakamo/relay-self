@@ -13,10 +13,12 @@ import socket
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import time_ns
 
 from .console_settings import LanEndpoint, require_home_bind, session_store
 from .control import endpoint, runtime_window
 from .disclosure import SharedContext
+from .perception import Frame, State
 from .plugins import BodyBindings, communication_owner
 from .runtime import start
 from .state import require
@@ -131,12 +133,25 @@ class OutdoorStudioWorld:
     receipts are delegated verbatim, including WAL, sequence and release proof.
     This wrapper never implements another physical policy or cognition loop.
     """
-    def __init__(self, physical, studio):
+    def __init__(self, physical, studio, *, actor_links=(), world_disclosure=None):
+        from .channels import ActorLink
+        require(type(actor_links) is tuple and all(type(link) is ActorLink for link in actor_links)
+                and len({actor for link in actor_links for actor in link.actors})
+                    == sum(len(link.actors) for link in actor_links), "invalid actor link authority")
+        require(world_disclosure is None or callable(world_disclosure), "invalid World channel grant")
+        self.actor_links = actor_links
+        self.world_disclosure = world_disclosure
+        if hasattr(studio, "cross_channel"):
+            studio.cross_channel = True
         self._body_bindings = BodyBindings(physical, studio)
         self.interface_route = studio.route
         self._readers = {}
         self._next_channel = False
         self._generation = None
+        self._interface_sequence = -1
+        self._interface_retired = False
+        self._interface_identity = None
+        self._channel_changed = asyncio.Event()
 
     @property
     def body_bindings(self):
@@ -191,6 +206,9 @@ class OutdoorStudioWorld:
             scope = await self.studio.connect(self_id, session_id)
             require(scope == frozenset({"CHAT"}), "presentation must own only CHAT")
             self._generation = self.studio.speech_events()["epoch"]
+            self._interface_sequence = -1
+            self._interface_identity = (self_id, session_id)
+            self._interface_retired = False
             require(self._generation is not None, "presentation generation unconfirmed")
             return operations | scope
         except BaseException:
@@ -206,18 +224,77 @@ class OutdoorStudioWorld:
         # Two independent readers; at most one outstanding task per lane.
         # Alternating ready sources prevents a rolling game observation stream
         # from starving a confirmed comment, and never renumbers either stream.
-        for channel, owner in ((False, self.physical), (True, self.studio)):
-            if channel not in self._readers:
-                self._readers[channel] = asyncio.create_task(owner.observe())
-        await asyncio.wait(tuple(self._readers.values()), return_when=asyncio.FIRST_COMPLETED)
+        while True:
+            for channel, owner in ((False, self.physical), (True, self.studio)):
+                if channel and self._interface_retired:
+                    continue
+                if channel not in self._readers:
+                    self._readers[channel] = asyncio.create_task(owner.observe())
+            changed = asyncio.create_task(self._channel_changed.wait()) if self._interface_retired else None
+            try:
+                await asyncio.wait(tuple(self._readers.values()) + ((changed,) if changed else ()),
+                                   return_when=asyncio.FIRST_COMPLETED)
+                if changed is not None and changed.done():
+                    self._channel_changed.clear()
+                    continue
+                break
+            finally:
+                if changed is not None:
+                    changed.cancel()
+                    await asyncio.gather(changed, return_exceptions=True)
         channel = self._next_channel
-        if not self._readers[channel].done():
+        if channel not in self._readers or not self._readers[channel].done():
             channel = not channel
         self._next_channel = not channel
-        frame = self._readers.pop(channel).result()
+        reader = self._readers.pop(channel)
+        try:
+            frame = reader.result()
+        except (ConnectionError, OSError):
+            if not channel:
+                raise  # Physical owner failures keep their existing HOLD/STOP boundary.
+            self._interface_retired = True
+            self._interface_sequence += 1
+            return Frame(*self._interface_identity, self._interface_sequence, time_ns() // 1_000_000,
+                         (State("InterfaceReady", 0),), interface_route=self.interface_route,
+                         interface_generation=self._generation)
         if channel:
+            self._interface_sequence = frame.sequence
+            if frame.percepts == (State("InterfaceReady", 0),):
+                self._interface_retired = True
             return replace(frame, interface_route=self.interface_route, interface_generation=self._generation)
         return frame
+
+    async def reconnect_communication(self, studio):
+        """Explicit local owner replaces only a retired adapter, on the same route.
+
+        A changed disclosure policy or unknown old writer needs ordinary new
+        Session admission. No automatic reconnect or pending utterance replay.
+        """
+        if (not self._interface_retired or self._interface_identity is None
+                or True in self._readers or studio is self.studio
+                or studio.route != self.interface_route or studio.disclosure != self.disclosure
+                or getattr(studio, "talk_enabled", False) is not True
+                or getattr(studio, "chat_expressions", ()) != getattr(self.studio, "chat_expressions", ())
+                or getattr(studio, "chat_visibility", "PRIVATE") != getattr(self.studio, "chat_visibility", "PRIVATE")
+                or not studio.restart_safe):
+            raise ValueError("unavailable communication reattachment")
+        await self.studio.close()
+        require(self.studio.restart_safe, "old communication authority not retired")
+        try:
+            if hasattr(studio, "cross_channel"):
+                studio.cross_channel = True
+            scope = await studio.connect(*self._interface_identity)
+            require(scope == frozenset({"CHAT"}), "invalid communication capability")
+            generation = studio.speech_events()["epoch"]
+            require(generation is not None and generation != self._generation, "stale communication generation")
+        except BaseException:
+            await studio.close()
+            raise
+        self._body_bindings = BodyBindings(self.physical, studio)
+        self._generation = generation
+        self._interface_sequence = -1
+        self._interface_retired = False
+        self._channel_changed.set()
 
     async def close(self):
         readers, self._readers = tuple(self._readers.values()), {}
@@ -225,6 +302,8 @@ class OutdoorStudioWorld:
             reader.cancel()
         await asyncio.gather(*readers, return_exceptions=True)
         self._generation = None
+        self._interface_identity = None
+        self._channel_changed.set()
         # Closing presentation does not certify any physical release. Join
         # both authorities and propagate a failure of either closer.
         results = await asyncio.gather(self.studio.close(), self.physical.close(), return_exceptions=True)

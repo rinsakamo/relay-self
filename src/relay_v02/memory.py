@@ -43,7 +43,7 @@ from .dialogue_memory import (
 )
 from .disclosure import SharedContext
 from .display_names import DisplayName, valid_display_names
-from .dream_experience import DreamExperience, dream_projection
+from .dream_experience import DreamExperience, dream_projection, related_outcome_pair
 from .experience_confidence import (
     combat_weight,
     complete_condition,
@@ -619,7 +619,8 @@ class Memory:
             # Synchronous trusted Continuity subscription: retain exact source
             # evidence only for bounded currently accepted claims, not arbitrary LLM text.
             key = (event["session_id"], event["payload"]["speech_sequence"],
-                   event["payload"]["target"], event["payload"]["route"])
+                   event["payload"]["target"], event["payload"]["route"],
+                   event["payload"].get("channel_generation"))
             self._dialogue_sources[key] = json.dumps(event, sort_keys=True, ensure_ascii=False)
             self._dialogue_sources.move_to_end(key)
             while len(self._dialogue_sources) > MAX_DIALOGUE_SOURCE_HISTORY:
@@ -1012,10 +1013,10 @@ class Memory:
                          self._db.execute(self._historical_query(exclude), params))
 
     def relationship(self, binding, *, disclosure, recent=()):
-        """Only a bounded same-actor/route history; never retrieve raw speech.
+        """Bounded contacts, same route or explicitly verified account linkage.
 
-        Current speech is not a prior encounter. The bounded accepted ledger
-        tail covers the async writer lag without waiting or rereading all history.
+        Identity linking authorizes no memory transfer: the destination's
+        relationship_scope must independently permit these bounded counts.
         """
         speech = binding.speech
         speaker = speech.speaker
@@ -1025,34 +1026,63 @@ class Memory:
                 or speech.route != disclosure.relationship_scope or speaker is None
                 or speaker == self._self_id):
             return None
+        generation = binding.channel.generation if binding.channel is not None else None
+        aliases = binding.relationship_aliases
+        source = self._dialogue_sources.get((binding.session_id, speech.sequence, speaker, speech.route, generation))
+        # An accepted current source fixes the total order even across route
+        # generations with independently numbered streams.
+        current_order = json.loads(source)["sequence"] if source is not None else None
+        if aliases:
+            actor_query = "(json_extract(payload,'$.payload.relationship_actor') IN (" + ",".join("?" for _ in aliases) + ") OR (target_type=? AND json_extract(payload,'$.payload.route')=? AND json_extract(payload,'$.payload.relationship_actor') IS NULL))"
+            actor_params = (*aliases, speaker, speech.route)
+        else:
+            actor_query = "target_type=? AND json_extract(payload,'$.payload.route')=?"
+            actor_params = (speaker, speech.route)
+        if current_order is not None:
+            order_query = "(json_extract(payload,'$.session_id') != ? OR json_extract(payload,'$.sequence') < ?)"
+            order_params = (binding.session_id, current_order)
+        elif binding.channel is None:
+            order_query = "(json_extract(payload,'$.session_id') != ? OR json_extract(payload,'$.payload.speech_sequence') < ?)"
+            order_params = (binding.session_id, speech.sequence)
+        else:
+            # Called on newly accepted stimulus before its Continuity write.
+            # Earlier accepted events on other routes are already witnesses.
+            order_query = ("(json_extract(payload,'$.session_id') != ? OR "
+                           "json_extract(payload,'$.payload.route') != ? OR "
+                           "json_extract(payload,'$.payload.channel_generation') IS NOT ? OR "
+                           "json_extract(payload,'$.payload.speech_sequence') < ?)")
+            order_params = (binding.session_id, speech.route, generation, speech.sequence)
         with self._lock:
             rows = self._db.execute(
                 "SELECT id,json_extract(payload,'$.session_id'), json_extract(payload,'$.accepted_at'), "
                 "json_extract(payload,'$.sequence'),json_extract(payload,'$.payload.response_to'), "
-                "json_extract(payload,'$.payload.reaction') "
-                "FROM records WHERE " + _RELATIONSHIP_WHERE +
-                " AND target_type=? AND json_extract(payload,'$.payload.route')=? "
-                "AND (json_extract(payload,'$.session_id') != ? "
-                "OR json_extract(payload,'$.payload.speech_sequence') < ?) "
-                "ORDER BY json_extract(payload,'$.accepted_at') DESC, "
+                "json_extract(payload,'$.payload.reaction') FROM records WHERE " + _RELATIONSHIP_WHERE +
+                " AND " + actor_query + " AND " + order_query +
+                " ORDER BY json_extract(payload,'$.accepted_at') DESC, "
                 "json_extract(payload,'$.sequence') DESC,id DESC LIMIT ?",
-                (speaker, speech.route, binding.session_id, speech.sequence, RELATIONSHIP_LIMIT),
+                (*actor_params, *order_params, RELATIONSHIP_LIMIT),
             ).fetchall()
         evidence = {key: (session, at, seq, response, reaction)
                     for key, session, at, seq, response, reaction in rows}
         included = 0
-        # The single-writer Continuity has an already bounded chronological
-        # history. Its tail may contain contacts still queued or dropped by
-        # Memory. Do not expose their raw messages, or count duplicates twice.
         for event in reversed(recent):
             if event.get("event_type") not in ("SPEECH_RESPONSE_OBSERVED", "SPEECH_CONTACT_OBSERVED"):
                 continue
             payload = event["payload"]
             session = event["session_id"]
-            if (event["source"] != "Perception" or payload.get("relationship") is not True
-                    or payload.get("target") != speaker or payload.get("route") != speech.route
-                    or session == binding.session_id and payload["speech_sequence"] >= speech.sequence):
+            same_route = payload.get("target") == speaker and payload.get("route") == speech.route
+            account = payload.get("relationship_actor")
+            matched = (account in aliases or same_route and account is None) if aliases else same_route
+            if event["source"] != "Perception" or payload.get("relationship") is not True or not matched:
                 continue
+            if session == binding.session_id:
+                if current_order is not None:
+                    if event["sequence"] >= current_order:
+                        continue
+                elif (binding.channel is None or payload.get("route") == speech.route
+                      and payload.get("channel_generation") == generation):
+                    if payload["speech_sequence"] >= speech.sequence:
+                        continue
             key = session + ":" + event["event_id"]
             evidence[key] = (session, event["accepted_at"], event["sequence"],
                              payload.get("response_to"), payload.get("reaction"))
@@ -1076,14 +1106,15 @@ class Memory:
                 return None
         except (TypeError, ValueError):
             return None
-        return binding.session_id, binding.speech.sequence, binding.speech.speaker, binding.speech.route
+        return (binding.session_id, binding.speech.sequence, binding.speech.speaker, binding.speech.route,
+                binding.channel.generation if binding.channel is not None else None)
 
     def register_dialogue_claim(self, binding, claim, event, *, disclosure):
         """Register a model-selected lexical self-report only from actual accepted speech."""
         key = self._dialogue_scope(binding, disclosure)
         if key is None or type(claim) is not DialogueClaim or not claim.validate(binding.speech):
             return False
-        session, sequence, actor, route = key
+        session, sequence, actor, route, generation = key
         accepted = self._dialogue_sources.get(key)
         try:
             if (accepted is None or type(event) is not dict
@@ -1098,11 +1129,16 @@ class Memory:
         except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
             return False
         # One claim at most per accepted speech sequence, even on repeated registration.
-        ident = f"dialogue:{session}:{sequence}"
+        ident = (f"dialogue:{session}:{sequence}" if generation is None else
+                 f"dialogue:{session}:{event['event_id']}")
         payload = dict(type=DIALOGUE_KIND, epistemic_status="HEARD", self_id=self._self_id,
                        actor=actor, route=route, session_id=session, speech_sequence=sequence,
                        event_id=event["event_id"], accepted_at=accepted_at, sequence=event["sequence"],
                        attribute=claim.attribute, value=claim.value, quote=claim.quote, interpretation="UNVERIFIED")
+        if generation is not None:
+            payload["channel_generation"] = generation
+        if binding.relationship_actor is not None:
+            payload["verified_account"] = binding.relationship_actor
         with self._lock:
             inserted = self._db.execute(
                 "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, ?, ?) ON CONFLICT(id) DO NOTHING",
@@ -1115,7 +1151,7 @@ class Memory:
         key = self._dialogue_scope(binding, disclosure)
         if key is None or type(limit) is not int or not 1 <= limit <= MAX_DIALOGUE_FACTS:
             return ()
-        session, sequence, actor, route = key
+        session, sequence, actor, route, generation = key
         accepted = self._dialogue_sources.get(key)
         if accepted is None:
             return ()
@@ -1130,9 +1166,12 @@ class Memory:
         except (ValueError, TypeError, KeyError, OverflowError):
             return ()
         where = (DIALOGUE_WHERE + " AND target_type=? AND json_extract(payload,'$.route')=? "
-                 "AND (json_extract(payload,'$.session_id')<>? OR json_extract(payload,'$.speech_sequence')<?) "
+                 "AND (json_extract(payload,'$.session_id')<>? OR json_extract(payload,'$.sequence')<?) "
                  "AND json_extract(payload,'$.accepted_at')<=?")
-        params = actor, route, session, sequence, current_at
+        params = actor, route, session, current_event["sequence"], current_at
+        if binding.relationship_actor is not None:
+            where += " AND (json_extract(payload,'$.verified_account') = ? OR json_extract(payload,'$.verified_account') IS NULL)"
+            params += (binding.relationship_actor,)
         with self._lock:
             current = self._db.execute(
                 "SELECT attribute FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
@@ -1140,15 +1179,23 @@ class Memory:
                 "ROW_NUMBER() OVER (PARTITION BY json_extract(payload,'$.attribute') ORDER BY "
                 "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) AS rank "
                 "FROM records WHERE " + where + ") WHERE rank=1 ORDER BY at DESC,seq DESC,id DESC LIMIT ?",
-                (*params, limit),
+                (*params, MAX_DIALOGUE_SOURCE_HISTORY),
             ).fetchall()
+            # Scope/accepted source are checked *before* this bounded topic rank.
+            # Four newer unrelated self-reports must not bury an older requested
+            # attribute. No user name/actor is inferred from text.
+            from .understanding_recall import ranked_dialogue_attributes
+            topic = binding.talk.topic.terms if binding.talk is not None else ()
+            selected = ranked_dialogue_attributes(
+                tuple(attribute for (attribute,) in current if isinstance(attribute, str)),
+                (binding.speech.text, *topic), limit=limit)
             evidence = [self._db.execute(
                 "SELECT payload FROM records WHERE " + where
                 + " AND json_extract(payload,'$.attribute')=? "
                   "ORDER BY json_extract(payload,'$.accepted_at') DESC, "
                   "json_extract(payload,'$.sequence') DESC,id DESC LIMIT ?",
                 (*params, attribute, MAX_DIALOGUE_EVIDENCE),
-            ).fetchall() for (attribute,) in current]
+            ).fetchall() for attribute in selected]
         results = []
         for rows in evidence:
             try:
@@ -1652,10 +1699,19 @@ class Memory:
             results = []
             for row in rows:
                 if (projection := self._dream_projection(row, session_id)) is not None:
-                    results.append(projection)
-                    if len(results) == RETRIEVED_LIMIT:
-                        break
-            return tuple(results)
+                    results.append((row[1], projection))
+            if not results:
+                return ()
+            scope, first = results[0]
+            # Prefer a distinct opposite result with the same validated typed
+            # target and original scope from this already bounded window.
+            # The projected pair remains historical and does not prove equal
+            # tools/environment or a universal causal relation.
+            opposite = next((item for other_scope, item in results[1:]
+                             if other_scope == scope and related_outcome_pair(first, item)), None)
+            if opposite is not None:
+                return first, opposite
+            return tuple(item for _,item in results[:RETRIEVED_LIMIT])
 
     def review_dream_experiences(self, experiences, session_id, generation):
         """Mark only the exact still-pending presented records after a validated DREAM."""
@@ -3112,6 +3168,8 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
                    "target_type,json_extract(payload,'$.route'),json_extract(payload,'$.attribute'),"
                    "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) "
                    "WHERE " + DIALOGUE_WHERE)
+        db.execute("CREATE INDEX IF NOT EXISTS relationship_verified_actor ON records(json_extract(payload,'$.payload.relationship_actor'))"
+                   " WHERE " + _RELATIONSHIP_WHERE)
         db.execute("CREATE INDEX IF NOT EXISTS display_names_target ON records(target_type)"
                    " WHERE kind='KNOWLEDGE' AND source='WorldBodyDisplay'")
         external.create_index(db)

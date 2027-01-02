@@ -37,7 +37,8 @@ from .chat import (
     recent_dialogue,
 )
 from .creation import CREATE_GOALS, RECIPES, creation_targets, placement_product, recipe_product
-from .disclosure import grant_digest
+from .disclosure import SharedContext, grant_digest
+from .dream_experience import related_outcome_pair
 from .experience_confidence import OBSERVED_HALF_LIFE_MS, decayed_weight
 from .external_knowledge import matches_prediction as external_prediction_matches
 from .failure_review import FailureEvidence
@@ -75,6 +76,7 @@ from .survival import BREATHING_GOAL, COMBAT_GOAL, RECOVERY_GOAL, REST_GOAL, SLE
 from .talk import talk_perspective, talk_view
 from .talk_recall import RecallCandidate, related_candidates, talk_search_terms
 from .think import DreamInput, ImagineInput, NeedTargetType, QuestionInput, ReplyInput
+from .understanding_recall import UnderstandingIndex, internal_note, select_note
 from .walk import ROUTE_START_REFUSALS, SUBJECT_START_REFUSALS, valid_route_key
 from .will import WILL_GOAL
 
@@ -406,12 +408,13 @@ class Context:
     def parallel_interface(self):
         return getattr(self.capability.perception, "interface_route", None) is not None
 
-    def __init__(self, state, capability, *, disclosure=None, chat_expressions=()):
+    def __init__(self, state, capability, *, disclosure=None, chat_expressions=(), world_disclosure=None):
         self.state = state
         self.capability = capability
         if disclosure is not None:
             disclosure.validate(state)
         self.disclosure = disclosure
+        self.world_disclosure = world_disclosure
         self.chat_expressions = validate_chat_expressions(chat_expressions)
         if disclosure is None and self.chat_expressions:
             raise ValueError("chat expression requires disclosed dialogue")
@@ -1497,6 +1500,17 @@ class Context:
             return None
         will_enabled = candidate.goal_id == WILL_GOAL and goal.will_evidence is not None
         self._require_think_input(data, max_chars)
+        # Historical handoff witness is optional and never a current grant.
+        if candidate.goal_id == LONG_GOAL_REVIEW and data.get("will_plan_ids"):
+            history = cap.long_goals.progress_history(data["will_plan_ids"][0])
+            if history and tuple(history[-1]["scope"]) != cap.long_goal_scope():
+                last = history[-1]["condition"]
+                summary = {"kind":last["kind"], "status":"HISTORICAL_NOT_CURRENT"}
+                if last["kind"] != "talk_sent":
+                    summary["subject"] = last["subject"]
+                progress = dict(count=len(history), last=summary)
+                if len(self._think_text(dict(data, prior_goal_progress=progress))) <= max_chars:
+                    data["prior_goal_progress"] = progress
         if will_enabled:
             for entry in self.state.understanding.entries:
                 if "SELF" not in entry["lenses"]:
@@ -1925,11 +1939,16 @@ class Context:
                     new = [*data.get("related_understanding", ()), row]
                     if len(self._think_text(dict(data, related_understanding=new))) <= max_chars:
                         data["related_understanding"] = new
+        understanding = getattr(self.state, "understanding", None)
+        pertinent_entries = self._understanding_relevance().select(
+            tags=(goal.goal_id, candidate.skill.skill_id, candidate.skill.operation),
+            subjects=tuple(wanted) + (candidate.skill.target, candidate.observed_target_kind, goal.observed_kind),
+            text=(goal.description,), evidence_ids=tuple(knowledge_refs),
+        ) if not minimum and understanding is not None else ()
         if knowledge_refs:
-            understanding = self.state.understanding
             revision = understanding.revision
             data["understanding"] = []
-            for entry in understanding.entries:
+            for entry in pertinent_entries:
                 if entry["lenses"] != ["WORLD"] or entry["epistemic_status"] == "OBSERVED":
                     continue
                 data["understanding"].append({k: entry[k] for k in ("id", "text", "lenses", "epistemic_status")})
@@ -1940,6 +1959,19 @@ class Context:
             if not presented:
                 data.pop("understanding")
         if not minimum:
+            # Related notes are advisory interpretation, not writable aliases.
+            # Preserve stronger independently grounded analogies and avoid duplicate notes.
+            seen = set(presented) | {row["id"] for row in data.get("related_understanding", ())}
+            for entry in pertinent_entries:
+                if entry["id"] in seen or entry.get("source") == "INITIAL":
+                    continue
+                row = dict(internal_note(entry), scope_relationship="HISTORICAL_CURRENT_CONDITIONS_UNVERIFIED")
+                new = [*data.get("related_understanding", ()), row]
+                if len(new) > RETRIEVED_LIMIT:
+                    break
+                if len(self._think_text(dict(data, related_understanding=new))) <= max_chars:
+                    data["related_understanding"] = new
+                    seen.add(entry["id"])
             # Current subject assessment is an interpretation with scope and
             # basis, not a hypothesis source that grants action or truth.
             kind = goal.observed_kind or (goal.observed_look.subject.kind
@@ -1978,7 +2010,9 @@ class Context:
                    long_eligible=len(offered_conditions),
                    long_fitted=len(long_goal_refs), long_budget_misses=len(long_budget_misses-set(dict(long_goal_refs).values())))
         return QuestionInput(
-            ref, candidate.goal_id, candidate.question_opening, p.body_sequence, prompt,
+            ref, candidate.goal_id, candidate.question_opening,
+            cap.will_observation_sequence() if candidate.goal_id in (WILL_GOAL, LONG_GOAL_REVIEW)
+            else p.body_sequence, prompt,
             data.get("observed_nearby_kind"), goal.observed_feature if intrinsic else None,
             goal.observed_change if intrinsic else None,
             depth=candidate.question_depth, missing_target=candidate.missing_target,
@@ -2019,7 +2053,9 @@ class Context:
 
         ids, refs = [], ()
         if not minimum:
-            for entry in understanding.entries[:2]:
+            for entry in self._understanding_relevance().select(
+                    tags=(goal.goal_id, candidate.skill.skill_id), subjects=(goal.idle_landmark.label,),
+                    text=(goal.description,))[:2]:
                 data["understanding"].append({
                     k: entry[k] for k in ("id", "text", "lenses", "epistemic_status")
                 })
@@ -2115,7 +2151,12 @@ class Context:
         # experience precedence, then combine it with an existing understanding
         # if it fits. No new cognition level or periodic inference.
         raw_rows = [("experience", e) for e in experiences]
-        rows = raw_rows[:1] + [("subject", e) for e in entries] + raw_rows[1:]
+        # A related success/failure pair is a useful counterexample candidate,
+        # not proof of identical circumstances. Preserve both when their
+        # bounded inputs fit; otherwise the ordinary review still works.
+        paired = len(experiences) == 2 and related_outcome_pair(*experiences)
+        rows = (raw_rows + [("subject", e) for e in entries] if paired else
+                raw_rows[:1] + [("subject", e) for e in entries] + raw_rows[1:])
         if minimum:
             # A compact retry selects the shortest eligible source rather than
             # preserving an oversized first note. All refs bind to the final input.
@@ -2143,6 +2184,13 @@ class Context:
                 break
         if not data["subjects"] and not refs:
             raise ThinkInputBudget
+        if paired and len(refs) == 2:
+            # Give the model related evidence, not a claim of equivalent
+            # bodies, contexts, or causal effect.
+            comparison = {"support_and_counterexample_candidates":[alias for alias,_ in refs],
+                          "applicability":"CONDITIONS_NOT_PROVEN_EQUIVALENT"}
+            if len(self._think_text(dict(data, evidence_comparison=comparison))) <= max_chars:
+                data["evidence_comparison"] = comparison
         return DreamInput(
             ref, sleep.opening_sequence if sleep is not None else cap.rest_opening,
             p.body_sequence, self.state.understanding.revision,
@@ -2150,8 +2198,28 @@ class Context:
             experience_refs=refs,
         )
 
-    def _live_activity(self):
+    def disclosure_for(self, binding):
+        channel = binding.channel
+        if channel is None or channel.kind == "EXTERNAL":
+            return self.disclosure
+        # Explicit public World reply configuration authorizes a local line,
+        # not the external Studio grant or its private memory. An optional
+        # trusted owner policy may supply a grant only for this exact route.
+        grant = self.world_disclosure(channel) if self.world_disclosure is not None else None
+        if grant is None:
+            grant = SharedContext(self.state.self_id, self.state.soul.version)
+        if type(grant) is not SharedContext or grant.relationship_scope not in (None, channel.route):
+            raise ValueError("invalid World-local speech grant")
+        grant.validate(self.state)
+        return grant
+
+    def expressions_for(self, binding):
+        return () if binding.channel is not None and binding.channel.kind == "WORLD" else self.chat_expressions
+
+    def _live_activity(self, binding=None):
         p = self.capability.perception
+        if binding is not None and binding.channel is not None and binding.channel.kind == "WORLD":
+            return None
         if not (self.parallel_interface and self.disclosure is not None
                 and self.disclosure.live_activity and p.interface_ready):
             return None
@@ -2175,13 +2243,14 @@ class Context:
         return result
 
     def _reply_data(self, binding, *, talk_prior=(), talk_remaining=None, live_activity=None):
-        if self.disclosure is not None:
+        if self.disclosure_for(binding) is not None:
             data = dict(profile="THINK_REPLY", speech=current_speech_view(binding) if binding.talk is not None else binding.speech.text,
                         current=self._shared_current(live_activity), soul=self.state.soul.text,
                         dialogue_scope=dialogue_scope(binding.speech),
                         understanding=[], shared_knowledge=[], shared_experience=[])
-            if self.chat_expressions:
-                data["available_expressions"] = list(self.chat_expressions)
+            expressions = self.expressions_for(binding)
+            if expressions:
+                data["available_expressions"] = list(expressions)
             if binding.talk is not None:
                 data["talk"] = talk_view(binding.talk, talk_prior, talk_remaining or 1)
                 data["perspective"] = talk_perspective(binding.talk, binding.speech.speaker)
@@ -2201,7 +2270,7 @@ class Context:
         )
 
     def _talk_recall_kinds(self, binding):
-        grant = self.disclosure
+        grant = self.disclosure_for(binding)
         if binding.talk is None or grant is None:
             return ()
         return tuple(kind for kind,refs in (("EXPERIENCE",grant.experience_refs),
@@ -2217,8 +2286,9 @@ class Context:
                     continue
                 fact = SharedRecallFact("UNDERSTANDING",row["text"],row["epistemic_status"],
                                         "CURRENT","Understanding",lenses=tuple(row["lenses"]))
-                yield RecallCandidate(kind, fact.view(), tuple(row["lenses"]),
-                                      (row["text"], *row["lenses"]), identity=(row["id"],))
+                yield RecallCandidate(kind, fact.view(), (*row["lenses"], *row.get("goal_tags", ())),
+                                      (row["text"], *row["lenses"]), timestamp=row["updated_at"],
+                                      identity=(row["id"],))
         elif kind == "WILL":
             refs = dict(grant.will_refs)
             for row in self.state.long_goals.view():
@@ -2265,7 +2335,7 @@ class Context:
         kinds = self._talk_recall_kinds(binding)
         if not kinds:
             return None
-        grant = self.disclosure
+        grant = self.disclosure_for(binding)
         if binding.session_id != self.capability.perception.session_id:
             raise ValueError("inactive TALK recall")
         grant.validate(self.state)
@@ -2285,18 +2355,30 @@ class Context:
         speech = binding.speech.text
         topic = binding.talk.topic.terms
         query = " ".join((speech, *(term for term in topic if term not in speech)))[:512]
-        semantic = (memory.semantic_recall if getattr(memory,"semantic_recall_ready",False) else None)
+        semantic = (memory.semantic_recall if grant == self.disclosure and getattr(memory,"semantic_recall_ready",False) else None)
         return rows, terms, previous, speech, query, semantic, grant
 
     def _rank_related_talk(self, binding, snapshot):
         if snapshot is None or isinstance(snapshot,TalkRecall):
             return snapshot
         rows, terms, previous, speech, query, semantic, grant = snapshot
-        observations, facts = [], []
+        observations, facts, current_refs = [], [], []
         for candidate in related_candidates(rows, terms, previous, limit=MAX_SHARED_OBSERVATIONS,
                                             source_text=speech, semantic=semantic, semantic_text=query):
+            before = len(facts)
             self._append_recall_projection(candidate.projection, observations, facts)
-        return TalkRecall("RELATED",tuple(observations),tuple(facts),binding,grant)
+            if len(facts) > before and candidate.kind in ("UNDERSTANDING", "WILL"):
+                current_refs.append((before, candidate.identity[0]))
+        return TalkRecall("RELATED", tuple(observations), tuple(facts), binding, grant,
+                          state_fact_refs=tuple(current_refs))
+
+    def _state_fact_current(self, kind, ident, grant, fact):
+        # Validate only the already selected exact state fact by owner digest.
+        # A later segment never searches for a replacement or re-ranks Memory.
+        view = fact.view()
+        view.pop("retrieval_basis", None)
+        return any(row.identity == (ident,) and row.projection == view
+                   for row in self._state_recall_candidates(grant, kind))
 
     def retrieve_related_talk(self, binding):
         """Synchronous diagnostic entry; ordinary TALK uses the async form."""
@@ -2352,7 +2434,7 @@ class Context:
     @staticmethod
     def think_opening(candidate):
         return (candidate.skill.target, candidate.question_opening,
-                candidate.speech.speech.sequence if candidate.speech is not None else None)
+                candidate.speech.source_key if candidate.speech is not None else None)
 
     def think_rejection(self, candidate, *, binding=None, data=None):
         if data is None:
@@ -2400,16 +2482,17 @@ class Context:
     def compile_reply(self, binding, ref, max_chars, *, minimum=False, talk_prior=(), talk_remaining=None,
                       talk_recall=None):
         understanding = self.state.understanding
-        if self.parallel_interface and (binding.speech.route != self.capability.perception.interface_route
-                or not self.capability.perception.interface_ready):
+        if self.parallel_interface and not self.capability.perception.channel_current(binding):
             return None
-        live_activity = self._live_activity() if binding.talk is not None else None
+        grant = self.disclosure_for(binding)
+        expressions = self.expressions_for(binding)
+        live_activity = self._live_activity(binding) if binding.talk is not None else None
         data = self._reply_data(binding, talk_prior=talk_prior, talk_remaining=talk_remaining,
                                 live_activity=live_activity)
 
         if talk_recall is not None and (type(talk_recall) is not TalkRecall
                 or not self._talk_recall_kinds(binding)
-                or talk_recall.binding != binding or talk_recall.disclosure != self.disclosure):
+                or talk_recall.binding != binding or talk_recall.disclosure != grant):
             raise ValueError("invalid TALK recall context")
         if talk_recall is not None:
             data["recall"]["status"] = (
@@ -2423,7 +2506,7 @@ class Context:
             return self._think_text(data)
 
         included = set()
-        if self.disclosure is not None:
+        if grant is not None:
             observations = []
             recall_facts = []
             relationship = None
@@ -2444,7 +2527,14 @@ class Context:
                             data["recall"]["status"]="MATCHED" if observations or recall_facts else recall_status
                             continue
                         observations.append(obs)
-                    for row in talk_recall.facts:
+                    current_refs = dict(talk_recall.state_fact_refs)
+                    for index, row in enumerate(talk_recall.facts):
+                        if row.kind in ("UNDERSTANDING", "WILL") and not self._state_fact_current(
+                                row.kind, current_refs.get(index), grant, row):
+                            # A previously retrieved current interpretation is
+                            # not necessarily still current. Omit rather than
+                            # invent a fresh reading or perform another search.
+                            continue
                         layer={"KNOWLEDGE":"shared_knowledge","UNDERSTANDING":"understanding","WILL":"will"}[row.kind]
                         data.setdefault(layer,[]).append(row.view())
                         data["recall"]["status"]="MATCHED"
@@ -2470,9 +2560,9 @@ class Context:
                 if binding.talk is None:
                     include_dialogue()
                 source_event = accepted_dialogue_input(binding, self.state.continuity.history)
-                scope = self.disclosure.relationship_scope
+                scope = grant.relationship_scope
                 read_enabled = bool(source_event is not None and scope is not None
-                                    and self.disclosure.self_id == self.state.self_id
+                                    and grant.self_id == self.state.self_id
                                     and scope == binding.speech.route
                                     and source_event["payload"].get("relationship") is True)
                 # The same exact accepted source keeps its earlier authorized
@@ -2481,7 +2571,7 @@ class Context:
                 claim_enabled = read_enabled and not talk_prior
                 retrieve = getattr(self.capability.memory, "dialogue_facts", None)
                 if read_enabled and callable(retrieve):
-                    for fact in retrieve(binding, disclosure=self.disclosure, limit=4):
+                    for fact in retrieve(binding, disclosure=grant, limit=4):
                         facts.append(fact)
                         data["viewer_facts"] = [item.recent_view() if binding.talk is not None else item.view() for item in facts]
                         if len(render()) > max_chars:
@@ -2505,7 +2595,7 @@ class Context:
                 if binding.talk is None:
                     # The legacy non-AUTOMATIC REPLY keeps its historical wire.
                     for experience in self.capability.memory.disclosed_experiences(
-                        self.disclosure.experience_refs, session_id=binding.session_id,
+                        grant.experience_refs, session_id=binding.session_id,
                     ):
                         try:
                             observation = SharedObservation.from_projection(f"exp:{len(observations)+1}", experience)
@@ -2517,7 +2607,7 @@ class Context:
                         else:
                             observations.append(observation)
                 relationship = self.capability.memory.relationship(
-                    binding, disclosure=self.disclosure, recent=self.state.continuity.history,
+                    binding, disclosure=grant, recent=self.state.continuity.history,
                 )
                 if relationship is not None:
                     data["relationship"] = relationship.view()
@@ -2526,7 +2616,7 @@ class Context:
                         relationship = None
             return ReplyInput(ref, binding, render(), understanding.revision, frozenset(),
                               shared_context=True, shared_observations=tuple(observations),
-                              shared_relationship=relationship, chat_expressions=self.chat_expressions,
+                              shared_relationship=relationship, chat_expressions=expressions,
                               recent_dialogue=tuple(dialogue), viewer_facts=tuple(facts), dialogue_quote=quote,
                               dialogue_claim_enabled=claim_enabled,
                               dialogue_read_enabled=read_enabled and binding.talk is not None,
@@ -2535,7 +2625,8 @@ class Context:
                               recall_status=recall_status, recall_facts=tuple(recall_facts),
                               live_activity=live_activity)
         if not minimum:
-            for entry in sorted(understanding.entries, key=lambda e: "GENERAL" not in e["goal_tags"]):
+            for entry in self._understanding_relevance().select(tags=("TALK",),
+                                         text=(binding.speech.text,)):
                 item = {
                     "id": entry["id"],
                     "text": entry["text"],
@@ -2875,7 +2966,9 @@ class Context:
                 # a shared request; a viewer cannot enable those profiles.
                 if self.shared_only and (
                     candidate.speech is None or candidate.skill.operation != "CHAT"
-                ):
+                ) and not (candidate.goal_id in (WILL_GOAL, LONG_GOAL_REVIEW)
+                           and candidate.skill.skill_id == "QUESTION"
+                           and cap.current_will_channel_scope() is not None):
                     reject(candidate, "PRIVATE_CONTEXT")
                     continue
                 extracted.append(candidate.view())
@@ -3138,6 +3231,67 @@ class Context:
         # a retreat happens to bind a direction rather than that organism.
         return tuple(row for _, row in sorted(relevant, key=lambda item: (item[0], item[1].get("distance_estimate", 0), item[1]["subject"]))[:2])
 
+    def prepare_understanding(self):
+        """Build the disposable CPU index before normal Body/Reflex processing."""
+        self._understanding_relevance()
+
+    def _understanding_relevance(self):
+        understanding = self.state.understanding
+        cached = getattr(self, "_understanding_index", None)
+        if (cached is None or cached[0] is not understanding
+                or cached[1] != understanding.revision or cached[2] is not understanding.entries):
+            previous = cached[3] if cached is not None and cached[0] is understanding else None
+            cached = (understanding, understanding.revision, understanding.entries,
+                      UnderstandingIndex(understanding.entries, previous=previous))
+            self._understanding_index = cached
+        return cached[3]
+
+    def _decision_understanding(self, options, *, shared=False):
+        candidates = tuple(c for c in options.values() if c is not None)
+        tags, subjects, text = [], [], []
+        for candidate in candidates:
+            tags.extend((candidate.goal_id, candidate.skill.skill_id, candidate.skill.operation,
+                         *candidate.motive_refs))
+            if candidate.speech is not None:
+                binding = candidate.speech
+                if binding.talk is not None:
+                    text.extend(binding.talk.topic.terms)
+                text.extend(word for _, _, word in getattr(binding.speech, "words", ()))
+            else:
+                subjects.extend((candidate.observed_target_kind, candidate.skill.target))
+            goal = self.capability.goals.get(candidate.goal_id)
+            if goal is not None:
+                text.append(goal.description)
+                subjects.append(goal.observed_kind)
+        index = self._understanding_relevance()
+        allowed = None
+        if shared:
+            # L1 selection on a shared-only interface sees no private notes.
+            # Permission remains the exact original owner digest, not a name match.
+            grants = tuple(self.disclosure_for(candidate.speech) for candidate in candidates
+                           if candidate.speech is not None)
+            if not grants:
+                grants = (self.disclosure,)
+            refs = set.intersection(*(set(grant.understanding_refs) if grant is not None else set()
+                                      for grant in grants))
+            allowed = tuple(ident for ident, digest in sorted(refs) if ident in index.by_id
+                            and digest == grant_digest(internal_note(index.entries[index.by_id[ident]])))
+        return index.select(tags=tuple(tags), subjects=tuple(subjects), text=tuple(text), allowed_ids=allowed)
+
+    def _fit_select_understanding(self, body, options, render, max_chars, *, shared=False):
+        included = []
+        relevant = self._decision_understanding(options, shared=shared)
+        for entry in relevant:
+            body["understanding"].append(select_note(entry))
+            if len(render()) > max_chars:
+                body["understanding"].pop()
+                continue
+            included.append(entry["id"])
+        trace.emit("context.understanding_projection", profile=body["profile"],
+                   revision=self.state.understanding.revision, presented_ids=included,
+                   status="MATCHED" if included else "OMITTED" if relevant else "NO_MATCH",
+                   omitted=len(relevant) - len(included), sensitive=True)
+
     def compile(self, max_chars, pick=None, *, retry_from=None, minimum=False):
         prepared = self._prepare_select(max_chars, pick, retry_from=retry_from, minimum=minimum)
         if prepared is None:
@@ -3148,7 +3302,10 @@ class Context:
         def render():
             return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
-        if minimum or self.shared_only or self.parallel_interface and not cap.perception.body_available:
+        if minimum:
+            return render(), options, extracted
+        if self.shared_only or self.parallel_interface and not cap.perception.body_available:
+            self._fit_select_understanding(body, options, render, max_chars, shared=True)
             return render(), options, extracted
 
         # Other qualified motives enrich the selected action only if they fit,
@@ -3237,11 +3394,7 @@ class Context:
             ):
                 del body["recent_look"]
         if "understanding" in body:
-            for entry in self.state.understanding.entries:
-                body["understanding"].append(entry["text"])
-                if len(render()) > max_chars:
-                    body["understanding"].pop()
-                    break
+            self._fit_select_understanding(body, options, render, max_chars)
         for label, candidate in options.items():
             if candidate is None or candidate.assessment is None:
                 continue

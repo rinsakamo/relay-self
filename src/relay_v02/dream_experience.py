@@ -141,3 +141,11 @@ def dream_projection(record_id, event, skill, outcome, reason, at, session_id, r
         review_session, target, facts,
         level if isinstance(level, str) and re.fullmatch(r"[a-z0-9_.-]{1,48}:[a-z0-9_./-]{1,64}", level) else None,
     )
+
+
+def related_outcome_pair(first, second):
+    """Only candidate comparison; related target does not prove same conditions."""
+    return (first.record_id != second.record_id and bool(first.target)
+            and first.operation == second.operation and first.target == second.target
+            and first.observed_level == second.observed_level
+            and {first.outcome, second.outcome} == {"SUCCESS", "FAILED"})

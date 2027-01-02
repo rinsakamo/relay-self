@@ -69,6 +69,7 @@ from .creation import (
 from .equipment import EQUIPMENT_GOALS, EQUIPMENT_OPERATIONS, equipment_targets
 from .experience_confidence import confidence_band
 from .failure_review import EffectContext, FailureEvidence, FailureReview, Purpose, Strategy
+from .goal_conditions import TalkDeliveryCondition, channel_scope
 from .home_knowledge import placement_cell
 from .imagine import IMAGINE_GOAL, idle_landmarks
 from .long_goal import LongGoalBook, LongGoalCondition
@@ -515,6 +516,8 @@ class Capability:
         self.understanding = None
         self.long_goals = LongGoalBook()
         self.will = WillSchema()
+        self.will_channel_route = None
+        self._will_channel_binding = None
         self._will_bases = {}
         self._long_goal_keys = set()
         self._long_goal_bindings = ()
@@ -972,10 +975,95 @@ class Capability:
 
     def long_goal_scope(self):
         scope = self.motive_scope()
-        if scope is None:
+        if scope is not None:
+            _, session, body, (level, epoch) = scope
+            return session, body, level, epoch
+        return self.current_will_channel_scope()
+
+    def _binding_channel_scope(self, binding):
+        """Consume the authenticated binding's scope, never infer audience identity."""
+        p = self.perception
+        if (binding is None or binding.talk is None or binding.session_id != p.session_id
+                or binding.speech.route != self.will_channel_route):
             return None
-        _, session, body, (level, epoch) = scope
-        return session, body, level, epoch
+        channel = getattr(binding, "channel", None)
+        if channel is None:
+            if not p.interface_ready or not p.presentation_current(p.body_epoch):
+                return None
+            generation = p.interface_generation or p.session_id
+        else:
+            current = getattr(p, "channel_current", None)
+            if not callable(current) or not current(binding):
+                return None
+            generation = channel.generation
+        return p.session_id, "CHANNEL", binding.speech.route, generation
+
+    def current_will_channel_scope(self):
+        p = self.perception
+        if (self.will_channel_route is None or not p.body_available
+                or self.operations != frozenset({"CHAT"})):
+            return None
+        for goal in self.goals.values():
+            binding = goal.speech
+            if binding is not None and self.talk_available(binding):
+                scope = self._binding_channel_scope(binding)
+                if scope is not None:
+                    self._will_channel_binding = binding
+                    return scope
+        if self._will_channel_binding is not None:
+            return self._binding_channel_scope(self._will_channel_binding)
+        if p.interface_ready:
+            return p.session_id, "CHANNEL", self.will_channel_route, p.interface_generation or p.session_id
+        return None
+
+    def _channel_long_goal_offers(self, scope):
+        rows = {}
+        for goal in tuple(self.goals.values()):
+            binding = goal.speech
+            if (binding is not None and binding.talk is not None
+                    and self._binding_channel_scope(binding) == scope and self.talk_available(binding)):
+                condition = TalkDeliveryCondition.from_binding(binding)
+                rows.setdefault(condition, []).append(goal)
+        return rows
+
+    def will_observation_sequence(self):
+        p = self.perception
+        if not channel_scope(self.long_goal_scope()):
+            return p.body_sequence
+        binding = self._will_channel_binding
+        # E2 exposes accepted order across independent sources. The legacy
+        # standalone World has its single ordinary Perception sequence.
+        return (getattr(p, "accepted_order", p.sequence)
+                if getattr(binding, "channel", None) is not None else p.sequence)
+
+    def note_talk_delivery(self, binding, event, *, epoch):
+        """Existing accepted SPEECH_SENT only. No content/response truth inferred."""
+        p = self.perception
+        scope = self._binding_channel_scope(binding)
+        body = event.get("payload", {})
+        target = binding.talk
+        if (not channel_scope(scope) or scope != self.long_goal_scope()
+                or p.body_epoch != epoch or event.get("session_id") != p.session_id
+                or event.get("event_type") != "SPEECH_SENT" or event.get("source") != "Execution"
+                or body.get("route") != target.route or body.get("speech_sequence") != binding.speech.sequence
+                or body.get("audience_kind") != target.audience.kind
+                or tuple(body.get("audience_members", ())) != target.audience.actors
+                or body.get("segment_index") != 1):
+            return False
+        channel = getattr(binding, "channel", None)
+        if channel is not None and body.get("channel_generation") != channel.generation:
+            return False
+        episode, witness = body.get("talk_episode"), event.get("event_id")
+        condition = TalkDeliveryCondition.from_binding(binding)
+        sequence = self.will_observation_sequence()
+        changed = self.long_goals.observe_delivery(scope, condition, episode, witness, sequence)
+        self.will.bind(scope)
+        self.will.note_delivery(episode, sequence, scope)
+        if changed:
+            self.will.revision += 1
+        before = self.goals.get(WILL_GOAL)
+        self._publish_will(sequence)
+        return self.refresh_long_goals() or changed or before != self.goals.get(WILL_GOAL)
 
     def reviewed_goal(self, evidence):
         """A review can describe old evidence even after its original motive ends."""
@@ -989,7 +1077,10 @@ class Capability:
     def long_goal_options(self, *, review_goal=None, wanted_subjects=(), relevant_cell=None):
         """Present bounded factual conditions, never inferred execution authority."""
         frame = self.perception.body_frame
-        if frame is None or self.long_goal_scope() is None:
+        scope = self.long_goal_scope()
+        if channel_scope(scope):
+            return tuple(self._channel_long_goal_offers(scope))[:32]
+        if frame is None or scope is None:
             return ()
         result = []
         # Prefer the current purpose's observed alternatives within the same
@@ -1147,10 +1238,15 @@ class Capability:
             return False
         # A thought can outlive the current grant; do not bind a stale
         # location until the model has a fresh currently offered condition.
-        locations = {(p.kind, p.cell) for p in fixed_places(self.perception)}
-        if any(c.kind == "location" and (c.subject, c.cell) not in locations
-               for c in proposal.conditions):
-            return False
+        if channel_scope(source.long_goal_scope):
+            if any(c not in self._channel_long_goal_offers(source.long_goal_scope)
+                   for c in proposal.conditions):
+                return False
+        else:
+            locations = {(p.kind, p.cell) for p in fixed_places(self.perception)}
+            if any(c.kind == "location" and (c.subject, c.cell) not in locations
+                   for c in proposal.conditions):
+                return False
         if (getattr(source, "will_enabled", False) and proposal.replace_id is None and proposal.will_mode is None
                 or proposal.will_mode is not None and (
                     proposal.replace_id is None and (not getattr(source, "will_enabled", False)
@@ -1163,7 +1259,10 @@ class Capability:
         if proposal.will_mode == "PURPOSE":
             # Capture current positive observations as baseline, not fresh
             # evidence requiring an immediate second reflection.
-            self.will.observe_possibilities(self.perception.body_frame)
+            if channel_scope(source.long_goal_scope):
+                self.will.observe_channel_possibilities(self._channel_long_goal_offers(source.long_goal_scope))
+            else:
+                self.will.observe_possibilities(self.perception.body_frame)
             self._will_bases[key] = self.will.revision
         self.refresh_long_goals()
         if isinstance(source, QuestionInput):
@@ -1185,7 +1284,16 @@ class Capability:
     def refresh_long_goals(self):
         p = self.perception
         scope = self.long_goal_scope()
-        changed = self.long_goals.observe(p.body_frame, scope) if p.body_frame is not None else False
+        if channel_scope(scope):
+            available = self._channel_long_goal_offers(scope)
+            self.will.bind(scope)
+            if any(row.get("will_mode") and row["state"] in ("PURPOSE_ONLY", "REVIEW_REQUIRED")
+                   for row in self.long_goals.view()):
+                self.will.observe_channel_possibilities(available)
+            changed = self.long_goals.observe_channel(scope, available)
+        else:
+            changed = self.long_goals.observe(p.body_frame, scope) if p.body_frame is not None else False
+        sequence = self.will_observation_sequence()
         active_purpose_ids = {row["plan_id"] for row in self.long_goals.view()
                               if row.get("will_mode") and row["state"] in ("PURPOSE_ONLY", "REVIEW_REQUIRED")}
         self._will_bases = {key: value for key, value in self._will_bases.items() if key in active_purpose_ids}
@@ -1196,12 +1304,12 @@ class Capability:
             keys.add(key)
             strength = self.long_goals.condition_strength(condition, scope)
             if key not in self._long_goal_keys or self.goals.get(key) is None or self.goals[key].strength != strength:
-                self.replace(Goal(key, strength, "長期目的の条件: "+json.dumps(condition.view(),ensure_ascii=False,separators=(",",":")), p.body_sequence))
+                self.replace(Goal(key, strength, "長期目的の条件: "+json.dumps(condition.view(),ensure_ascii=False,separators=(",",":")), sequence))
                 changed = True
         for key in self._long_goal_keys - keys:
             goal = self.goals.get(key)
             if goal is not None:
-                self.replace(replace(goal, strength=0, sequence=p.body_sequence))
+                self.replace(replace(goal, strength=0, sequence=sequence))
         changed |= keys != self._long_goal_keys
         self._long_goal_keys = keys
         # Compare actual capability bindings, not evolving sequence IDs or
@@ -1223,7 +1331,7 @@ class Capability:
         if review != self._long_goal_review_basis:
             self._long_goal_review_basis = review
             self.replace(Goal(LONG_GOAL_REVIEW, .16 if review else 0,
-                              "長期目的の現在条件や不足材料を見直したい", p.body_sequence))
+                              "長期目的の現在条件や不足材料を見直したい", sequence))
             changed = True
         return self.refresh_resource_needs() or changed
 
@@ -1232,7 +1340,8 @@ class Capability:
         Unknown/while-growing/ACTIVE body competition are not a failed plan.
         """
         p, frame = self.perception, self.perception.body_frame
-        if frame is None or frame.body_change is not None or self.long_goal_scope() is None:
+        scope = self.long_goal_scope()
+        if frame is None or frame.body_change is not None or scope is None:
             return ()
         rows = []
         offered = {c.goal_id for c in self.long_goal_candidates()
@@ -1251,6 +1360,9 @@ class Capability:
                     rows.append((plan["plan_id"],plan["index"],"REVALIDATE"))
                 continue
             condition = plan["current"]
+            if channel_scope(scope):
+                # Loss of a floor is not disproof and must not busy-loop QUESTION.
+                continue
             if plan["state"] == "WAITING_OBSERVATION" and condition is not None:
                 # Review an unreadable condition, not a contradiction. The
                 # accepted plan/current condition stays in the intention book.
@@ -1294,11 +1406,23 @@ class Capability:
     def long_goal_candidates(self):
         """Apply current long-goal stimulus to the very same physical work bindings."""
         p, frame = self.perception, self.perception.body_frame
-        if (frame is None or self.long_goal_scope() is None or not p.body_available
+        scope = self.long_goal_scope()
+        if channel_scope(scope):
+            rows = []
+            offers = self._channel_long_goal_offers(scope)
+            for condition in self.long_goals.pending_conditions(scope):
+                motive = self.goals.get(self._long_goal_key(condition))
+                if motive is None:
+                    continue
+                for goal in offers.get(condition, ()):
+                    rows.append(Candidate(Skill("TALK", "CHAT", "Speech", goal.goal_id,
+                                                profile="AUTOMATIC"),
+                                          motive.goal_id, motive.strength, goal.speech))
+            return tuple(rows)
+        if (frame is None or scope is None or not p.body_available
                 or p.get("Sleeping").state.value == 1 or p.get("Resting").state.value == 1):
             return ()
         rows = []
-        scope = self.long_goal_scope()
         active = frozenset(self.long_goals.active_conditions(scope))
         for condition in self.long_goals.pending_conditions(scope):
             goal = self.goals.get(self._long_goal_key(condition))
@@ -2375,6 +2499,16 @@ class Capability:
             generation = 0 if prior is None else prior[1] if prior[0] else frame.sequence
             remember_recent(self._subject_route_presence, target, (True, generation), 256)
 
+    def _publish_will(self, sequence):
+        if not self.question_enabled:
+            return
+        current = self.goals.get(WILL_GOAL)
+        if (current is None or self._interest_closed.get(WILL_GOAL, -1) >= current.sequence):
+            evidence = self.will.take()
+            if evidence is not None:
+                self.replace(Goal(WILL_GOAL, .18, "これからどうなりたいか考えたい",
+                                  sequence, will_evidence=evidence))
+
     def note_motive_frame(self, frame):
         p = self.perception
         scope = self.motive_scope()
@@ -2400,12 +2534,7 @@ class Capability:
             self.will.observe(frame, self.long_goal_scope(), observe_possibilities=any(
                 row.get("will_mode") and row["state"] in ("PURPOSE_ONLY", "REVIEW_REQUIRED")
                 for row in self.long_goals.view()))
-            current = self.goals.get(WILL_GOAL)
-            if (current is None or self._interest_closed.get(WILL_GOAL, -1) >= current.sequence):
-                evidence = self.will.take()
-                if evidence is not None:
-                    self.replace(Goal(WILL_GOAL, .18, "これからどうなりたいか考えたい",
-                                      frame.sequence, will_evidence=evidence))
+            self._publish_will(frame.sequence)
         self._note_subject_presence(frame)
         self._note_subject_route_presence(frame)
         readback = frame.terrain_readback
@@ -3047,8 +3176,11 @@ class Capability:
         world = goal.observed_look.scope if goal.observed_look is not None else (
             scope[3] if scope is not None else None
         )
+        intent_scope = self.long_goal_scope()
         return RunningQuestion(goal, self.perception.body_epoch, world,
-                               opening_sequence=opening, missing_target=missing_target)
+                               opening_sequence=opening, missing_target=missing_target,
+                               channel_scope=(intent_scope if goal.goal_id in (WILL_GOAL, LONG_GOAL_REVIEW)
+                                              and channel_scope(intent_scope) else None))
 
     def bind_question(self, candidate):
         if candidate.skill.skill_id != "QUESTION" or self.current_question(candidate) is None:
@@ -3062,6 +3194,11 @@ class Capability:
         p = self.perception
         frame = p.body_frame
         opening = binding.opening_sequence if binding.opening_sequence is not None else binding.goal.sequence
+        if binding.channel_scope is not None:
+            if (not self.question_enabled or p.body_epoch != binding.body_epoch
+                    or self.long_goal_scope() != binding.channel_scope):
+                return "HARD_CONTEXT_CHANGED"
+            return None if self._interest_present(binding.goal, frame) else "OBSERVATION_UNSAMPLED"
         if (not self.question_enabled or not p.body_available
                 or p.body_epoch != binding.body_epoch or p.body_since > opening
                 or frame is None or frame.body_change is not None or frame.damage is not None

@@ -4,8 +4,9 @@ from dataclasses import dataclass, replace
 from time import monotonic, time_ns
 
 from .broadcast import MockBroadcastOutput, MockBroadcastWorld
+from .channels import ActorRef
 from .chat import SpeakingOpportunity, Speech, valid_text
-from .perception import Frame
+from .perception import Frame, State
 from .plugins import ChatReceipt
 from .state import valid_id
 from .studio_audio import EVENT_TTL, PhoneAudioEvent, supported_text, valid_epoch
@@ -37,6 +38,8 @@ class TalkStudioWorld(StudioWorld):
     All later delivery uses distinct request IDs and increasing ordinals.
     """
     talk_enabled = True
+    cross_channel = False
+    chat_visibility = "PRIVATE"
     serialized_operations = frozenset({"CHAT"})
 
     def __init__(self, *args, max_segments=3, episode_seconds=120, **kwargs):
@@ -86,7 +89,8 @@ class TalkStudioWorld(StudioWorld):
                 sequence = self._sequence + len(batch) + 1
                 speaker = self.route + ":" + entry.viewer.actor
                 speech = Speech(sequence, entry.text, speaker, self.route, entry.response_to,
-                                entry.reaction, entry.viewer.display_name)
+                                entry.reaction, entry.viewer.display_name,
+                                actor=ActorRef(self.route, entry.viewer.actor) if self.cross_channel else None)
                 batch.append((entry, speech))
         if batch:
             sequence = batch[-1][1].sequence
@@ -155,7 +159,7 @@ class TalkStudioWorld(StudioWorld):
         self._floor = None
         self._deferred_floor.clear()
 
-    def open_floor(self, *, session_id=None, audience_handles=()):
+    def open_floor(self, *, session_id=None, audience_handles=(), topic=None, resume=None):
         """Body-observed current floor. Selected group handles are explicit owner evidence."""
         self._require_session(session_id)
         if (self._floor is not None or self.frames.full()
@@ -174,8 +178,30 @@ class TalkStudioWorld(StudioWorld):
             actors = tuple(self.route + ":" + v.actor for v in viewers)
             names = tuple(v.display_name for v in viewers)
             audiences.append(Audience("INDIVIDUAL" if len(actors) == 1 else "GROUP", actors, names))
+        if topic is None:
+            topic = Topic("OPEN")
+        elif type(topic) is not Topic or self._episode is not None:
+            # Automatic new opening is never a simultaneous speech lease.
+            raise ValueError("no available typed speaking floor")
+        if resume is not None:
+            # Keep the intent/audience, not the earlier delivery authority.
+            # The currently authenticated members must still be admissible.
+            if (resume.route != self.route or resume.topic != topic
+                    or resume.channel is not None and (resume.channel.kind != "EXTERNAL"
+                        or resume.channel.generation != self._speech_epoch
+                        or resume.channel.visibility != self.chat_visibility)
+                    or not self._current_audience(resume.audience)):
+                raise ValueError("inactive previous Topic")
+            if resume.audience.actors:
+                by_actor = {self.route + ":" + v.actor: v.display_name for v in self.registry._viewers.values()}
+                audiences = [Audience(resume.audience.kind, resume.audience.actors,
+                                      tuple(by_actor[a] for a in resume.audience.actors))]
+            elif resume.audience.kind in ("ALL", "SELF"):
+                audiences = [Audience(resume.audience.kind)]
+            else:
+                raise ValueError("invalid previous audience")
         sequence = self._sequence + 1
-        opening = SpeakingOpportunity(sequence, self.route, tuple(audiences))
+        opening = SpeakingOpportunity(sequence, self.route, tuple(audiences), topic=topic)
         self.frames.put_nowait(Frame(*self.identity, sequence, time_ns() // 1_000_000,
                                      (), speaking_opportunity=opening))
         self._sequence = sequence
@@ -208,13 +234,15 @@ class TalkStudioWorld(StudioWorld):
     def talk_available(self, binding):
         if (binding.talk is None or not self.accepting or self.identity is None
                 or binding.session_id != self.identity[1] or binding.talk.route != self.route
+                or binding.channel is not None and (binding.channel.kind != "EXTERNAL"
+                    or binding.channel.generation != self._speech_epoch or binding.channel.visibility != self.chat_visibility)
                 or self._inputs.get(binding.speech.sequence) != binding.speech
                 or not self._current_audience(binding.talk.audience)):
             return False
         if isinstance(binding.speech, SpeakingOpportunity):
             return (self._floor == binding.speech and binding.talk.audience not in self._deferred_floor
                     and binding.talk.audience in self._floor.audiences
-                    and binding.talk.topic == Topic("OPEN"))
+                    and binding.talk.topic == self._floor.topic)
         return any(e.sequence == binding.speech.sequence for e in self._queue)
 
     def decline_chat(self, binding):
@@ -251,6 +279,8 @@ class TalkStudioWorld(StudioWorld):
         ep = self._episode
         return (ep is not None and ep.binding == binding and ep.ref == parent
                 and self.identity == (parent.self_id, parent.session_id)
+                and self.connected and self.accepting
+                and (binding.channel is None or binding.channel.generation == self._speech_epoch)
                 and monotonic() < ep.deadline and self._current_audience(binding.talk.audience))
 
     def end_talk(self, binding, parent):
@@ -342,7 +372,15 @@ class TalkStudioWorld(StudioWorld):
             return False
         self._retire_episode("CLOSED")
         self._retire_opening()
-        return super().stop_studio(expected_session)
+        stopped = super().stop_studio(expected_session)
+        if stopped and self.cross_channel:
+            # Explicit owner stop retires the communication generation even
+            # while the physical reader is still operating. Queued offers
+            # have already lost authority; no stale replay.
+            while not self.frames.empty():
+                self.frames.get_nowait()
+            self._publish(percepts=(State("InterfaceReady", 0),))
+        return stopped
 
     async def close(self):
         self._retire_episode("CLOSED")

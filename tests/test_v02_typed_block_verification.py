@@ -181,10 +181,11 @@ def test_verification_fact_reused_in_later_actual_question_input(tmp_path, monke
             if delta_mode=="modify":
                 from relay_v02.state import UnderstandingDelta
                 understanding=s.execution.cognition.context.state.understanding
-                understanding.apply_think(0, frozenset(), (
+                understanding.apply_question(0, frozenset(), (
                     UnderstandingDelta("ADD","木の幹かもしれない。","INFERRED",("WORLD",)),),
-                    dict(session_id=move["hypothesis_verification"]["question_id"],
-                         run_id=move["run_id"],request_id=move["request_id"],speech_event=1))
+                    dict(session_id=s.session_id, run_id=move["run_id"],request_id=move["request_id"],
+                         opening_sequence=move["before_sequence"],
+                         input_sequence=move["after_sequence"],knowledge_id=verification["knowledge_id"]))
             if delta_mode in {"stale-revision", "expired"}:
                 # Hold just the second L2 response. Change the relevant
                 # validation fact/revision after the actual final POST.

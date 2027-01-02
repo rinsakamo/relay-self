@@ -293,6 +293,8 @@ class TalkRecall:
     binding: SpeechBinding | None = None
     disclosure: SharedContext | None = None
     unavailable: bool = False
+    # Internal exact references for current State facts, never model-facing.
+    state_fact_refs: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self):
         if (self.kind != "RELATED"
@@ -304,7 +306,14 @@ class TalkRecall:
                 or len(self.observations) + len(self.facts) > MAX_SHARED_OBSERVATIONS
                 or any(type(row) is not SharedObservation or row.temporal_scope != "HISTORICAL"
                        for row in self.observations)
-                or any(type(row) is not SharedRecallFact for row in self.facts)):
+                or any(type(row) is not SharedRecallFact for row in self.facts)
+                or type(self.state_fact_refs) is not tuple
+                or any(type(i) is not int or not 0 <= i < len(self.facts)
+                       or self.facts[i].kind not in ("UNDERSTANDING", "WILL")
+                       or type(ident) is not str or not ident for i, ident in self.state_fact_refs)
+                or len({i for i, _ in self.state_fact_refs}) != len(self.state_fact_refs)
+                or {i for i, _ in self.state_fact_refs} != {
+                    i for i, fact in enumerate(self.facts) if fact.kind in ("UNDERSTANDING", "WILL")}):
             raise ValueError("invalid TALK recall result")
 
 

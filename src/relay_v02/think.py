@@ -20,6 +20,7 @@ from .chat import (
 )
 from .dialogue_memory import DialogueClaim, DialogueFact
 from .failure_review import FailureEvidence
+from .goal_conditions import CONDITION_TYPES, TalkDeliveryCondition, valid_condition_scope
 from .imagine import IMAGINE_MAX_HYPOTHESES, IdleLandmark
 from .long_goal import MAX_PLANS, LongGoalCondition, LongGoalProposal, valid_scope
 from .look import LookInterest
@@ -307,7 +308,7 @@ class QuestionInput:
     next_goal_refs: tuple[tuple[str, RequirementOption | TerrainChoice], ...] = ()
     action_refs: tuple[tuple[str, ActionProbe], ...] = ()
     recalled_hypotheses: int = 0
-    long_goal_options: tuple[tuple[str, LongGoalCondition], ...] = ()
+    long_goal_options: tuple[tuple[str, LongGoalCondition | TalkDeliveryCondition], ...] = ()
     long_goal_plan_ids: tuple[str, ...] = ()
     long_goal_scope: tuple | None = None
     analogy_ref: tuple[str, ActionProbe] | None = None
@@ -431,7 +432,7 @@ class QuestionInput:
         if (
             type(options) is not tuple or len(options) > len(LONG_GOAL_ALIASES)
             or not all(type(pair) is tuple and len(pair) == 2
-                       and pair[0] in LONG_GOAL_ALIASES and type(pair[1]) is LongGoalCondition
+                       and pair[0] in LONG_GOAL_ALIASES and type(pair[1]) in CONDITION_TYPES
                        for pair in options)
             or len(dict(options)) != len(options)
             or type(ids) is not tuple or len(ids) > MAX_PLANS
@@ -440,7 +441,8 @@ class QuestionInput:
         ):
             raise ValueError("invalid bound QUESTION long-goal references")
         if (scope is not None and (not valid_scope(scope) or scope[0] != self.ref.session_id)
-                or scope is None and (options or ids)):
+                or scope is None and (options or ids)
+                or any(not valid_condition_scope(condition, scope) for _, condition in options)):
             raise ValueError("invalid bound QUESTION long-goal scope")
         from .will import WILL_GOAL
         if (type(self.will_enabled) is not bool or type(self.will_plan_ids) is not tuple

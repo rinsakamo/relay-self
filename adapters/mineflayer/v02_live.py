@@ -663,6 +663,35 @@ class LiveBody(MineflayerObservationBody):
             raise ConnectionError("chat outside the current attachment")
         return self.chat.offer(self._identity[1], self.channel.epoch, event)
 
+    @property
+    def talk_enabled(self):
+        return self.chat is not None and self.chat.enabled
+
+    talk_max_segments = 1
+    chat_visibility = "PUBLIC"
+
+    def talk_available(self, binding):
+        return self.chat is not None and self._connected and self.chat.talk_available(self.channel, binding)
+
+    def begin_talk(self, binding, parent):
+        return (self.talk_available(binding) and self._identity == (parent.self_id, parent.session_id)
+                and parent.session_id == binding.session_id and self.chat.begin_talk(self.channel, binding, parent))
+
+    def talk_current(self, binding, parent):
+        return self.chat is not None and self.chat.talk_current(self.channel, binding, parent)
+
+    def decline_chat(self, binding):
+        return self.chat is not None and self.chat.decline_chat(self.channel, binding)
+
+    def end_talk(self, binding, parent):
+        return self.chat is not None and self.chat.end_talk(binding, parent)
+
+    async def send_talk_segment(self, binding, text, ref, *, parent, ordinal, expression=None):
+        if (expression is not None or self.chat is None or not self._connected
+                or self._identity != (ref.self_id, ref.session_id)):
+            return ChatReceipt(ref, binding, "REJECTED")
+        return await self.chat.send_talk_segment(self.channel, binding, text, ref, parent=parent, ordinal=ordinal)
+
     async def send_chat(self, binding, text, ref):
         if (
             self.chat is None

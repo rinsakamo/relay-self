@@ -219,6 +219,7 @@ class RunningQuestion:
     missing_target: TargetNeed | None = None
     hard_revoked: bool = False
     historical_reason: str | None = None
+    channel_scope: tuple | None = None
 
 
 class TargetMatch(StrEnum):
@@ -249,6 +250,9 @@ class Schema:
     def __init__(self, replace, *, frontier=False, danger_known=None, subject_judgement=None):
         self.replace = replace
         self.talk_enabled = False
+        self.speech_binding = lambda frame, speech, target=None: SpeechBinding(frame.session_id, speech, target)
+        self.speech_target = lambda frame, speech, audience: TalkTarget(Topic.observed(speech.words), audience, speech.route)
+        self.speech_can_talk = lambda _frame, _speech: self.talk_enabled
         self.talk_strength = lambda _binding, base: base
         self._danger_known = danger_known or (lambda kind, hint: hint if kind is not None else None)
         self.danger_status = None
@@ -1189,13 +1193,13 @@ class Schema:
             # Minimal detector only: no text is interpreted as an instruction or identity.
             question = speech.text.rstrip().endswith(("?", "？"))
             label = "質問への応答を検討" if question else "発話への応答を検討"
-            binding = SpeechBinding(frame.session_id, speech)
+            binding = self.speech_binding(frame, speech)
             key = CHAT_GOAL
-            if self.talk_enabled and speech.speaker is not None:
+            if self.speech_can_talk(frame, speech) and speech.speaker is not None:
                 audience = Audience("INDIVIDUAL", (speech.speaker,),
                                     (speech.display_name,) if speech.display_name else ())
-                target = TalkTarget(Topic.observed(speech.words), audience, speech.route)
-                binding = SpeechBinding(frame.session_id, speech, target)
+                target = self.speech_target(frame, speech, audience)
+                binding = self.speech_binding(frame, speech, target)
                 key = target.key(speech.sequence)
             strength = 0.5 if question else 0.3
             if binding.talk is not None:

@@ -154,9 +154,10 @@ class Action:
             or ref.session_id != p.session_id
             or ref.self_id != p.self_id
             or route is None
+            or binding.channel is not None and not p.channel_current(binding)
         ):
             return Result(ref, None, "STALE_CHAT_BINDING")
-        channel = communication_owner(self.world)
+        channel = communication_owner(self.world, binding)
         send = getattr(channel, "send_talk_segment" if talk_parent is not None else "send_chat", None)
         if (binding.talk is not None) != (talk_parent is not None):
             return Result(ref, None, "STALE_CHAT_BINDING")

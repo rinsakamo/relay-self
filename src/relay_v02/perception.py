@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from itertools import count
 
 from .agro import AgroView
+from .channels import ChannelRef
 from .chat import SpeakingOpportunity, Speech
 from .creation import placement_product
 from .display_names import DisplayName, valid_display_names
@@ -341,13 +342,21 @@ def _valid_attack_ref(target, sequence):
 
 
 class Perception:
-    def __init__(self, self_id, session_id, *, interface_route=None):
+    def __init__(self, self_id, session_id, *, interface_route=None,
+                 interface_visibility="PRIVATE", world_visibility="PUBLIC"):
+        require(interface_visibility in ("PRIVATE", "PUBLIC") and world_visibility in ("PRIVATE", "PUBLIC"),
+                "invalid configured communication visibility")
         self.interface_route = interface_route
+        self.interface_visibility = interface_visibility
+        self.world_visibility = world_visibility
         self.interface_generation = None
         self.interface_sequence = -1
         self._interface_speech_sequence = -1
         self._interface = {}
         self._interface_receivers = {}
+        self._retired_interface_generations = set()
+        self._provider_events = {}
+        self.accepted_order = 0
         self.self_id = self_id
         self.session_id = session_id
         self.sequence = -1
@@ -398,6 +407,40 @@ class Perception:
             return self.interface_ready
         return self.body_epoch == epoch and self.body_available and self.confirmed("InterfaceReady")
 
+    def channel_for(self, frame, route):
+        """The accepted frame chooses its source lane, never a reply destination."""
+        if frame.interface_route is not None:
+            return ChannelRef(route, frame.interface_generation, "EXTERNAL", self.interface_visibility)
+        return ChannelRef(route, f"{self.session_id}:{self.body_epoch}", "WORLD", self.world_visibility)
+
+    def channel_current(self, binding):
+        if binding.session_id != self.session_id:
+            return False
+        channel = binding.channel
+        if channel is None:
+            return self.presentation_current(self.body_epoch) if self.interface_route is not None else self.body_available
+        if channel.kind == "EXTERNAL":
+            return (self.interface_ready and channel.route == self.interface_route
+                    and channel.generation == self.interface_generation
+                    and channel.visibility == self.interface_visibility)
+        return (self.body_available and channel.generation == f"{self.session_id}:{self.body_epoch}"
+                and channel.visibility == self.world_visibility)
+
+    def _fresh_provider_events(self, channel, speech):
+        # Dedupe only an independently provided opaque event ID, scoped to
+        # the logical route/provider (not reused source sequence or text).
+        fresh = []
+        for row in speech:
+            if row.event_id is not None:
+                key = (channel.route, row.event_id)
+                if key in self._provider_events:
+                    continue
+                self._provider_events[key] = None
+                if len(self._provider_events) > 4096:
+                    self._provider_events.pop(next(iter(self._provider_events)))
+            fresh.append(row)
+        return tuple(fresh)
+
     def _receive_interface(self, frame):
         # Only the independently configured presentation lane can carry these
         # data. A combined snapshot cannot fabricate a physical fact or grant.
@@ -421,11 +464,16 @@ class Perception:
                     frame.self_id, frame.session_id, frame.sequence, frame.observed_at,
                     frame.percepts, speech=frame.speech, speaking_opportunity=frame.speaking_opportunity),
                 "invalid presentation observation")
-        if self.interface_generation is None:
-            if frame.percepts != (State("InterfaceReady", 1),):
-                return False  # A channel must acquire its initial authority first.
+        if frame.interface_generation != self.interface_generation:
+            if (frame.percepts != (State("InterfaceReady", 1),)
+                    or self.interface_ready
+                    or frame.interface_generation in self._retired_interface_generations):
+                return False  # A different generation requires a confirmed retired predecessor.
+            if self.interface_generation is not None:
+                self._retired_interface_generations.add(self.interface_generation)
             self.interface_generation = frame.interface_generation
-        if (frame.interface_generation != self.interface_generation
+            self.interface_sequence = self._interface_speech_sequence = -1
+        if (frame.interface_generation in self._retired_interface_generations
                 or frame.sequence <= self.interface_sequence):
             return False
         if not self.interface_ready and not frame.percepts:
@@ -440,13 +488,17 @@ class Perception:
         self.interface_sequence = frame.sequence
         if frame.percepts:
             state, = frame.percepts
+            if state.value == 0:
+                self._retired_interface_generations.add(frame.interface_generation)
             old = self.get("InterfaceReady")
             self._interface[(state.type, state.subject)] = observation = Observation(state, frame)
             if old.state != state:
                 for types, receiver in tuple(self._subscriptions.values()):
                     if state.type in types:
                         receiver(observation)
-        frame = replace(frame, speech=tuple(fresh))
+        self.accepted_order += 1
+        frame = replace(frame, speech=self._fresh_provider_events(
+            self.channel_for(frame, self.interface_route), fresh))
         for receiver in tuple(self._interface_receivers.values()):
             receiver(frame)
         return True
@@ -907,6 +959,10 @@ class Perception:
             self._cache = {key: item for key, item in self._cache.items()
                            if key[0] not in ("MenuOffer", "MenuProof", "MenuStock", "MenuOwned")}
         self._cache.update(updates)
+        if frame.speech:
+            frame = replace(frame, speech=tuple(row for row in frame.speech if row.route is None
+                or self._fresh_provider_events(self.channel_for(frame, row.route), (row,))))
+        self.accepted_order += 1
         for receiver in tuple(self._frame_receivers.values()):
             receiver(frame)
         self._updated.set()

@@ -347,9 +347,14 @@ def activity_owner(world: WorldBody) -> WorldBody:
     return world if binding is None else binding.activity
 
 
-def communication_owner(world: WorldBody) -> WorldBody:
+def communication_owner(world: WorldBody, speech_binding=None) -> WorldBody:
     binding = _body_bindings(world)
-    return world if binding is None else binding.communication
+    if binding is None:
+        return world
+    channel = speech_binding.channel if speech_binding is not None else None
+    if channel is not None and channel.kind == "WORLD":
+        return binding.activity
+    return binding.communication
 
 
 @dataclass
