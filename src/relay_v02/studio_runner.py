@@ -17,6 +17,7 @@ from pathlib import Path
 from .console_settings import LanEndpoint, require_home_bind, session_store
 from .control import endpoint, runtime_window
 from .disclosure import SharedContext
+from .plugins import BodyBindings, communication_owner
 from .runtime import start
 from .state import require
 from .storage import exclusive, restore
@@ -131,27 +132,56 @@ class OutdoorStudioWorld:
     This wrapper never implements another physical policy or cognition loop.
     """
     def __init__(self, physical, studio):
-        self.physical, self.studio = physical, studio
+        self._body_bindings = BodyBindings(physical, studio)
         self.interface_route = studio.route
         self._readers = {}
         self._next_channel = False
         self._generation = None
 
     @property
+    def body_bindings(self):
+        return self._body_bindings
+
+    @property
+    def physical(self):
+        return self.body_bindings.activity
+
+    @property
+    def studio(self):
+        return self.body_bindings.communication
+
+    @property
     def restart_safe(self):
         return self.physical.restart_safe and self.studio.restart_safe and not self._readers
 
-    def __getattr__(self, name):
-        # All existing native safety/STOP/operation methods keep their owner.
-        # Presentation is limited to the actual Studio's own routing API.
-        if name in {"disclosure", "route", "chat_expressions", "chat_playback", "autonomous_chat",
-                    "talk_enabled", "talk_max_segments", "talk_available", "begin_talk",
-                    "talk_current", "end_talk", "decline_chat", "send_chat", "send_talk_segment",
-                    "identity", "connected", "accepting", "studio_status", "stop_studio",
-                    "admit_viewer", "revoke_viewer", "submit_comment", "open_floor",
-                    "speech_events", "phone_audio", "phone_audio_watermark", "phone_audio_after"}:
-            return getattr(self.studio, name)
-        return getattr(self.physical, name)
+    # Narrow read/CHAT compatibility surface for existing WorldBody callers.
+    # Studio management and optional physical actions bind their actual owner,
+    # not a method-name table or an implicit fallback to the other route.
+    @property
+    def route(self):
+        return self.studio.route
+
+    @property
+    def disclosure(self):
+        return self.studio.disclosure
+
+    @property
+    def identity(self):
+        return self.studio.identity
+
+    @property
+    def connected(self):
+        return self.studio.connected
+
+    @property
+    def accepting(self):
+        return self.studio.accepting
+
+    def speech_events(self):
+        return self.studio.speech_events()
+
+    async def send_chat(self, binding, text, ref, *, expression=None):
+        return await self.studio.send_chat(binding, text, ref, expression=expression)
 
     async def connect(self, self_id, session_id):
         if self._readers or self._generation is not None:
@@ -313,9 +343,10 @@ async def studio_session(
 
     def shutdown():
         nonlocal retirement
-        if body is not None and body.connected and body.identity is not None:
-            epoch = body.speech_events()["epoch"] or speech_epoch
-            body.stop_studio(body.identity[1])
+        channel = communication_owner(body) if body is not None else None
+        if channel is not None and channel.connected and channel.identity is not None:
+            epoch = channel.speech_events()["epoch"] or speech_epoch
+            channel.stop_studio(channel.identity[1])
         else:
             epoch = speech_epoch
         if audio is not None and epoch is not None and retirement is None:
@@ -328,9 +359,10 @@ async def studio_session(
 
     async def manage(request):
         if request == {"op": "status"}:
+            channel = communication_owner(body)
             return dict(status="STOPPING" if stop.is_set() else
                         "RUNNING" if ready.done() else "STARTING",
-                        session_id=body.identity[1] if body.identity else None)
+                        session_id=channel.identity[1] if channel.identity else None)
         if request == {"op": "shutdown"}:
             shutdown()
             return dict(status="ACCEPTED")
@@ -358,7 +390,7 @@ async def studio_session(
                     if runtime_task.done() or stop.is_set():
                         await runtime_task
                         return
-                    outlet = body.studio if isinstance(body, OutdoorStudioWorld) else body
+                    outlet = communication_owner(body)
                     app = app_for(
                         root, config, port, auth=auth, local_http=True, local_start_only=True,
                         studio_world=outlet, studio_stop=shutdown, studio_presentation=presentation,
@@ -366,7 +398,7 @@ async def studio_session(
                     # Compose both applications before creating another listener.
                     # The phone receives only the server-authorized audio endpoint,
                     # never local renderer or transport credentials.
-                    speech_epoch = body.speech_events()["epoch"]
+                    speech_epoch = outlet.speech_events()["epoch"]
                     phone = None
                     if lan is not None:
                         phone = app_for(

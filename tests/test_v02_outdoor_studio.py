@@ -452,3 +452,36 @@ def test_outdoor_studio_authenticated_cli_uses_same_runtime(tmp_path, monkeypatc
     assert cli.main()==0
     assert len(sessions)==1 and not backend.connected
     assert restore(root).self_id==sid
+
+
+def test_actual_owner_bindings_not_implicit_name_dispatch(tmp_path):
+    from relay_v02.plugins import BodyBindings, activity_owner, communication_owner
+
+    root, game, studio, body = combined(tmp_path)
+    # Ordinary one-Body worlds never need a channel selector.
+    assert activity_owner(game) is game and communication_owner(game) is game
+    assert activity_owner(studio) is studio and communication_owner(studio) is studio
+    assert activity_owner(body) is game and communication_owner(body) is studio
+    assert body.body_bindings == BodyBindings(game, studio)
+    assert body.physical is game and body.studio is studio
+    assert body.route == studio.route and body.disclosure is studio.disclosure
+    with pytest.raises(AttributeError):
+        body.body_bindings = BodyBindings(studio, game)
+    # A Minecraft adapter may also implement CHAT in future. Its presence
+    # never enables it implicitly through the explicitly composed private
+    # Studio. Conversely a Studio cannot become a physical writer because
+    # one optional operation name happens to exist on it.
+    game.send_chat = lambda *_: pytest.fail("activity chat used for Studio")
+    studio.operate_retreat = lambda *_: pytest.fail("Studio became physical writer")
+    assert communication_owner(body).send_chat.__self__ is studio
+    assert getattr(activity_owner(body), "operate_retreat", None) is getattr(game,"operate_retreat",None)
+    assert not hasattr(body, "operate_retreat")
+    assert not hasattr(body, "submit_comment")
+    assert not hasattr(body, "not_registered")
+    # A malformed new binding is not silently interpreted as the old Body.
+    class Invalid:
+        body_bindings = object()
+    with pytest.raises(ValueError, match="invalid World Body bindings"):
+        activity_owner(Invalid())
+    with pytest.raises(ValueError, match="invalid World Body bindings"):
+        communication_owner(Invalid())

@@ -324,6 +324,34 @@ class ChatWorldBody(WorldBody, Protocol):
     async def send_chat(self, binding: SpeechBinding, text: str, ref: Ref) -> ChatReceipt: ...
 
 
+@dataclass(frozen=True)
+class BodyBindings:
+    """Explicit owners for a composed World Body.
+
+    A simple Body still owns both routes itself. This binding is not another
+    Runtime, writer, connection, identity store or Channel selector.
+    """
+    activity: WorldBody
+    communication: WorldBody
+
+
+def _body_bindings(world):
+    binding = getattr(world, "body_bindings", None)
+    if binding is not None and type(binding) is not BodyBindings:
+        raise ValueError("invalid World Body bindings")
+    return binding
+
+
+def activity_owner(world: WorldBody) -> WorldBody:
+    binding = _body_bindings(world)
+    return world if binding is None else binding.activity
+
+
+def communication_owner(world: WorldBody) -> WorldBody:
+    binding = _body_bindings(world)
+    return world if binding is None else binding.communication
+
+
 @dataclass
 class MockInference:
     reply: asyncio.Task[str]

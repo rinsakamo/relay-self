@@ -40,7 +40,6 @@ from .shared_reply import (
 )
 from .state import EPISTEMIC, LENSES, UnderstandingDelta, nonempty, valid_id
 from .talk import talk_perspective, talk_view
-from .talk_recall import RecallQuery
 from .world_expectations import WorldMismatch
 
 if TYPE_CHECKING:
@@ -74,14 +73,16 @@ class ReplyInput:
     talk_prior: tuple[str, ...] = ()
     talk_remaining: int | None = None
     dialogue_read_enabled: bool = False
-    recall_available: bool = False
-    recall_kinds: tuple[str, ...] = ()
-    recall_level_filter: bool = False
     recall_kind: str | None = None
     recall_status: str | None = None
     recall_facts: tuple[SharedRecallFact, ...] = ()
     dialogue_quote: DialogueQuote | None = None
     live_activity: SharedLiveActivity | None = None
+
+    @property
+    def recall_available(self):
+        """Compatibility: ordinary TALK cannot issue a second lookup."""
+        return False
 
     def __post_init__(self):
         validate_chat_expressions(self.chat_expressions)
@@ -91,29 +92,18 @@ class ReplyInput:
                 raise ValueError("TALK context without TALK binding")
         elif not self.shared_context or self.talk_remaining is None:
             raise ValueError("TALK requires scoped context and remaining budget")
-        if (type(self.recall_available) is not bool or type(self.recall_level_filter) is not bool
-                or self.recall_level_filter and "EXPERIENCE" not in self.recall_kinds
-                or type(self.recall_kinds) is not tuple
-                or any(k not in ("EXPERIENCE","KNOWLEDGE","UNDERSTANDING","WILL") for k in self.recall_kinds)
-                or len(set(self.recall_kinds)) != len(self.recall_kinds)
-                or bool(self.recall_kinds) != self.recall_available or type(self.recall_facts) is not tuple
-                or type(self.shared_observations) is not tuple
+        if (type(self.recall_facts) is not tuple or type(self.shared_observations) is not tuple
                 or len(self.recall_facts) + len(self.shared_observations) > MAX_SHARED_OBSERVATIONS
-                or any(type(row) is not SharedRecallFact or self.recall_kind != "RELATED"
-                       and row.kind != self.recall_kind for row in self.recall_facts)
-                or (self.recall_available or self.recall_kind is not None or self.recall_status is not None
-                    or self.recall_facts) and (talk is None or not self.shared_context)
-                or self.recall_kind is not None and (self.recall_available or self.recall_kind not in
-                    ("EXPERIENCE","KNOWLEDGE","UNDERSTANDING","WILL","RELATED"))
-                or self.recall_available != (self.recall_status == "NOT_REQUESTED")
-                or self.recall_kind is None and (self.recall_facts or self.recall_status not in (None,"NOT_REQUESTED"))
+                or any(type(row) is not SharedRecallFact for row in self.recall_facts)
+                or self.recall_kind not in (None,"RELATED")
+                or (self.recall_kind is not None or self.recall_status is not None or self.recall_facts)
+                    and (talk is None or not self.shared_context)
+                or self.recall_kind is None and (self.recall_facts or self.recall_status is not None)
                 or self.recall_kind is not None and self.recall_status not in ("MATCHED","NO_MATCH","OMITTED","UNAVAILABLE")
-                or self.recall_status == "UNAVAILABLE" and self.recall_kind != "RELATED"
                 or self.recall_status == "MATCHED" and not (self.recall_facts or self.shared_observations)
-                or self.recall_status in ("NO_MATCH","OMITTED","UNAVAILABLE","NOT_REQUESTED") and
+                or self.recall_status in ("NO_MATCH","OMITTED","UNAVAILABLE") and
                     (self.recall_facts or self.shared_observations)
-                or self.recall_kind not in (None,"EXPERIENCE","RELATED") and self.shared_observations
-                or self.recall_kind in ("EXPERIENCE","RELATED") and any(
+                or self.recall_kind == "RELATED" and any(
                     row.temporal_scope != "HISTORICAL" for row in self.shared_observations
                     if isinstance(row,SharedObservation))):
             raise ValueError("invalid shared recall binding")
@@ -205,7 +195,7 @@ class ReplyInput:
                             and data["current"]["interface_ready"] in (0, 1))
                     or not nonempty(data["soul"])
                     or (self.recall_status is not None and data["recall"] !=
-                        dict(available=self.recall_available,kinds=list(self.recall_kinds),level_filter=self.recall_level_filter,
+                        dict(available=False,kinds=[],level_filter=False,
                              kind=self.recall_kind,status=self.recall_status))
                     or data["understanding"] != [r.view() for r in self.recall_facts if r.kind=="UNDERSTANDING"]
                     or data["shared_knowledge"] != [r.view() for r in self.recall_facts if r.kind=="KNOWLEDGE"]
@@ -230,7 +220,6 @@ class ReplyResult:
     dialogue_claim: DialogueClaim | None = None
     dialogue_claim_status: str = "NONE"
     talk_next: str | None = None
-    recall_query: RecallQuery | None = None
     recent_heard: str | None = None
     recent_replied: str | None = None
 
@@ -640,24 +629,13 @@ def parse_reply(source, raw):
     recent = None
     if source.binding.talk is not None:
         # Strict compact TALK wire only. Internal ReplyResult remains stable.
-        if not isinstance(doc, dict) or doc.get("next") not in ("CONTINUE", "END", "WAIT", "RECALL"):
+        if not isinstance(doc, dict) or doc.get("next") not in ("CONTINUE", "END", "WAIT"):
             return None
         talk_next = doc["next"]
         if talk_next == "CONTINUE" and source.talk_remaining == 1:
             return None
         if talk_next == "WAIT":
             return ReplyResult(source, "", (), "NONE", talk_next="WAIT") if set(doc) == {"next"} else None
-        if talk_next == "RECALL":
-            if not source.recall_available or set(doc) != {"next", "query"}:
-                return None
-            try:
-                query = RecallQuery.parse(doc["query"])
-                if (query.kind not in source.recall_kinds or query.kind == "EXPERIENCE"
-                        and query.world is not None and not source.recall_level_filter):
-                    return None
-            except (TypeError, ValueError, KeyError):
-                return None
-            return ReplyResult(source, "", (), "NONE", talk_next="RECALL", recall_query=query)
         required = {"next", "say"} | ({"claim"} if source.dialogue_claim_enabled else set())
         optional = {"recent"} if source.dialogue_read_enabled else set()
         if not required <= set(doc) <= required | optional:

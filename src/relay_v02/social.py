@@ -1,7 +1,7 @@
 """SC12 Social: an endogenous advisory from observed company, never a reply."""
 
 from .chat import SpeechBinding
-from .decision import CHAT_GOAL, Goal
+from .schema import CHAT_GOAL, Goal
 from .talk import TalkTarget, Topic
 
 SOCIAL_GOAL = "social:SEEK_COMPANY:nearby"

@@ -105,36 +105,18 @@ def shared_reply_schema(source):
 
     # TALK has no Understanding write authority. Omit always-null fields.
     # One speech envelope avoids repeating claim and continuation grammar for
-    # every basis-specific variant; WAIT and RECALL cannot carry speech/claims.
+    # every basis-specific variant; WAIT cannot carry speech/claims.
     next_values = ["CONTINUE", "END"] if source.talk_remaining > 1 else ["END"]
     segment = _record(next={"enum": next_values}, say={"anyOf": variants},
                       **({"claim": claim} if source.dialogue_claim_enabled else {}))
     if getattr(source,"dialogue_read_enabled",False):
         # A short optional interpretation, not an extra mandatory generation.
-        # Keep speech/claim first; WAIT/RECALL retain their exact contracts.
+        # Keep speech/claim first; WAIT retains its exact contract.
         nullable={"anyOf":[{"type":"null"},_bounded_text(RECENT_NOTE_CHARS)]}
         segment["properties"]["recent"]={"anyOf":[{"type":"null"},_record(
             heard={"type":"null"} if getattr(source,"talk_prior",()) else nullable,
             replied=nullable)]}
     choices = [segment,_record(next={"const": "WAIT"})]
-    if source.recall_available:
-        nullable = {"anyOf": [{"type": "null"}, _bounded_text(128)]}
-        selectors = ("topic", "subject", "skill", "world")
-        query_variants = []
-        experience_selectors = selectors if source.recall_level_filter else selectors[:-1]
-        for kind, required in (("EXPERIENCE", experience_selectors), ("KNOWLEDGE", ("topic", "subject", "world")),
-                               ("UNDERSTANDING", (None,)), ("WILL", (None,))):
-            if kind not in source.recall_kinds:
-                continue
-            for selector in required:
-                fields = {name: (_bounded_text(128) if name == selector else
-                                 {"type": "null"} if (name == "skill" and kind != "EXPERIENCE"
-                                                       or name == "world" and kind == "EXPERIENCE"
-                                                       and not source.recall_level_filter)
-                                 else nullable) for name in selectors}
-                query_variants.append(_record(kind={"const": kind}, **fields,
-                    outcome={"enum": [None, "SUCCESS", "FAILED"]} if kind == "EXPERIENCE" else {"type": "null"}))
-        choices.append(_record(next={"const": "RECALL"}, query={"anyOf": query_variants}))
     return {"anyOf": choices}
 
 
@@ -208,14 +190,7 @@ def compact_talk_instructions(source):
                      "No secrets, credentials, commitments, questions, hypothetical or other-person claims. Never change Self or permission.")
     if source.chat_expressions:
         parts.append("In say, expression is an offered presentation choice or null, not observed emotion.")
-    if source.recall_available:
-        parts.append("If answering about past experience, acquired knowledge, understanding or purpose needs missing evidence and recall.kinds permits it, "
-                     "choose RECALL before speech; do not guess or answer UNKNOWN just because initial context lacks it. "
-                     "No recall for greetings, present feelings or already sufficient evidence. RECALL only next+query. "
-                     "Query fields: kind,topic,subject,skill,world,outcome. Use allowed kind, exact typed concept; null unspecified. "
-                     "EXPERIENCE/KNOWLEDGE need a positive selector; skill/outcome only EXPERIENCE; experience world only if recall.level_filter. "
-                     "No invented IDs/worlds, no more than one recall per episode.")
-    elif source.recall_kind is not None:
+    if source.recall_kind is not None:
         parts.append("recall.status: MATCHED means candidate records supplied, not exact event identity. "
                      "NO_MATCH/OMITTED/UNAVAILABLE means unable to confirm here, not that the event never happened. "
                      "Use the subject, past level and measured changes of the relevant record; retrieval similarity is not identity. "

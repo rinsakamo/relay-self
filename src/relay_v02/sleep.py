@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .decision import Goal
     from .plugins import Ref
+    from .schema import Goal
 
 BED_FIELDS = tuple((f"Bed{axis}", "self") for axis in "XYZ")
 SLEEP_FIELDS = (("Sleeping", "self"), *BED_FIELDS)

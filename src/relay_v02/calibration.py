@@ -9,12 +9,14 @@ from hashlib import sha256
 from types import SimpleNamespace
 from uuid import UUID
 
+from .capability import Capability
 from .chat import Speech, SpeechBinding
-from .decision import Capability, Context, Schema
+from .context import Context
 from .equipment import EquipmentView
 from .memory import INNATE
 from .perception import Frame, NearbySubject, Perception, State
 from .plugins import Ref
+from .schema import Schema
 from .state import Continuity, Soul, Understanding
 
 _NOTES = (
@@ -232,11 +234,11 @@ def question_calibration_inputs():
     route reviews. All observations, references and stock are synthetic; no
     live Memory, Self, file, World or previous request supplies a premise.
     """
-    from .decision import ROUTE_REVIEW_GOAL
     from .home_knowledge import CurrentHome
     from .observations import ObservedBlock, ObservedObjects
     from .prerequisites import ProductionRule
     from .route_construction import RouteObstruction, TerrainChoice
+    from .schema import ROUTE_REVIEW_GOAL
     from .walk import WalkDestination, WalkView
 
     def empty(*_args, **_kwargs):
@@ -388,8 +390,8 @@ def question_calibration_inputs():
     # Will has additional typed branches (purpose without a method, a
     # grounded condition plan, and revision/withdrawal of a presented Will).
     # Measure its actual QUESTION serializer, not a guessed token multiplier.
-    from .decision import LONG_GOAL_REVIEW
     from .long_goal import LongGoalCondition, LongGoalProposal
+    from .schema import LONG_GOAL_REVIEW
     from .will import WILL_GOAL
     food = SimpleNamespace(
         classify=INNATE["mock"].get,
@@ -516,9 +518,10 @@ def move_intent_calibration_inputs():
     observation. A direction without a physical grant is intentionally not
     turned into one for calibration.
     """
-    from .decision import AREA_GOAL, ROUTE_REVIEW_GOAL
+    from .area_exploration import AREA_GOAL
     from .observations import ObservedBlock, ObservedObjects
     from .route_construction import RouteObstruction
+    from .schema import ROUTE_REVIEW_GOAL
     from .walk import MoveIntentDirection
 
     def empty(*_args, **_kwargs):
