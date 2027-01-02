@@ -101,8 +101,10 @@ def test_material_and_food_explain_existing_goals_only(monkeypatch, known_zero):
         operations={"CRAFT", "DIG", "HARVEST"}, witnessed_danger=lambda: False,
         _food_stock=lambda: (("bread", "apple"), (0, 0) if known_zero else (None, None)),
     )
-    monkeypatch.setattr(decision, "gather_target", lambda *_: "dig:fixture")
-    monkeypatch.setattr(decision, "agro_target", lambda *_: "harvest:fixture")
+    from relay_v02 import capability
+
+    monkeypatch.setattr(capability, "gather_target", lambda *_: "dig:fixture")
+    monkeypatch.setattr(capability, "agro_target", lambda *_: "harvest:fixture")
     for key, label in [(GATHER_GOAL, "材料"), (decision.AGRO_GOALS["HARVEST"][0], "備えて")]:
         original = Goal(key, .3, "元の説明", 1)
         result = Capability.action_motive(cap, original)

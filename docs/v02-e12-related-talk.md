@@ -29,9 +29,10 @@ dictionary is introduced.
   Viewer speech remains in the viewer's own perspective; do not mirror it as
   Self. The same E11 fixed common Soul prefix is retained. No fixed answers or
   pronoun replacement; actual model adherence needs a separate real trial.
-- The old explicit typed recall method/schema remain for isolated diagnostics,
-  but the selected normal TALK response has no RECALL alternative. Ordinary
-  TALK performs one generation per speech segment, not an extra recall inference.
+- The explicit typed lookup in Memory remains for isolated diagnostics.
+  The obsolete model-requested RECALL alternative and its Context path have
+  been removed. Ordinary TALK performs one generation per speech segment,
+  not an extra recall inference.
 
 ## Lexical labels from authorized data
 

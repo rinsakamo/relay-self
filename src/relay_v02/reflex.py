@@ -9,11 +9,12 @@ from uuid import uuid4
 
 from . import dev_trace as trace
 from .area_exploration import _local_evidence, local_material_changed
-from .decision import BRACE, DEFENSE_BRACE, Skill, adjacent_target, attack_skill
+from .body_facts import adjacent_target
+from .capability import BRACE, DEFENSE_BRACE, Skill, attack_skill
 from .experience_confidence import OBSERVED_HALF_LIFE_MS, decayed_weight
 from .observations import WATER_ESCAPE_STATUS
 from .perception import attack_available
-from .plugins import Ref
+from .plugins import Ref, activity_owner
 from .recent import remember_recent
 from .survival import REFLEX_OXYGEN_LIMIT
 from .walk import retreat_gain
@@ -51,8 +52,8 @@ class Reflex:
 
     def _priority_pattern(self, pattern):
         return (pattern in ("EVADE", "COUNTER")
-                or pattern == "BRACE" and callable(getattr(self.action.world, "operate_brace", None))
-                or pattern == "WATER_ESCAPE" and callable(getattr(self.action.world, "operate_reflex_swim", None)))
+                or pattern == "BRACE" and callable(getattr(activity_owner(self.action.world), "operate_brace", None))
+                or pattern == "WATER_ESCAPE" and callable(getattr(activity_owner(self.action.world), "operate_reflex_swim", None)))
 
     def blocks(self, operation):
         # Reserve just the ordinary physical admission while a response owns
@@ -70,7 +71,7 @@ class Reflex:
         state = observation.state
         if (
             state.subject == "self" and state.value == 1
-            and not callable(getattr(self.action.world, "operate_brace", None))
+            and not callable(getattr(activity_owner(self.action.world), "operate_brace", None))
             and "BRACE" in self.action.capability.operations and not self.blocks("BRACE")
         ):
             self._offer("BRACE", BRACE)
@@ -80,7 +81,7 @@ class Reflex:
         if ("SWIM" not in cap.operations or not p.body_available or frame is not p.body_frame
                 or self.blocks("SWIM") or self._stop.is_set()):
             return
-        direct = callable(getattr(self.action.world, "operate_reflex_swim", None))
+        direct = callable(getattr(activity_owner(self.action.world), "operate_reflex_swim", None))
         values = {s.type:s.value for s in frame.percepts if s.subject=="self"}
         in_water, submerged, oxygen, mode = (values.get(k) for k in
                 ("BodyInWater", "BodySubmerged", "BodyOxygen", "WaterEscape"))
@@ -114,7 +115,7 @@ class Reflex:
                values.get("PositionX"), values.get("PositionY"), values.get("PositionZ"))
         if not direct:
             # Preserve the declared legacy exact-route Body contract.
-            available = getattr(self.action.world, "confirmed_available", None)
+            available = getattr(activity_owner(self.action.world), "confirmed_available", None)
             if not callable(available):
                 return
             if not available("SWIM", p.self_id, p.session_id):
@@ -123,12 +124,12 @@ class Reflex:
             if key == self._water_attempt:
                 return
         else:
-            if getattr(self.action.world, "physical_authority_held", False) is True:
+            if getattr(activity_owner(self.action.world), "physical_authority_held", False) is True:
                 return
             # Getting onto an already qualified shore is not a breathing
             # emergency. Do not interrupt an ordinary writer merely for it.
             if target == "shore":
-                available = getattr(self.action.world, "confirmed_available", None)
+                available = getattr(activity_owner(self.action.world), "confirmed_available", None)
                 if not callable(available) or not available("SWIM", p.self_id, p.session_id):
                     self._water_attempt = None
                     return
@@ -226,7 +227,7 @@ class Reflex:
         cue = frame.attack_cue is not None
         signal = getattr(event, "signal", "SWING") if cue else None
         approach = False
-        native_directional = callable(getattr(self.action.world, "operate_reflex_retreat", None))
+        native_directional = callable(getattr(activity_owner(self.action.world), "operate_reflex_retreat", None))
 
         def breathing_priority(current):
             values = {s.type: s.value for s in current.percepts if s.subject == "self"}
@@ -247,7 +248,7 @@ class Reflex:
             # intention independently from its ordinary positive primary.
             # Legacy exact-step adapters retain their existing cue/damage reflex.
             if (frame is not body or not p.body_available or body.subject_scope is None
-                    or not callable(getattr(self.action.world, "operate_reflex_retreat", None))
+                    or not callable(getattr(activity_owner(self.action.world), "operate_reflex_retreat", None))
                     or not cap.threat_active() and not cap.danger_clear()):
                 return
             appraisal = cap.exploration.appraisal
@@ -338,13 +339,13 @@ class Reflex:
                 and self._escape_serves_response(source)):
             disposition("CURRENT_ESCAPE_GAINS_DISTANCE")
             return
-        available = getattr(self.action.world, "confirmed_available", None)
+        available = getattr(activity_owner(self.action.world), "confirmed_available", None)
 
         def may_operate(operation, hook):
             return (operation in cap.operations and callable(available)
                     and callable(self._can_respond) and self._can_respond(operation)
                     and available(operation, p.self_id, p.session_id) is True
-                    and callable(getattr(self.action.world, hook, None)))
+                    and callable(getattr(activity_owner(self.action.world), hook, None)))
 
         stimulus = dict(stimulus_sequence=frame.sequence, source_entity_id=source[0],
                         source_seen_since=source[1], observation_sequence=body.sequence,
@@ -353,7 +354,7 @@ class Reflex:
         # an observed incoming cue. The Body must corroborate current
         # equipment/use/release, not invent a block of damage.
         if cue and "BRACE" in cap.operations and body.defense_available is True and callable(
-                getattr(self.action.world, "operate_brace", None)):
+                getattr(activity_owner(self.action.world), "operate_brace", None)):
             def brace_current():
                 current = p.body_frame
                 return (current_source() is not None and current is not None
@@ -383,7 +384,7 @@ class Reflex:
                     and cap.exploration.appraisal.reflex_counter_ready(attack_target))
 
         if (not cue and not approach and "ATTACK" in cap.operations
-                and callable(getattr(self.action.world, "operate_counterattack", None))
+                and callable(getattr(activity_owner(self.action.world), "operate_counterattack", None))
                 and counter_current()):
             disposition("COUNTER_INTENTION")
             self._offer("COUNTER", attack_skill(attack_target, mob=True),
@@ -493,7 +494,7 @@ class Reflex:
                            seq=p.body_sequence)
             return
         directional_retreat = (rebind is not None
-                               and callable(getattr(self.action.world, "operate_reflex_retreat", None)))
+                               and callable(getattr(activity_owner(self.action.world), "operate_reflex_retreat", None)))
         native_brace = pattern == "BRACE" and guard is not None
         native_swim = pattern == "WATER_ESCAPE" and guard is not None
         native_counter = pattern == "COUNTER" and guard is not None

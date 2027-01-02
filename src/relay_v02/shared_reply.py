@@ -286,7 +286,7 @@ class SharedRecallFact:
 
 @dataclass(frozen=True)
 class TalkRecall:
-    """One bounded, already-authorized query response, held only in this episode."""
+    """One bounded, authorized selected-topic snapshot held only in this episode."""
     kind: str
     observations: tuple[SharedObservation, ...] = ()
     facts: tuple[SharedRecallFact, ...] = ()
@@ -295,19 +295,16 @@ class TalkRecall:
     unavailable: bool = False
 
     def __post_init__(self):
-        related = self.kind == "RELATED"
-        if (self.kind not in ("EXPERIENCE","KNOWLEDGE","UNDERSTANDING","WILL","RELATED")
-                or related != (type(self.binding) is SpeechBinding and type(self.disclosure) is SharedContext)
-                or related and self.binding.talk is None
-                or not related and (self.binding is not None or self.disclosure is not None)
+        if (self.kind != "RELATED"
+                or type(self.binding) is not SpeechBinding or type(self.disclosure) is not SharedContext
+                or self.binding.talk is None
                 or type(self.unavailable) is not bool
-                or self.unavailable and (not related or self.observations or self.facts)
+                or self.unavailable and (self.observations or self.facts)
                 or type(self.observations) is not tuple or type(self.facts) is not tuple
                 or len(self.observations) + len(self.facts) > MAX_SHARED_OBSERVATIONS
                 or any(type(row) is not SharedObservation or row.temporal_scope != "HISTORICAL"
                        for row in self.observations)
-                or any(type(row) is not SharedRecallFact or not related and row.kind != self.kind for row in self.facts)
-                or bool(self.observations) and self.kind not in ("EXPERIENCE","RELATED")):
+                or any(type(row) is not SharedRecallFact for row in self.facts)):
             raise ValueError("invalid TALK recall result")
 
 

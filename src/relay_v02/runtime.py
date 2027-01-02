@@ -10,21 +10,25 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import dev_trace as trace
+from .action import Action
 from .area_exploration import validate_idle_seconds
 from .budget import BudgetTargets
-from .decision import COMBAT_GOAL, THREAT_GOAL, Capability, Cognition, Context, Schema
+from .capability import Capability
+from .cognition import Cognition
+from .context import Context
 from .disclosure import SharedContext
-from .execution import Action, Execution
+from .execution import Execution
 from .memory import Memory, attributed_scope, memory
 from .perception import Perception
 from .persistence import Persistence
-from .plugins import Backend, WorldBody
+from .plugins import Backend, WorldBody, activity_owner, communication_owner
 from .profile import Measurements, ProfilePreparation
 from .reflex import Reflex
+from .schema import Schema
 from .semantic_recall import BekkoCPU
 from .social import SocialSchema
 from .storage import Individual, exclusive, restore
-from .survival import BREATHING_GOAL
+from .survival import BREATHING_GOAL, COMBAT_GOAL, THREAT_GOAL
 
 
 @dataclass
@@ -121,7 +125,7 @@ async def receive(world, session):
                     execution.capability.witnessed_danger() or session.reflex.running is not None):
                 execution.interrupt_live_talk(response_active=session.reflex.running is not None)
             if execution.capability.danger_override() == 1:
-                interrupt_rest = getattr(world, "interrupt_rest", None)
+                interrupt_rest = getattr(activity_owner(world), "interrupt_rest", None)
                 if callable(interrupt_rest):
                     interrupt_rest()
             if frame.percepts or frame.body_change:
@@ -297,23 +301,25 @@ async def start(
         raise ValueError("cognition budgets require configured targets and Profile preparation")
     with nullcontext() if locked else exclusive(root):
         state = restore(root)
-        disclosure = getattr(world, "disclosure", None)
+        activity = activity_owner(world)
+        channel = communication_owner(world)
+        disclosure = getattr(channel, "disclosure", None)
         if disclosure is not None:
             if type(disclosure) is not SharedContext:
                 raise ValueError("invalid World Body disclosure boundary")
             disclosure.validate(state)
             if disclosure.relationship_scope is not None and (
-                    getattr(world, "route", None) != disclosure.relationship_scope):
+                    getattr(channel, "route", None) != disclosure.relationship_scope):
                 raise ValueError("relationship grant does not match adapter route")
         route = getattr(world, "interface_route", None)
-        if route is not None and (disclosure is None or route != getattr(world, "route", None)
-                or getattr(world, "talk_enabled", False) is not True):
+        if route is not None and (disclosure is None or route != getattr(channel, "route", None)
+                or getattr(channel, "talk_enabled", False) is not True):
             raise ValueError("parallel presentation requires an explicit TALK disclosure route")
         session_id = str(uuid4())
         perception = Perception(state.self_id, session_id, interface_route=route)
         with memory(root, state.self_id) as db:
             # Unversioned or unrelated adapters get no external game guidance.
-            db.knowledge_domain = getattr(world, "knowledge_domain", None)
+            db.knowledge_domain = getattr(activity, "knowledge_domain", None)
             async with AsyncExitStack() as stack:
                 stack.callback(state.continuity.subscribe(db.accept))
                 stack.callback(perception.subscribe_frames(db.accept_display_names))
@@ -325,7 +331,7 @@ async def start(
                 cap = Capability(
                     perception, db, explore_regions=explore_regions,
                     idle_explore_seconds=idle_explore_seconds, idle_clock=idle_clock,
-                    frontier_supported=getattr(world, "supports_frontier_move", False) is True,
+                    frontier_supported=getattr(activity, "supports_frontier_move", False) is True,
                 )
                 cap.understanding = state.understanding
                 cap.long_goals = state.long_goals
@@ -336,9 +342,9 @@ async def start(
                 schema = Schema(cap.replace, frontier=cap.frontier, danger_known=db.danger_assessment,
                                 subject_judgement=subject_judgement)
                 cap.exploration = schema
-                if disclosure is not None and getattr(world, "talk_enabled", False) is True:
+                if disclosure is not None and getattr(channel, "talk_enabled", False) is True:
                     schema.talk_enabled = True
-                    cap.talk_available = world.talk_available
+                    cap.talk_available = channel.talk_available
 
                     def talk_strength(binding, base):
                         # A bounded same-person contact projection on a *new input*,
@@ -368,11 +374,11 @@ async def start(
 
                 schema.appraisal.configure_combat(combat_history, combat_observation)
                 context = Context(state, cap, disclosure=disclosure,
-                                  chat_expressions=getattr(world, "chat_expressions", ()))
+                                  chat_expressions=getattr(channel, "chat_expressions", ()))
                 # Local optional CPU model, no runtime network/download.
                 # Only immutable, explicitly granted projections are prepared,
                 # before ordinary decisions. Missing model leaves lexical recall.
-                if disclosure is not None and getattr(world,"talk_enabled",False) is True:
+                if disclosure is not None and getattr(channel,"talk_enabled",False) is True:
                     model_dir = semantic_recall_model_dir or os.environ.get("RELAY_BEKKO_MODEL_DIR")
                     if model_dir:
                         if stop.is_set():
@@ -435,8 +441,8 @@ async def start(
                 stack.callback(perception.subscribe_frames(schema.observe_activity))
                 # Only the explicitly shared, autonomous-capable Body can admit
                 # a genuine audience/floor observation as an endogenous goal.
-                speaking_route = (getattr(world, "route", None) if disclosure is not None
-                                  and getattr(world, "autonomous_chat", False) is True else None)
+                speaking_route = (getattr(channel, "route", None) if disclosure is not None
+                                  and getattr(channel, "autonomous_chat", False) is True else None)
                 social = SocialSchema(cap.replace, speaking_route=speaking_route,
                                       notify=execution.notice_observation_opportunity,
                                       talk_strength=schema.talk_strength)
@@ -546,7 +552,7 @@ async def start(
                 triggers.callback(
                     perception.unsubscribe, perception.subscribe(("Threat",), reflex.observe)
                 )
-                bind_stop = getattr(world, "bind_action_stop", None)
+                bind_stop = getattr(activity, "bind_action_stop", None)
                 if operations & {"MOVE", "ATTACK", "BRACE"}:
                     triggers.callback(perception.subscribe_frames(reflex.observe_damage_response))
                 reflex.observe(perception.get("Threat"))
