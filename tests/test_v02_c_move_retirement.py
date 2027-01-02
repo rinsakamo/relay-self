@@ -77,7 +77,7 @@ def test_post_move_retirement(tmp_path, monkeypatch, delta, follow):
         backend = WalkOnce()
         # Exercise the original short-pulse profile. Ordinary regional
         # exploration now requests a separately tested frontier MOVE.
-        stop, worker, session = await started(root, backend, world)
+        stop, worker, session = await started(root, backend, world, explore_regions=False)
         try:
             child.emit("move")
             await until(lambda: bool(events(session, "RUN_ENDED")))

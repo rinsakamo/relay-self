@@ -3673,8 +3673,11 @@ class Capability:
                     continue
                 heading = tuple(round(v * 1000) for v in view.direction_xz)
                 attempt = next((row for row in attempts or () if row.heading == heading), None)
-                if attempts is not None and (attempt is None or self.area.repeated_search(
-                        attempt, goal.goal_id, frame)):
+                # Exploration coverage is optional for a retreat. An independently
+                # granted Body direction and observed escape vector remain valid
+                # even if the area cannot yet attach its local search attempt.
+                if attempt is not None and self.area.repeated_search(
+                        attempt, goal.goal_id, frame):
                     continue
                 routed.add(heading)
                 choices.append((gain, Candidate(

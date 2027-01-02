@@ -137,7 +137,7 @@ def test_normal_diagonal_grant_binds_one_start_and_stop_in_the_existing_ledger(
 
     async def scenario():
         backend = WalkOnce()
-        stop, worker, session = await started(root, backend, world)
+        stop, worker, session = await started(root, backend, world, explore_regions=False)
         try:
             await until(lambda: len(events(session, "RUN_ENDED")) == 1)
             entry, = events(session, "RUN_ENDED")

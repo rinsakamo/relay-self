@@ -64,14 +64,15 @@ def test_matched_hp_comparison_changes_combat_vs_escape_not_capability(tmp_path)
     assert unfavorable[THREAT_GOAL] > unfavorable[COMBAT_GOAL] >= .9
 
 
-def test_real_runtime_imminent_pair_competes_and_keeps_l1_free(tmp_path):
+@pytest.mark.parametrize('exploration', [False, True])
+def test_real_runtime_imminent_pair_competes_and_keeps_l1_free(tmp_path, exploration):
     async def scenario():
         root = tmp_path / "self"
         create(root, "危険の前でも自分で選ぶ。", [])
         body = ExchangeBody(health=16)
         body.hunger = 3
         model = HistoryThenDefer()
-        stop, worker, session = await started(root, model, body)
+        stop, worker, session = await started(root, model, body, explore_regions=exploration)
         body.session = session
         try:
             await until(lambda: bool(model.full_prompts))
