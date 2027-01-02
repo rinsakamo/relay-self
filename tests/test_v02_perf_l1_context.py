@@ -3,7 +3,7 @@
 import json
 from types import SimpleNamespace
 
-from relay_v02 import decision
+from relay_v02 import context as context_module
 from relay_v02.perception import Frame, State
 from relay_v02.think import NeedTargetType
 from test_v02_sc12_selection import fixture
@@ -17,7 +17,7 @@ def test_duplicate_food_projection_does_not_drop_conflicting_or_unpaired_values(
                            ["beef", 0], ["porkchop", 1]],
     }
     before = json.dumps(current)
-    result = decision.deduplicate_select_current(current)
+    result = context_module.deduplicate_select_current(current)
     assert json.dumps(current) == before
     assert result == {
         key: value for key, value in current.items()
@@ -44,7 +44,7 @@ def test_actual_decision_context_has_same_bound_choices_and_semantics(tmp_path, 
     )))
     internal = cap.current()
     with monkeypatch.context() as m:
-        m.setattr(decision, "deduplicate_select_current", lambda current: current)
+        m.setattr(context_module, "deduplicate_select_current", lambda current: current)
         old, old_choices, old_extracted = context.compile(8192)
     new, new_choices, new_extracted = context.compile(8192)
     old_body, new_body = json.loads(old), json.loads(new)
