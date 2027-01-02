@@ -107,10 +107,27 @@ def ranked_dialogue_attributes(attributes, text, *, limit):
     ties. No fixed name dictionary, actor matching, or extra Memory store.
     """
     query = surface_terms(text, prose=True)
-    def rank(entry):
-        name, quote = entry if isinstance(entry, tuple) else (entry, None)
-        return (-len(query & surface_terms((name,), prose=True)),
-                -len(query & surface_terms((quote,), prose=True)))
+    rows = []
+    frequency = defaultdict(int)
+    for entry in attributes:
+        name, quote = entry[:2] if isinstance(entry, tuple) else (entry, None)
+        cues = entry[2] if isinstance(entry, tuple) and len(entry) > 2 else ()
+        named = query & surface_terms((name,), prose=True)
+        quoted = query & surface_terms((quote,), prose=True)
+        hint = query & surface_terms(cues, prose=True)
+        # Within the exact same-viewer candidate set, generic words shared
+        # by multiple attributes are weaker than a specifically bound cue.
+        for term in named | quoted:
+            frequency[term] += 1
+        rows.append((name, named, quoted, hint))
 
-    ordered = sorted(attributes, key=rank)[:limit]
-    return tuple(entry[0] if isinstance(entry, tuple) else entry for entry in ordered)
+    def rank(entry):
+        _, named, quoted, hint = entry
+        strong_name = sum(frequency[term] == 1 for term in named)
+        strong_quote = sum(frequency[term] == 1 for term in quoted)
+        # No cue can outrank a discriminative direct source match.
+        fallback = sum(frequency[term] <= 1 for term in hint) if not (strong_name or strong_quote) else 0
+        return (-strong_name, -strong_quote, -fallback, -len(named), -len(quoted))
+
+    ordered = sorted(rows, key=rank)[:limit]
+    return tuple(entry[0] for entry in ordered)

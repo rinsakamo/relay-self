@@ -446,6 +446,7 @@ class Context:
         self._resume_announced = None
         # One bounded experience read per real rest/sleep episode, never per perception/L1 tick.
         self._dream_experience_cache = (None, ())
+        self._dream_dialogue_cache = (None, ())
         capability.question_presentable = self.think_input_fits
         capability.ordinary_work = self._has_ordinary_work
         capability.idle_busy = lambda: bool(tuple(self.active()))
@@ -1149,7 +1150,7 @@ class Context:
             if sleep is not None and sleep.observe(p, frame, danger=cap.danger_override()):
                 dream = cap.dream()
                 if dream is not None and (any(self._dream_subjects(sleeping=True))
-                                          or self._dream_experiences(dream)):
+                                          or self._dream_experiences(dream) or self._dream_dialogue(dream)):
                     notify()
             previous = self._offered_question
             withdrawn = previous is not None and cap.current_question(previous) is None
@@ -2159,6 +2160,30 @@ class Context:
             self._dream_experience_cache = (key, rows)
         return self._dream_experience_cache[1]
 
+    def _dream_dialogue(self, candidate):
+        cap, p = self.capability, self.capability.perception
+        key = (p.session_id, p.body_epoch, candidate.skill.target)
+        if self._dream_dialogue_cache[0] != key:
+            rows = ()
+            read = getattr(cap.memory, "dream_dialogue_candidates", None)
+            generation = getattr(self.state, "generation", None)
+            if callable(read) and type(generation) is int:
+                try:
+                    rows = tuple(read(p.session_id, generation))[:1]
+                except sqlite3.Error:
+                    logging.warning("DREAM dialogue projection unavailable")
+            # Alternate with actual physical reviews if both kinds are pending.
+            # No periodic timer and no second DREAM call per review opening.
+            history = getattr(getattr(self.state, "continuity", None), "history", ())
+            previous = next((e["payload"] for e in reversed(history)
+                             if e["event_type"] == "RUN_ENDED"
+                             and e["payload"].get("skill_id") == "DREAM"
+                             and e["payload"].get("outcome") == "SUCCESS"), {})
+            if rows and previous.get("dream_reviewed_dialogue") and self._dream_experiences(candidate):
+                rows = ()
+            self._dream_dialogue_cache = key, rows
+        return self._dream_dialogue_cache[1]
+
     def _dream_attempted(self, target, active):
         if any(run.get("short_dream_target") == target for run in active):
             return True
@@ -2204,8 +2229,18 @@ class Context:
             self._dream_subjects(sleeping=sleep is not None),
             key=lambda e: (e["reviewed_at"] is not None, e["reviewed_at"] or e["updated_at"], e["id"]),
         )
+        dialogue = self._dream_dialogue(candidate)
+        if dialogue:
+            review = dict(data, dialogue={"dialogue:1": dialogue[0].view()})
+            if len(self._think_text(review)) <= max_chars:
+                return DreamInput(
+                    ref, sleep.opening_sequence if sleep is not None else cap.rest_opening,
+                    p.body_sequence, self.state.understanding.revision,
+                    frozenset(), self._think_text(review), dialogue_ref=dialogue[0])
         experiences = self._dream_experiences(candidate)
         if not entries and not experiences:
+            if dialogue:
+                raise ThinkInputBudget
             return None
 
         # The original two-item budget applies to the combined review, not
@@ -2485,7 +2520,9 @@ class Context:
                                  for item in self._dream_experiences(candidate))
             # At least one real understanding or historical experience must
             # fit. Choose the shortest witness only for admission estimation.
-            return min((*subject_inputs, *experience_inputs),
+            dialogue_inputs = (dict(data, dialogue={"dialogue:1": item.view()})
+                               for item in self._dream_dialogue(candidate))
+            return min((*subject_inputs, *experience_inputs, *dialogue_inputs),
                        key=lambda row: len(self._think_text(row)), default=None)
         return None
 
@@ -2575,10 +2612,34 @@ class Context:
             dialogue = []
             quote = None
             facts = []
-            claim_enabled = read_enabled = False
+            source_event = accepted_dialogue_input(binding, self.state.continuity.history)
+            scope = grant.relationship_scope
+            read_enabled = bool(source_event is not None and scope is not None
+                                and grant.self_id == self.state.self_id
+                                and scope == binding.speech.route
+                                and source_event["payload"].get("relationship") is True
+                                and (binding.talk is None or
+                                    binding.talk.audience.kind == "INDIVIDUAL"
+                                    and binding.talk.audience.actors == (binding.speech.speaker,)))
+            # The same exact accepted source keeps its earlier authorized
+            # viewer facts during continuation. Only the first segment may
+            # propose a new self-report.
+            claim_enabled = read_enabled and not talk_prior and (not minimum or binding.talk is not None)
+            retrieve = getattr(self.capability.memory, "dialogue_facts", None)
+            if read_enabled and callable(retrieve) and (not minimum or binding.talk is not None):
+                for fact in retrieve(binding, disclosure=grant, limit=1 if minimum else 4):
+                    facts.append(fact)
+                    data["viewer_facts"] = [item.recent_view() if binding.talk is not None else item.view() for item in facts]
+                    if len(render()) > max_chars:
+                        facts.pop()
+                        if facts:
+                            data["viewer_facts"] = [item.recent_view() if binding.talk is not None else item.view() for item in facts]
+                        else:
+                            data.pop("viewer_facts")
+                        break
             if not minimum:
-                # A selected recall result is the requested evidence, not an
-                # unsolicited backlog. Reserve it before optional dialogue.
+                # Selected evidence follows the bounded viewer reports and
+                # precedes optional conversation history and relationship.
                 if talk_recall is not None:
                     for row in talk_recall.observations:
                         obs = replace(row,ref=f"exp:{len(observations)+1}")
@@ -2621,28 +2682,6 @@ class Context:
                             break
                 if binding.talk is None:
                     include_dialogue()
-                source_event = accepted_dialogue_input(binding, self.state.continuity.history)
-                scope = grant.relationship_scope
-                read_enabled = bool(source_event is not None and scope is not None
-                                    and grant.self_id == self.state.self_id
-                                    and scope == binding.speech.route
-                                    and source_event["payload"].get("relationship") is True)
-                # The same exact accepted source keeps its earlier authorized
-                # viewer facts during continuation. Only the first segment may
-                # propose a new self-report.
-                claim_enabled = read_enabled and not talk_prior
-                retrieve = getattr(self.capability.memory, "dialogue_facts", None)
-                if read_enabled and callable(retrieve):
-                    for fact in retrieve(binding, disclosure=grant, limit=4):
-                        facts.append(fact)
-                        data["viewer_facts"] = [item.recent_view() if binding.talk is not None else item.view() for item in facts]
-                        if len(render()) > max_chars:
-                            facts.pop()
-                            if facts:
-                                data["viewer_facts"] = [item.recent_view() if binding.talk is not None else item.view() for item in facts]
-                            else:
-                                data.pop("viewer_facts")
-                            break
                 # Explicit Body-correlated reply reference only. No replay of
                 # arbitrary earlier dialogue or keyword-selected raw quotes.
                 if binding.talk is not None:
@@ -2709,8 +2748,8 @@ class Context:
         data = json.loads(request.prompt)
         return bool(
             data.get("understanding") or data.get("shared_experience") or data.get("shared_knowledge") or data.get("will") or data.get("relationship")
-            or data.get("recent_dialogue") or data.get("viewer_facts") or data.get("dialogue_evidence")
-            or getattr(request, "dialogue_claim_enabled", False)
+            or data.get("recent_dialogue") or len(data.get("viewer_facts", ())) > 1 or data.get("dialogue_evidence")
+            or (getattr(request, "dialogue_claim_enabled", False) and request.binding.talk is None)
             or data.get("observed_objects")
             or data.get("recent_experience") or data.get("retrieved_experience")
             or data.get("retrieved_verification") or data.get("recent_thought") or data.get("classification_offer") or data.get("observed_inventory")
@@ -3080,7 +3119,7 @@ class Context:
                 if skill.skill_id == "DREAM" and (
                     self._dream_attempted(skill.target, active)
                     or not (any(self._dream_subjects(sleeping=skill.meter == "Sleeping"))
-                            or self._dream_experiences(candidate))
+                            or self._dream_experiences(candidate) or self._dream_dialogue(candidate))
                 ):
                     reject(candidate, "DREAM_ATTEMPTED_OR_NO_SUBJECT")
                     continue

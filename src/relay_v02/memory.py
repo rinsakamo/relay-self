@@ -38,8 +38,11 @@ from .dialogue_memory import (
     MAX_DIALOGUE_FACTS,
     MAX_DIALOGUE_SOURCE_HISTORY,
     DialogueClaim,
+    DreamDialogue,
     canonical_dialogue_time,
+    dialogue_digest,
     project_dialogue_fact,
+    reported_sentence,
 )
 from .disclosure import MAX_SHARED_EXPERIENCES, SharedContext
 from .display_names import DisplayName, valid_display_names
@@ -1182,23 +1185,149 @@ class Memory:
             accepted_at = canonical_dialogue_time(event["accepted_at"])
         except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
             return False
-        # One claim at most per accepted speech sequence, even on repeated registration.
-        ident = (f"dialogue:{session}:{sequence}" if generation is None else
-                 f"dialogue:{session}:{event['event_id']}")
+        if event["payload"].get("relationship_actor") != binding.relationship_actor:
+            return False
+        return self._insert_dialogue_claim(event, claim, accepted_at)
+
+    @staticmethod
+    def _claim_id(event):
+        payload = event["payload"]
+        return (f"dialogue:{event['session_id']}:{payload['speech_sequence']}"
+                if payload.get("channel_generation") is None else
+                f"dialogue:{event['session_id']}:{event['event_id']}")
+
+    def _insert_dialogue_claim(self, event, claim, accepted_at, *, locked=False):
+        # One immutable claim per actual accepted source, independent of how
+        # it was interpreted (selected TALK or subsequent private DREAM).
+        source = event["payload"]
+        ident = self._claim_id(event)
         payload = dict(type=DIALOGUE_KIND, epistemic_status="HEARD", self_id=self._self_id,
-                       actor=actor, route=route, session_id=session, speech_sequence=sequence,
-                       event_id=event["event_id"], accepted_at=accepted_at, sequence=event["sequence"],
-                       attribute=claim.attribute, value=claim.value, quote=claim.quote, interpretation="UNVERIFIED")
-        if generation is not None:
-            payload["channel_generation"] = generation
-        if binding.relationship_actor is not None:
-            payload["verified_account"] = binding.relationship_actor
-        with self._lock:
-            inserted = self._db.execute(
+                       actor=source["target"], route=source["route"], session_id=event["session_id"],
+                       speech_sequence=source["speech_sequence"], event_id=event["event_id"],
+                       accepted_at=accepted_at, sequence=event["sequence"], attribute=claim.attribute,
+                       value=claim.value, quote=claim.quote, interpretation="UNVERIFIED")
+        if source.get("channel_generation") is not None:
+            payload["channel_generation"] = source["channel_generation"]
+        if source.get("relationship_actor") is not None:
+            payload["verified_account"] = source["relationship_actor"]
+
+        def insert():
+            return self._db.execute(
                 "INSERT INTO records VALUES (?, 'KNOWLEDGE', ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                (ident, actor, DIALOGUE_SOURCE, json.dumps(payload, ensure_ascii=False)),
-            )
-        return inserted.rowcount == 1
+                (ident, source["target"], DIALOGUE_SOURCE, json.dumps(payload, ensure_ascii=False)),
+            ).rowcount == 1
+        if locked:
+            return insert()
+        with self._lock:
+            return insert()
+
+    def _dialogue_dream_projection(self, record_id, raw, session_id):
+        """Exact accepted viewer source and optional existing self-report."""
+        try:
+            event = json.loads(raw)
+            source = event["payload"]
+            if (event["source"] != "Perception"
+                    or event["event_type"] not in ("SPEECH_CONTACT_OBSERVED", "SPEECH_RESPONSE_OBSERVED")
+                    or source.get("relationship") is not True
+                    or source["target"] == self._self_id
+                    or not valid_id(event["session_id"]) or not valid_id(event["event_id"])
+                    or record_id != event["session_id"] + ":" + event["event_id"]
+                    or type(event["sequence"]) is not int or event["sequence"] < 1):
+                return None
+            # Validate actual accepted text and binding shape; no display
+            # name, utterance content or DREAM cue may supply actor identity.
+            Speech(source["speech_sequence"], source["text"], source["target"], source["route"],
+                   source.get("response_to"), source.get("reaction"))
+            if not source["target"] or not source["route"]:
+                return None
+            at = canonical_dialogue_time(event["accepted_at"])
+            ident = self._claim_id(event)
+            stored = self._db.execute("SELECT payload FROM records WHERE id=? AND " + DIALOGUE_WHERE,
+                                      (ident,)).fetchone()
+            claim = None
+            claim_payload = None
+            if stored is not None:
+                claim_payload = json.loads(stored[0])
+                if (claim_payload["self_id"], claim_payload["actor"], claim_payload["route"],
+                        claim_payload["event_id"], claim_payload["accepted_at"],
+                        claim_payload.get("verified_account")) != (
+                        self._self_id, source["target"], source["route"], event["event_id"], at,
+                        source.get("relationship_actor")):
+                    return None
+                claim = DialogueClaim(*(claim_payload[k] for k in ("attribute", "value", "quote")))
+            row = DreamDialogue(record_id, session_id, dialogue_digest([event, claim_payload]), source["text"], claim)
+            return row, event, ident
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            return None
+
+    def dream_dialogue_candidates(self, session_id, generation):
+        if not self._self_id or not self._valid_dream_session(session_id, generation):
+            return ()
+        with self._lock:
+            if not self._prepare_dream_review(session_id, generation):
+                return ()
+            # Oldest pending source first; one bounded dedicated review avoids
+            # exposing another person's words or private facts in general Understanding.
+            rows = self._db.execute(
+                "SELECT id,payload FROM records WHERE " + _RELATIONSHIP_WHERE +
+                " AND json_type(payload,'$.payload.text')='text' AND length(json_extract(payload,'$.payload.text'))>0"
+                " AND NOT EXISTS (SELECT 1 FROM dialogue_dream_review WHERE evidence=records.id)"
+                " ORDER BY json_extract(payload,'$.accepted_at'),json_extract(payload,'$.sequence'),id LIMIT 8"
+            ).fetchall()
+            for record_id, raw in rows:
+                result = self._dialogue_dream_projection(record_id, raw, session_id)
+                if result is not None:
+                    return (result[0],)
+        return ()
+
+    def review_dream_dialogue(self, expected, session_id, generation, *, claim=None, cues=()):
+        """Bind tags and optionally a missed HEARD claim to exactly one original."""
+        if (not self._valid_dream_session(session_id, generation)
+                or type(expected) is not DreamDialogue or expected.review_session != session_id
+                or claim is not None and (type(claim) is not DialogueClaim or expected.claim is not None
+                    or not reported_sentence(expected.text, claim.quote))
+                or type(cues) is not tuple
+                or cues and ((claim is None and expected.claim is None)
+                    or not validate_cues(((expected.record_id, cues),), {expected.record_id}))):
+            return False
+        with self._lock:
+            if self._dream_session != session_id or generation < self._dream_generation:
+                return False
+            original = self._db.execute("SELECT payload FROM records WHERE id=? AND " + _RELATIONSHIP_WHERE,
+                                        (expected.record_id,)).fetchone()
+            if original is None:
+                return False
+            row = self._dialogue_dream_projection(expected.record_id, original[0], session_id)
+            if row is None or row[0] != expected or self._db.execute(
+                    "SELECT 1 FROM dialogue_dream_review WHERE evidence=?", (expected.record_id,)).fetchone():
+                return False
+            _, event, claim_id = row
+            if not self._db.in_transaction:
+                self._db.execute("BEGIN")
+            self._db.execute("SAVEPOINT dialogue_review")
+            try:
+                if claim is not None and not self._insert_dialogue_claim(
+                        event, claim, canonical_dialogue_time(event["accepted_at"]), locked=True):
+                    self._db.execute("ROLLBACK TO dialogue_review")
+                    return False
+                if cues:
+                    raw = self._db.execute("SELECT payload FROM records WHERE id=? AND " + DIALOGUE_WHERE,
+                                           (claim_id,)).fetchone()
+                    if raw is None:
+                        self._db.execute("ROLLBACK TO dialogue_review")
+                        return False
+                    digest = dialogue_digest(json.loads(raw[0]))
+                    self._db.executemany("INSERT OR IGNORE INTO memory_recall_cues VALUES (?,?,?)",
+                                         ((claim_id, digest, cue) for cue in cues))
+                self._db.execute("INSERT INTO dialogue_dream_review VALUES (?,?,?,?,?)",
+                                 (expected.record_id, claim_id if (claim or expected.claim) else None,
+                                  int(claim is not None), generation + 1, session_id))
+            except (sqlite3.Error, ValueError, TypeError):
+                self._db.execute("ROLLBACK TO dialogue_review")
+                return False
+            finally:
+                self._db.execute("RELEASE dialogue_review")
+        return True
 
     def dialogue_facts(self, binding, *, disclosure, limit=MAX_DIALOGUE_FACTS):
         """Bounded typed same-actor self-reports. Exclude current/future same-session speech."""
@@ -1226,10 +1355,12 @@ class Memory:
         if binding.relationship_actor is not None:
             where += " AND (json_extract(payload,'$.verified_account') = ? OR json_extract(payload,'$.verified_account') IS NULL)"
             params += (binding.relationship_actor,)
+        else:
+            where += " AND json_extract(payload,'$.verified_account') IS NULL"
         with self._lock:
             current = self._db.execute(
-                "SELECT attribute,quote FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
-                "json_extract(payload,'$.quote') AS quote,json_extract(payload,'$.accepted_at') AS at,json_extract(payload,'$.sequence') AS seq,id,"
+                "SELECT attribute,quote,id,payload FROM (SELECT json_extract(payload,'$.attribute') AS attribute,"
+                "json_extract(payload,'$.quote') AS quote,json_extract(payload,'$.accepted_at') AS at,json_extract(payload,'$.sequence') AS seq,id,payload,"
                 "ROW_NUMBER() OVER (PARTITION BY json_extract(payload,'$.attribute') ORDER BY "
                 "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) AS rank "
                 "FROM records WHERE " + where + ") WHERE rank=1 ORDER BY at DESC,seq DESC,id DESC LIMIT ?",
@@ -1240,9 +1371,30 @@ class Memory:
             # attribute. No user name/actor is inferred from text.
             from .understanding_recall import ranked_dialogue_attributes
             topic = binding.talk.topic.terms if binding.talk is not None else ()
+            ranked = []
+            cue_keys = {}
+            for attribute, quote, ident, raw in current:
+                if not isinstance(attribute, str):
+                    continue
+                try:
+                    cue_keys[ident] = dialogue_digest(json.loads(raw))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                ranked.append((attribute, quote, ident))
+            # Same scope-bounded candidate IDs only; one tag lookup rather
+            # than a new DB/semantic pass per viewer attribute.
+            tags = {}
+            if cue_keys:
+                cue_rows = self._db.execute(
+                    "SELECT evidence,digest,cue FROM memory_recall_cues WHERE evidence IN (" +
+                    ",".join("?" for _ in cue_keys) + ") ORDER BY evidence,cue",
+                    tuple(cue_keys)).fetchall()
+                for ident, digest, cue in cue_rows:
+                    if cue_keys.get(ident) == digest and len(tags.setdefault(ident, [])) < 3:
+                        tags[ident].append(cue)
+            ranked = [(attribute, quote, tuple(tags.get(ident, ()))) for attribute, quote, ident in ranked]
             selected = ranked_dialogue_attributes(
-                tuple((attribute, quote) for attribute, quote in current if isinstance(attribute, str)),
-                (binding.speech.text, *topic), limit=limit)
+                tuple(ranked), (binding.speech.text, *topic), limit=limit)
             evidence = [self._db.execute(
                 "SELECT payload FROM records WHERE " + where
                 + " AND json_extract(payload,'$.attribute')=? "
@@ -1549,6 +1701,16 @@ class Memory:
                 self._db.execute(
                     "UPDATE experience_index SET dream_generation=NULL,dream_session=NULL" + predicate,
                     parameters)
+                pending = ("SELECT claim FROM dialogue_dream_review WHERE generation>? AND session<>?")
+                self._db.execute(
+                    "DELETE FROM memory_recall_cues WHERE evidence IN (" + pending + ")",
+                    (generation, session_id))
+                self._db.execute(
+                    "DELETE FROM records WHERE id IN (" + pending + " AND generated=1)",
+                    (generation, session_id))
+                self._db.execute("DELETE FROM dialogue_dream_review WHERE generation>? AND session<>?",
+                                 (generation, session_id))
+
             except sqlite3.Error:
                 self._db.execute("ROLLBACK TO dream_recover")
                 raise
@@ -3526,6 +3688,13 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
                    "target_type,json_extract(payload,'$.route'),json_extract(payload,'$.attribute'),"
                    "json_extract(payload,'$.accepted_at') DESC,json_extract(payload,'$.sequence') DESC,id DESC) "
                    "WHERE " + DIALOGUE_WHERE)
+        db.execute("CREATE INDEX IF NOT EXISTS dialogue_dream_pending ON records("
+                   "json_extract(payload,'$.accepted_at'),json_extract(payload,'$.sequence'),id) WHERE "
+                   + _RELATIONSHIP_WHERE)
+        db.execute("""CREATE TABLE IF NOT EXISTS dialogue_dream_review(
+            evidence TEXT PRIMARY KEY REFERENCES records(id), claim TEXT,
+            generated INTEGER NOT NULL CHECK(generated IN (0,1)),
+            generation INTEGER NOT NULL, session TEXT NOT NULL)""")
         db.execute("CREATE INDEX IF NOT EXISTS relationship_verified_actor ON records(json_extract(payload,'$.payload.relationship_actor'))"
                    " WHERE " + _RELATIONSHIP_WHERE)
         db.execute("CREATE INDEX IF NOT EXISTS display_names_target ON records(target_type)"

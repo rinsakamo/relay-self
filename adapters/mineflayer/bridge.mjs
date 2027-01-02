@@ -695,16 +695,23 @@ async function handleEffect (command) {
   // never proof of success or no effect: equipment, inventory or a block
   // may already have changed. Only explicitly audited providers can mark
   // writerEnded, after all awaited sends and their own cleanup.
-  const terminalBinding=()=>{ try { return Boolean(terminalAuthorityEffects.has(command.effect) && dispatched && writerEnded && prepared &&
-    prepared.witness===witness && samePreparedBody() &&
-    prepared.world===bot.world && prepared.level===columns.level() && prepared.epoch===columns.epoch() &&
-    nativeErrorVersion===prepared.errorVersion && prepared.transport &&
-    bot._client===prepared.client && bot._client.serializer===prepared.serializer &&
-    bot._client.socket===prepared.socket &&
-    command.witness?.endsWith(':before') && command.action_id===command.witness.slice(0,-7)+':'+command.effect &&
-    fence.terminal(command,actor))
-    } catch { return false }
+  const terminalBindingFailure=()=>{ try {
+    if(!terminalAuthorityEffects.has(command.effect) || !dispatched || !writerEnded || !prepared)
+      return 'WRITER_END_UNCONFIRMED'
+    if(prepared.witness!==witness)return 'WITNESS_REPLACED'
+    if(!samePreparedBody())return 'CURRENT_BODY_UNCONFIRMED'
+    if(prepared.world!==bot.world || prepared.level!==columns.level() || prepared.epoch!==columns.epoch())
+      return 'WORLD_BINDING_CHANGED'
+    if(nativeErrorVersion!==prepared.errorVersion || !prepared.transport)return 'TRANSPORT_BINDING_CHANGED'
+    if(bot._client!==prepared.client || bot._client.serializer!==prepared.serializer || bot._client.socket!==prepared.socket)
+      return 'TRANSPORT_OWNER_CHANGED'
+    if(!command.witness?.endsWith(':before') || command.action_id!==command.witness.slice(0,-7)+':'+command.effect)
+      return 'REQUEST_BINDING_CHANGED'
+    if(!fence.terminal(command,actor))return 'QUEUED_BODY_BINDING_CHANGED'
+    return null
+    } catch { return 'CURRENT_STATE_UNREADABLE' }
   }
+  const terminalBinding=()=>terminalBindingFailure()===null
   const releaseReadback=()=>{ try { return Boolean(prepared && sameEffectBody() &&
     prepared.world===bot.world && prepared.level===columns.level() && prepared.epoch===columns.epoch() &&
     nativeErrorVersion===prepared.errorVersion && prepared.transport && transportCurrent() &&
@@ -717,12 +724,11 @@ async function handleEffect (command) {
   }
   const authorityReleased=()=>terminalBinding()&&releaseReadback()
   const retainTerminal=()=>{
-    const bound=terminalBinding()
-    if(bound)fence.rememberEffect(command,actor,releaseReadback)
+    const bindingFailure=terminalBindingFailure()
+    if(bindingFailure===null)fence.rememberEffect(command,actor,releaseReadback)
     if(terminalAuthorityEffects.has(command.effect) && dispatched && !authorityReleased()){
-      let reason='TERMINAL_BINDING_MISMATCH'
-      if(!writerEnded)reason='WRITER_END_UNCONFIRMED'
-      else if(bound){
+      let reason=bindingFailure??'CURRENT_STATE_UNREADABLE'
+      if(bindingFailure===null){
         try {
           if(!transportCurrent())reason='TRANSPORT_UNCONFIRMED'
           else if(!controlsReleased(bot,movePulse))reason='CONTROLS_ACTIVE'

@@ -53,7 +53,7 @@ from relay_v02.walk import (
 )
 
 from .danger_profile import mob_danger
-from .process_session import MineflayerProcessError, NativeShutdownReceipt
+from .process_session import MineflayerProcessError, NativeDisconnectReceipt, NativeShutdownReceipt
 from .python_protocol import OBSERVED_STEPS, MineflayerObservation
 from .v02_agro import agro_binding, qualified_view
 from .v02_chat import PublicChat
@@ -608,6 +608,11 @@ class LiveBody(MineflayerObservationBody):
         # body authority evidence; merely seeing a healthy spawn is not proof.
         self._held_operation = self._last_body_actor = self._death = None
         self._pending_effect_release = None
+        # Preserve exactly the last admitted operation's scope separately
+        # from live retirement eligibility. A transport fault must still
+        # invalidate all live proof, but it cannot erase the owner of its
+        # durable old reservation before the concrete child is joined.
+        self._terminal_operation = None
         self._retirement = None
         self._action_stopping = None
         self._pickup_attempts = deque(maxlen=16)
@@ -1217,7 +1222,7 @@ class LiveBody(MineflayerObservationBody):
             return
         if archived is True:
             self._hold = False
-            self._held_operation = self._pending_effect_release = None
+            self._held_operation = self._pending_effect_release = self._terminal_operation = None
             trace.emit("world.body_retirement", ref=ref, phase="RETIRED_UNKNOWN",
                        seq=fresh.seq, old_spawn=old.spawn_seq, death=proof.death_seq)
         if cancelled:
@@ -1255,7 +1260,7 @@ class LiveBody(MineflayerObservationBody):
             return
         if retired is True:
             self._hold = False
-            self._held_operation = self._pending_effect_release = None
+            self._held_operation = self._pending_effect_release = self._terminal_operation = None
             trace.emit("world.effect_retirement", ref=pending.ref, phase="RETIRED_UNKNOWN",
                        operation=pending.operation, seq=row.seq, observation_kind=row.kind)
         if cancelled:
@@ -1651,6 +1656,7 @@ class LiveBody(MineflayerObservationBody):
         preflight_seq = preflight_channel.latest.seq
         scope = ((ref, self.channel.session, self.channel.actor)
                  if self.channel.actor is not None and operation not in ("REST", "ACQUIRE") else None)
+        self._terminal_operation = scope
         try:
             if operation == "REST":
                 return await self._rest(ref)
@@ -1785,6 +1791,8 @@ class LiveBody(MineflayerObservationBody):
             self._busy = False
             if not self._hold or self._held_operation is None:
                 self._pending_effect_release = None
+            if not self._hold:
+                self._terminal_operation = None
             self._terrain_owner = self._terrain_before = None
             followup, self._next_step = self._next_step, None
             if followup is not None:
@@ -2363,7 +2371,16 @@ class LiveBody(MineflayerObservationBody):
         owner, channel = self._session, self.channel
         if channel is not None:
             channel.invalidate()
-        await super().close()
+        close_error = None
+        try:
+            await super().close()
+        except ConnectionError as error:
+            # A disconnect may race the normal shutdown request. Preserve
+            # its failure unless the actual closed owner and durable ledger
+            # establish replacement eligibility below.
+            if self.journal is None or type(getattr(owner, "disconnect_receipt", None)) is not NativeDisconnectReceipt:
+                raise
+            close_error = error
 
         if self.journal is None:
             if self._hold or self._busy:
@@ -2373,31 +2390,39 @@ class LiveBody(MineflayerObservationBody):
         # cannot accidentally expose the read-only adapter's process-only flag.
         process_safe, self.restart_safe = self.restart_safe, False
         receipt = getattr(owner, "shutdown_receipt", None)
+        normal = type(receipt) is NativeShutdownReceipt
+        if not normal:
+            receipt = getattr(owner, "disconnect_receipt", None)
+        closed_owner = (channel is not None and type(receipt) in (NativeShutdownReceipt, NativeDisconnectReceipt)
+                        and receipt.session_id == channel.session and owner is channel.child
+                        and owner.process_returncode == receipt.exit_code
+                        and self._identity is not None and self._identity[0] == self.journal.self_id)
+        if close_error is not None and closed_owner and not normal:
+            process_safe = True  # Replacement-safe is not normal STOP success.
         cancelled = False
         try:
             ready = await joined_io(self.journal.ready)
-            if (self._hold and not self._busy and channel is not None
-                    and type(receipt) is NativeShutdownReceipt
-                    and receipt.session_id == channel.session
-                    and owner is channel.child and owner.process_returncode == 0
-                    and self._identity is not None and self._identity[0] == self.journal.self_id):
-                # Only the actual old process owner's clean receipt authorizes
-                # retirement after close. A missing effect readback is still
-                # UNKNOWN; no new Body or operation is admitted here.
-                held = self._held_operation
+            if self._hold and not self._busy and closed_owner:
+                # A normal shutdown or an observed terminal disconnect plus
+                # joined process can retire the old writer. Unlike live/body
+                # replacement evidence, no surviving producer can act here.
+                # Independent transport faults deliberately revoke live
+                # eligibility; the original admitted scope is retained only
+                # as a candidate for this final exact journal match.
+                held = self._held_operation or self._terminal_operation
                 if not ready and held is not None:
                     ref, native, actor = held
                     if (ref.self_id, ref.session_id) == self._identity and native == receipt.session_id:
-                        archived, cancelled = await _fenced_io(
-                            joined_io, self.journal.retire_native_shutdown, ref, native, actor, receipt,
-                        )
+                        retire = self.journal.retire_native_shutdown if normal else self.journal.retire_native_disconnect
+                        archived, cancelled = await _fenced_io(joined_io, retire, ref, native, actor, receipt)
                         if archived is True:
                             ready = True  # Durable archive + ready readback inside the writer.
                             trace.emit("world.native_session_retirement", ref=ref,
-                                       phase="RETIRED_UNKNOWN", ack_seq=receipt.ack_seq)
+                                       phase="RETIRED_UNKNOWN", terminal_seq=receipt.ack_seq if normal else receipt.connection_end_seq,
+                                       source="SHUTDOWN" if normal else "DISCONNECT")
                 if ready:
                     self._hold = False
-                    self._held_operation = self._pending_effect_release = None
+                    self._held_operation = self._pending_effect_release = self._terminal_operation = None
             self.restart_safe = process_safe is True and ready is True and not self._hold and not self._busy
         except (OSError, MoveHold, sqlite3.Error, ValueError) as error:
             self.restart_safe = False
@@ -2405,3 +2430,5 @@ class LiveBody(MineflayerObservationBody):
                        error_type=type(error).__name__, reason=str(error)[:200])
         if cancelled:
             raise asyncio.CancelledError
+        if close_error is not None and not self.restart_safe:
+            raise close_error

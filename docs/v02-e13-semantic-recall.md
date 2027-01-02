@@ -157,3 +157,37 @@ PYTHONPATH=src:. python -m pytest tests/test_v02_e13_semantic_recall.py tests/te
 OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 PYTHONPATH=src:. python \
   experiments/e13_semantic_recall_bench.py --model "$RELAY_E13_TEST_MODEL" --out e13-bench.json
 ```
+
+### Audience memory: accepted speech, and isolated DREAM review
+
+The ordinary scoped TALK L2 response records one important explicit viewer
+self-report before composing the natural utterance. The bound viewer's
+accepted source, exact quoted value, actor, route and time remain the
+authority: a self-report is HEARD/UNVERIFIED, never Self identity or observed
+world knowledge. The minimum TALK shape still permits this claim and its
+highest-priority fitting viewer report. No extra recognition call is added.
+
+Existing physical REST/SLEEP DREAM openings may instead review one previously
+accepted relationship-authorized viewer input. This is an **isolated** private
+review: no other viewer/experience/Understanding sources or Understanding
+updates, no speech, no new permission. A missing self-report extraction can be
+recovered only against the original quote; a previously accepted claim is
+immutable. Up to three short search cues are bound to the claim's digest and
+stored in the existing `memory_recall_cues`; cues cannot themselves supply facts.
+The review marker and any generated claim/cues participate in the existing
+generation-based DREAM recovery. Physical reviews and viewer reviews alternate
+when both are pending. Original speech is not modified.
+
+TALK searches only the authorized current viewer's actor and route, preserves
+verified-account boundaries, and prefers the newest original accepted report
+per attribute (not time of DREAM). Specific direct terms dominate cue fallback;
+frequent words shared by many attributes are weaker than specific cue matches.
+Cues and raw history do not enter the normal TALK viewer-fact projection.
+Anonymous/unverified aliases cannot acquire verified-account memories through
+DREAM. A World switch must retain the same authorized identity binding to
+retrieve such records.
+
+The changed ordinary TALK and private viewer DREAM schemas add calibration
+probes 19 and 20 after the existing 18; profile signature
+`llama-profile-v24-viewer-dream-cues`. They verify actual extraction and
+nonempty viewer cues rather than accepting any well-formed JSON.

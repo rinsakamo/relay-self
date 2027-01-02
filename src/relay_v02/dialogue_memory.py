@@ -1,6 +1,8 @@
 """Typed, attributed viewer self-reports; never observations of factual truth."""
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from re import finditer
 
 from .chat import Speech, valid_text
@@ -147,3 +149,32 @@ def project_dialogue_fact(rows, at, *, route, speaker):
                             canonical_dialogue_time(first["accepted_at"]))
     except (ValueError, IndexError, KeyError, TypeError, OverflowError):
         return None
+
+
+@dataclass(frozen=True)
+class DreamDialogue:
+    """One accepted viewer source, with opaque identity kept out of DREAM wire."""
+    record_id: str
+    review_session: str
+    digest: str
+    text: str
+    claim: DialogueClaim | None = None
+
+    def __post_init__(self):
+        if (not self.record_id or not self.review_session or len(self.digest) != 64
+                or not valid_text(self.text) or self.claim is not None and
+                (type(self.claim) is not DialogueClaim or not reported_sentence(self.text, self.claim.quote))):
+            raise ValueError("invalid DREAM dialogue source")
+
+    def view(self):
+        result = dict(subject="ONE_VIEWER", source="ACCEPTED_VIEWER_SPEECH",
+                      epistemic_status="HEARD", words=self.text)
+        if self.claim is not None:
+            result["existing_report"] = dict(attribute=self.claim.attribute, value=self.claim.value,
+                                             quote=self.claim.quote, interpretation="UNVERIFIED")
+        return result
+
+
+def dialogue_digest(payload):
+    return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":")).encode()).hexdigest()

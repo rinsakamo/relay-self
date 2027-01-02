@@ -13,6 +13,8 @@ from .calibration import (
     move_intent_calibration_inputs,
     question_calibration_inputs,
     talk_calibration_input,
+    viewer_claim_calibration_input,
+    viewer_dream_calibration_input,
 )
 from .llama_backend import BUILD, CONTEXT, SWA_FIXED_BUILD, validate_engine
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
@@ -95,6 +97,22 @@ async def measure_llama_profile(backend, configuration):
         raise ValueError("invalid calibration DREAM cue result")
     record("THINK", dream.prompt, usage)
 
+    # The original 18 probes remain in order. Qualify the new existing-L2
+    # self-report and viewer-only DREAM wires without an extra runtime call.
+    viewer = viewer_claim_calibration_input()
+    raw, usage = await _sample(backend.begin_reply(viewer, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_reply(viewer, raw)
+    if (parsed is None or parsed.dialogue_claim_status != "PROPOSED"
+            or parsed.dialogue_claim.value != "ミナ" or parsed.shared_utterance is None):
+        raise ValueError("invalid calibration viewer claim result")
+    record("THINK", viewer.prompt, usage)
+    viewer_dream = viewer_dream_calibration_input()
+    raw, usage = await _sample(backend.begin_dream(viewer_dream, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_dream(viewer_dream, raw)
+    if parsed is None or not parsed.dialogue_cues:
+        raise ValueError("invalid calibration viewer DREAM cue result")
+    record("THINK", viewer_dream.prompt, usage)
+
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
     # Only report labels actually boundary-checked by these probes. Each later
@@ -136,7 +154,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v23-dream-cues:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v24-viewer-dream-cues:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     if engine_build == SWA_FIXED_BUILD:

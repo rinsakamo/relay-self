@@ -11,6 +11,7 @@ from relay_v02.calibration import (
     move_intent_calibration_inputs,
     question_calibration_inputs,
     talk_calibration_input,
+    viewer_claim_calibration_input,
 )
 from relay_v02.llama_backend import BUILD, SWA_FIXED_BUILD, LlamaBackend
 from relay_v02.llama_profile import llama_profile_preparation, measure_llama_profile
@@ -60,7 +61,7 @@ async def wires(build, cache):
         samples = await measure_llama_profile(f, cfg)
     finally:
         await f.close()
-    assert len(samples.samples) == len(f.wires) == 18
+    assert len(samples.samples) == len(f.wires) == 20
     return f.wires
 
 
@@ -69,8 +70,8 @@ def test_exact_full_calibration_semantics_and_cache_arms():
         return (await wires(BUILD, False), await wires(SWA_FIXED_BUILD, False),
                 await wires(SWA_FIXED_BUILD, True))
     legacy, off, on = asyncio.run(compare())
-    assert json.loads(legacy[-1]["messages"][1]["content"]) == json.loads(dream_cue_calibration_input().prompt)
-    assert "recall_cues" in legacy[-1]["response_format"]["schema"]["properties"]["result"]["properties"]
+    assert json.loads(legacy[17]["messages"][1]["content"]) == json.loads(dream_cue_calibration_input().prompt)
+    assert "recall_cues" in legacy[17]["response_format"]["schema"]["properties"]["result"]["properties"]
     for old, a, b in zip(legacy, off, on, strict=True):
         assert dict(a, cache_prompt=True) == b
         context, instruction = unpack(a)
@@ -79,7 +80,8 @@ def test_exact_full_calibration_semantics_and_cache_arms():
             soul, _ = shared_talk_soul(old["messages"][0]["content"])
             assert a["messages"][0]["content"] == common_talk_system(old["messages"][0]["content"])
             assert a["messages"][1]["content"] == old["messages"][1]["content"]
-            assert context == dict(original, soul=soul) == json.loads(talk_calibration_input().prompt)
+            expected = viewer_claim_calibration_input() if original["speech"]["quote"] == "わたしの名前はミナだよ。" else talk_calibration_input()
+            assert context == dict(original, soul=soul) == json.loads(expected.prompt)
         else:
             assert context == original and instruction == old["messages"][0]["content"]
         assert "soul" not in json.loads(a["messages"][1]["content"])

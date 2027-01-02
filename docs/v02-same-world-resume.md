@@ -141,6 +141,21 @@ replay owns recovery.
   unresolved row can be archived UNKNOWN; the before sequence must
   precede the shutdown ACK. A pending writer, unconfirmed shutdown,
   foreign row or failed durable readback remains HOLD.
+- An unexpected disconnect (including an active old writer being severed
+  at death) has a different terminal certificate. The actual accepted
+  connection_end from the same started Native stream, closed input,
+  joined owned OS process with its actual exit status, and output EOF
+  with no trailing message are required. It is not a normal STOP ACK.
+  A transport fault revokes all in-session release authority, while
+  retaining the last admitted exact operation scope solely for matching
+  a final durable UNKNOWN retirement after the old producer really ends.
+  The old request, runtime, native session, actor and before sequence
+  are matched identically to the normal path. Exit code or a diagnostic
+  string alone never clears an unresolved row. This also distinguishes
+  witness/body/world/transport binding failures without relaxing the
+  live effect proof. The disconnected session may stop abnormally; a
+  positive restart-safe ledger permits an explicit fresh attachment,
+  but does not resurrect a dead actor or certify an effect outcome.
 - The archived original row is retained; its request ID cannot be
   issued again. Outcome uncertainty never becomes a verified experience
   or successful physical effect. The current DEV start policy still

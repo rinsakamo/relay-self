@@ -13,7 +13,11 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import Protocol
 
-from adapters.mineflayer.process_session import MineflayerProcessSession, NativeShutdownReceipt
+from adapters.mineflayer.process_session import (
+    MineflayerProcessSession,
+    NativeDisconnectReceipt,
+    NativeShutdownReceipt,
+)
 from adapters.mineflayer.python_protocol import (
     MineflayerAttackCue,
     MineflayerEffectResult,
@@ -421,20 +425,32 @@ class MoveJournal:
         Never infer an outcome from a shutdown, and never clear a foreign
         or unbound reservation. This method is not an offline log importer.
         """
+        if type(receipt) is not NativeShutdownReceipt:
+            raise MoveHold("unmatched native shutdown authority")
+        return self._retire_native_owner(ref, native_session, old_actor, receipt, receipt.ack_seq, "shutdown")
+
+    def retire_native_disconnect(self, ref, native_session, old_actor, receipt):
+        """Retire a disconnected, fully reaped Native session as UNKNOWN."""
+        if type(receipt) is not NativeDisconnectReceipt:
+            raise MoveHold("unmatched native disconnect authority")
+        return self._retire_native_owner(ref, native_session, old_actor, receipt,
+                                         receipt.connection_end_seq, "disconnect")
+
+    def _retire_native_owner(self, ref, native_session, old_actor, receipt, terminal_seq, source):
         from .python_protocol import MineflayerActor
 
         if (type(ref) is not Ref or ref.self_id != self.self_id
-                or type(old_actor) is not MineflayerActor
-                or type(receipt) is not NativeShutdownReceipt or receipt.session_id != native_session):
-            raise MoveHold("unmatched native shutdown authority")
+                or type(old_actor) is not MineflayerActor or receipt.session_id != native_session):
+            raise MoveHold("unmatched native owner authority")
+        reason = "NATIVE_SESSION_RETIRED" if source == "shutdown" else "NATIVE_DISCONNECTED_RETIRED"
         with self._db() as db, db:
             db.execute("BEGIN IMMEDIATE")
-            owned = self._owned_unresolved(db, ref.session_id, native_session, old_actor, receipt.ack_seq, ref)
+            owned = self._owned_unresolved(db, ref.session_id, native_session, old_actor, terminal_seq, ref)
             if owned is None:
                 return False
             table, row, before_seq = owned
-            expected = self._archive(db, table, row, "NATIVE_SESSION_RETIRED", dict(
-                actor=asdict(old_actor), before_seq=before_seq, shutdown=asdict(receipt),
+            expected = self._archive(db, table, row, reason, dict(
+                actor=asdict(old_actor), before_seq=before_seq, **{source: asdict(receipt)},
             ))
         if not self._retired_readback(expected) or not self.ready():
             raise MoveHold("native session retirement not durable")

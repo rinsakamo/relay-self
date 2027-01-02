@@ -18,7 +18,7 @@ from .chat import (
     recent_note,
     valid_text,
 )
-from .dialogue_memory import DialogueClaim, DialogueFact
+from .dialogue_memory import DialogueClaim, DialogueFact, DreamDialogue, reported_sentence
 from .failure_review import FailureEvidence
 from .goal_conditions import CONDITION_TYPES, TalkDeliveryCondition, valid_condition_scope
 from .imagine import IMAGINE_MAX_HYPOTHESES, IdleLandmark
@@ -573,8 +573,13 @@ class DreamInput:
     presented_ids: frozenset[str]
     prompt: str
     experience_refs: tuple[tuple[str, "DreamExperience"], ...] = ()
+    dialogue_ref: DreamDialogue | None = None
 
     def __post_init__(self):
+        if self.dialogue_ref is not None and (type(self.dialogue_ref) is not DreamDialogue
+                or self.dialogue_ref.review_session != self.ref.session_id
+                or self.presented_ids or self.experience_refs):
+            raise ValueError("invalid isolated DREAM dialogue source")
         refs = self.experience_refs
         if type(refs) is not tuple or len(refs) > len(DREAM_EXPERIENCE_ALIASES):
             raise ValueError("invalid bound DREAM experience references")
@@ -597,6 +602,8 @@ class DreamResult:
     changes: tuple[UnderstandingDelta, ...]
     evaluated_experience_refs: tuple[str, ...] = ()
     recall_cues: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    dialogue_claim: DialogueClaim | None = None
+    dialogue_cues: tuple[str, ...] = ()
 
 
 def _object(pairs):
@@ -1048,6 +1055,25 @@ def parse_dream(source, raw):
         if not isinstance(doc, dict) or set(doc) != {"result"}:
             return None
         main = doc["result"]
+        if source.dialogue_ref is not None:
+            from .semantic_recall import validate_cues
+
+            if (type(main) is not dict or set(main) != {"ref", "claim", "cues"}
+                    or main["ref"] != "dialogue:1" or type(main["cues"]) is not list):
+                return None
+            raw_claim = main["claim"]
+            claim = None
+            if raw_claim is not None:
+                if source.dialogue_ref.claim is not None or type(raw_claim) is not dict or set(raw_claim) != {"attribute", "value", "quote"}:
+                    return None
+                claim = DialogueClaim(**raw_claim)
+                if not reported_sentence(source.dialogue_ref.text, claim.quote):
+                    return None
+            cues = tuple(main["cues"])
+            if cues and (source.dialogue_ref.claim is None and claim is None
+                         or not validate_cues((("dialogue:1", cues),), {"dialogue:1"})):
+                return None
+            return DreamResult(source, (), (), dialogue_claim=claim, dialogue_cues=cues)
         experience = dict(source.experience_refs)
         fields = {"evaluated_ids", "changes"}
         if experience:

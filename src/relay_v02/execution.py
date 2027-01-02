@@ -2368,6 +2368,20 @@ class Execution:
             return Result(ref, "UNKNOWN", "UNMATCHED_THINK")
         state = self.cognition.context.state
         store = state.understanding
+        if source.dialogue_ref is not None:
+            # Isolated private dialog review never updates globally shared
+            # Understanding or treats viewer reports as own experiences.
+            if (reply.evaluated_ids or reply.changes or reply.evaluated_experience_refs or reply.recall_cues
+                    or not cap.memory.review_dream_dialogue(
+                        source.dialogue_ref, p.session_id, state.dream_review_generation,
+                        claim=reply.dialogue_claim, cues=reply.dialogue_cues)):
+                return Result(ref, "FAILED", "DREAM_REJECTED")
+            run.detail["dream_reviewed_dialogue"] = True
+            run.detail["dream_dialogue_claim"] = reply.dialogue_claim is not None
+            run.detail["dream_dialogue_cue_count"] = len(reply.dialogue_cues)
+            return Result(ref, "SUCCESS", "DREAM_REVIEWED")
+        if reply.dialogue_claim is not None or reply.dialogue_cues:
+            return Result(ref, "FAILED", "DREAM_REJECTED")
         experience_refs = dict(source.experience_refs)
         evaluated = reply.evaluated_experience_refs
         if (type(evaluated) is not tuple or not all(type(alias) is str for alias in evaluated)
