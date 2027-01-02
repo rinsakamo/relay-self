@@ -199,7 +199,7 @@ claim/source/cue rejection, a valid no-op and a nonempty cue result. Actual
 retrieval improvement requires separately observing nonempty accepted cues and
 answering the same questions before/after ordinary DREAM.
 
-### Scoped viewer-memory evidence use (v27)
+### Scoped viewer-memory evidence use (v28)
 
 A stored viewer report is not a Self experience and is not a proof of current
 fact. TALK presents same-viewer report projections with request-local
@@ -229,12 +229,12 @@ sources had an opportunity, the original is eligible again. Cancellation,
 pre-dispatch rejection, and timeouts do not create a false attempted-review
 marker. There is no fixed wait timer or extra LLM call.
 
-Profile v27 measures 22 boot probes. #1–18 and #20 retain the earlier
-payloads; #19 uses the exact source-span contract, #21 exercises a
-grounded viewer recall, #22 exercises an omitted claim's DREAM recovery.
-
-The v27 structural profile accepts a valid explicit viewer uncertainty/WAIT
-or a valid no-op DREAM as a measured call, but logs its semantic qualification
-as UNQUALIFIED. Invalid source bindings/claims still fail the profile. An
-actual recall/recovery positive is evaluated separately; success of boot
-measurements cannot establish conversation quality.
+Profile v28 measures exactly 20 mandatory boot probes. All first 20
+wire payloads are unchanged from v27. Viewer recall and missing-report
+DREAM recovery (#21/#22) are explicitly executed as a separate synthetic
+semantic study, never accessed by the runtime profile preparation path.
+Its raw synthetic replies, parse/authority outcomes, and literal evidence
+reference status are independent study evidence. A failed or unqualified
+answer is not a positive result; it does not prevent an unrelated Minecraft
+startup when the mandatory profile and backend terminal/idle safety are
+established. No study reply can populate Self, Memory, or its profile.

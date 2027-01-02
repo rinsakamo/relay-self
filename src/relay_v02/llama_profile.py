@@ -122,44 +122,46 @@ async def measure_llama_profile(backend, configuration):
         logging.getLogger(__name__).info("Viewer DREAM calibration cue output: %s", diagnostic)
     record("THINK", viewer_dream.prompt, usage)
 
-    # Exercise the two new positive authority paths. The ordinary L2
-    # call remains unchanged in count; these are boot profile probes only.
-    viewer_recall = viewer_claim_calibration_input(recall=True)
-    raw, usage = await _sample(backend.begin_reply(viewer_recall, max_tokens=THINK_DEV_TOKENS))
-    parsed = parse_reply(viewer_recall, raw)
-    if parsed is None or parsed.dialogue_claim_status == "REJECTED":
-        raise ValueError("invalid calibration viewer recall result")
-    utterance = parsed.shared_utterance
-    if utterance is not None and utterance.viewer_refs == ("viewer:1",):
-        recall_quality = "SOURCE_REFERENCED"
-    elif (parsed.talk_next == "WAIT" or
-          utterance is not None and utterance.talk_kind == "UNKNOWN_VIEWER"):
-        recall_quality = "UNQUALIFIED"
-    else:
-        # The fixture asks about one viewer's previously reported name.
-        # Unbound prose is not a valid alternative to evidence or uncertainty.
-        raise ValueError("invalid calibration viewer recall result")
-    logging.getLogger(__name__).warning("Viewer recall calibration: %s", recall_quality,
-        extra={"viewer_calibration": {"probe": 21, "quality": recall_quality}})
-    record("THINK", viewer_recall.prompt, usage)
-
-    recovery = viewer_dream_calibration_input(recover=True)
-    raw, usage = await _sample(backend.begin_dream(recovery, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
-    parsed, diagnostic = inspect_dialogue_dream(recovery, raw)
-    if parsed is None:
-        raise ValueError(f"invalid calibration viewer DREAM recovery result: {diagnostic}")
-    recovery_quality = ("SOURCE_REFERENCED" if parsed.dialogue_claim is not None
-                        and parsed.dialogue_claim.value == "ボルダリング" else "UNQUALIFIED")
-    logging.getLogger(__name__).warning("Viewer DREAM recovery calibration: %s", recovery_quality,
-        extra={"viewer_calibration": {"probe": 22, "quality": recovery_quality, **diagnostic}})
-    record("THINK", recovery.prompt, usage)
-
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
     # Only report labels actually boundary-checked by these probes. Each later
     # SELECT independently validates its own complete label set at dispatch.
     identifiers = tuple(dict.fromkeys(label for _, ids in selections for label in ids))
     return Measurements(observed_span, identifiers, tuple(samples), question_span)
+
+
+async def probe_viewer_semantics(backend, observe):
+    """Explicit synthetic study, not a boot/profile validity dependency.
+
+    The caller owns connection/terminal proof and stores any synthetic raw
+    output independently of Self, Memory, and performance measurements.
+    A malformed or unqualified model response is an observed study failure,
+    not a qualified answer or permission to use the result in production.
+    """
+    viewer = viewer_claim_calibration_input(recall=True)
+    raw, _ = await _sample(backend.begin_reply(viewer, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_reply(viewer, raw)
+    utterance = parsed.shared_utterance if parsed else None
+    claim_status = parsed.dialogue_claim_status if parsed else None
+    valid = bool(parsed and claim_status != "REJECTED"
+                 and (utterance is not None or parsed.talk_next == "WAIT"))
+    bound = bool(valid and utterance and utterance.viewer_refs == ("viewer:1",))
+    observe(dict(probe=21, raw_synthetic_output=raw, parsed=parsed is not None,
+                 valid=valid, claim_status=claim_status,
+                 talk_kind=utterance.talk_kind if utterance else None,
+                 viewer_ref_count=len(utterance.viewer_refs) if utterance else 0,
+                 expected_value_present=bool(utterance and "ミナ" in utterance.text),
+                 quality="SOURCE_REFERENCED" if bound else "UNQUALIFIED" if valid else "INVALID"))
+
+    recovery = viewer_dream_calibration_input(recover=True)
+    raw, _ = await _sample(backend.begin_dream(recovery, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
+    parsed, diagnostic = inspect_dialogue_dream(recovery, raw)
+    bound = bool(parsed and parsed.dialogue_claim is not None
+                 and parsed.dialogue_claim.value == "ボルダリング")
+    observe(dict(probe=22, raw_synthetic_output=raw, parsed=parsed is not None,
+                 valid=parsed is not None, expected_value_present=bound,
+                 quality="SOURCE_REFERENCED" if bound else "UNQUALIFIED" if parsed else "INVALID",
+                 **diagnostic))
 
 
 def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine_build=BUILD, cache_prompt=False):
@@ -195,7 +197,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v27-viewer-spans-structural:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v28-viewer-spans-20-required:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     if engine_build == SWA_FIXED_BUILD:

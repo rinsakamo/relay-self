@@ -14,7 +14,11 @@ from relay_v02.calibration import (
     viewer_claim_calibration_input,
 )
 from relay_v02.llama_backend import BUILD, SWA_FIXED_BUILD, LlamaBackend
-from relay_v02.llama_profile import llama_profile_preparation, measure_llama_profile
+from relay_v02.llama_profile import (
+    llama_profile_preparation,
+    measure_llama_profile,
+    probe_viewer_semantics,
+)
 from relay_v02.llama_prompt import COMMON_PREFIX, fixed_prefix_wire
 from relay_v02.llama_talk_prompt import common_talk_system, shared_talk_soul
 from test_v02_b1_llama_profile import RIG, FakeLlama
@@ -59,9 +63,13 @@ async def wires(build, cache):
     await f.connect()
     try:
         samples = await measure_llama_profile(f, cfg)
+        assert len(samples.samples) == len(f.wires) == 20
+        rows = []
+        await probe_viewer_semantics(f, rows.append)
+        assert [r["quality"] for r in rows] == ["SOURCE_REFERENCED", "SOURCE_REFERENCED"]
     finally:
         await f.close()
-    assert len(samples.samples) == len(f.wires) == 22
+    assert len(samples.samples) == 20 and len(f.wires) == 22
     return f.wires
 
 
