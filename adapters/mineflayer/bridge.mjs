@@ -134,6 +134,14 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
           snapshot.defense_used=defense.used({action_id:effectReleased.action_id})
       }
     }
+    // A delayed quiescent observation can settle old writer authority
+    // after the host's original read was inconclusive. Never attach a
+    // success/readback or a new-body proof to this passive certificate.
+    if (spawned && pulseReady && requestId===undefined &&
+        !['probe','spawn','death','respawn'].includes(kind)) {
+      const released=fence.effectProof(undefined,actor,true)
+      if(released)snapshot.effect_release=released
+    }
     if (spawned && pulseReady && kind==='spawn' && retiredBody) snapshot.retired_body=retiredBody
     let sight
     if (spawned && pulseReady && snapshot.health > 0 && !closing) {

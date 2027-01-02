@@ -101,6 +101,7 @@ _OBSERVATION_KINDS = frozenset(
         "respawn",
     }
 )
+PASSIVE_EFFECT_RELEASE_KINDS = _OBSERVATION_KINDS - {"probe", "spawn", "death", "respawn"}
 _EFFECTS = frozenset(
     {
         "set_control",
@@ -969,7 +970,9 @@ class MineflayerObservation(MineflayerMessage):
         effect_release = self.snapshot.effect_release
         if effect_release is not None:
             base, _, effect = effect_release.action_id.rpartition(":")
-            if (self.kind != "probe" or self.request_id != base + ":effect_release:" + effect
+            exact_probe = self.kind == "probe" and self.request_id == base + ":effect_release:" + effect
+            passive = self.kind in PASSIVE_EFFECT_RELEASE_KINDS and self.request_id is None
+            if (not (exact_probe or passive)
                     or self.snapshot.health <= 0 or not effect_release.actor.spawn_seq < self.seq < 2**53):
                 raise MineflayerAdapterProtocolError("effect release outside linked live probe")
         retired = self.snapshot.retired_body

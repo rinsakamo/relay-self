@@ -422,9 +422,16 @@ def test_clean_shutdown_sends_one_shutdown_and_waits(
             MineflayerLaunchConfig(),
             bridge_path=bridge,
         )
+        assert session.shutdown_receipt is None
         returncode = await session.shutdown()
 
         assert returncode == 0
+        receipt = session.shutdown_receipt
+        assert receipt is not None and receipt.session_id == "session-1"
+        assert (receipt.ack_seq, receipt.connection_end_seq) == (2, 3)
+        assert receipt.stdin_close_requested and receipt.stdout_eof
+        assert receipt.exit_code == 0 and not receipt.fallback_attempted
+        assert await session.shutdown() == 0 and session.shutdown_receipt is receipt
         assert [json.loads(value) for value in process.stdin.writes] == [
             {"type": "shutdown"}
         ]
@@ -432,4 +439,22 @@ def test_clean_shutdown_sends_one_shutdown_and_waits(
         assert process.wait_count == 1
         assert process.terminated is False
 
+    asyncio.run(scenario())
+
+def test_unconfirmed_shutdown_does_not_mint_terminal_receipt(monkeypatch, tmp_path: Path):
+    bridge = tmp_path / "bridge.mjs"
+    bridge.write_text("// fixture", encoding="utf-8")
+    process = FakeProcess([started_line()])
+
+    async def fake_create(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create)
+
+    async def scenario():
+        from adapters.mineflayer.process_session import MineflayerProcessError
+        session = await MineflayerProcessSession.launch(MineflayerLaunchConfig(), bridge_path=bridge)
+        with pytest.raises(MineflayerProcessError):
+            await session.shutdown()
+        assert session.shutdown_receipt is None
     asyncio.run(scenario())

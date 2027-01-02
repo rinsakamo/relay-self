@@ -1919,7 +1919,11 @@ class Execution:
                 family = (CREATE_OPERATIONS if skill.operation in CREATE_OPERATIONS else
                           EQUIPMENT_OPERATIONS if skill.operation in EQUIPMENT_OPERATIONS else MENU_OPERATIONS)
                 for operation in family:
-                    self._watch_busy(operation, result.issued_sequence, observed_release=False)
+                    # A later accepted Body frame may carry a verified old
+                    # writer retirement. confirmed_available is still
+                    # false throughout HOLD; a mere healthy frame cannot
+                    # release this suppression or replay the original run.
+                    self._watch_busy(operation, result.issued_sequence)
         except asyncio.CancelledError:
             if run.action_started:
                 reason = "AUTOMATIC_CHILD_UNCONFIRMED" if candidate.hunt_subject is not None else "CANCELLED_AFTER_DISPATCH"

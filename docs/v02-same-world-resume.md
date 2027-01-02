@@ -117,3 +117,35 @@ active owners, incomplete prefixes, wrong generation/identity, unresolved
 physical operations, missing player/world data, linked files and existing
 destination. This is not a real Paper/NBT physics confirmation; that is
 the next explicitly armed Native trial.
+
+## 4. Old physical writer retirement and restart eligibility
+
+A reserved physical operation whose outcome cannot be established may
+latch the existing physical HOLD without proving that the game changed.
+The old RUN stays UNKNOWN. No LLM, fixed wait, new physical request, or
+replay owns recovery.
+
+- The pinned Native provider's awaited writer-terminal marker and exact
+  body/transport/quiescence fence can now appear in a later ordinary
+  accepted Body observation, in addition to the prior correlated release
+  probe. A single failed writer's exact before/ref/send prefix is retained
+  only while that writer is held. On matching release, the existing
+  journal UNKNOWN archive is durably read back; the same fresh Body frame
+  can reopen the normal capability/BUSY availability edge. Merely seeing
+  a healthy Body or a stale/foreign terminal cannot release HOLD.
+- When an explicitly stopped session has no continuing writer, the
+  ProcessSession clean terminal receipt requires actual shutdown ACK,
+  stdin close, subsequent matching connection-end, EOF and successful
+  process exit, without fallback. The old LiveBody's exact runtime,
+  native session, held run and reservation are matched before one
+  unresolved row can be archived UNKNOWN; the before sequence must
+  precede the shutdown ACK. A pending writer, unconfirmed shutdown,
+  foreign row or failed durable readback remains HOLD.
+- The archived original row is retained; its request ID cannot be
+  issued again. Outcome uncertainty never becomes a verified experience
+  or successful physical effect. The current DEV start policy still
+  requires explicit new start; no automatic reconnect/retry policy is
+  introduced. Future qualified clean-stop saves can use the existing
+  resume helper unchanged. A historical HOLD save without the new
+  in-process terminal receipt is not automatically imported from a
+  diagnostic log or silently repaired.

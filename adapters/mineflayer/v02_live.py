@@ -53,7 +53,7 @@ from relay_v02.walk import (
 )
 
 from .danger_profile import mob_danger
-from .process_session import MineflayerProcessError
+from .process_session import MineflayerProcessError, NativeShutdownReceipt
 from .python_protocol import OBSERVED_STEPS, MineflayerObservation
 from .v02_agro import agro_binding, qualified_view
 from .v02_chat import PublicChat
@@ -607,6 +607,7 @@ class LiveBody(MineflayerObservationBody):
         # persistence faults. Only the former may be retired with exact old
         # body authority evidence; merely seeing a healthy spawn is not proof.
         self._held_operation = self._last_body_actor = self._death = None
+        self._pending_effect_release = None
         self._retirement = None
         self._action_stopping = None
         self._pickup_attempts = deque(maxlen=16)
@@ -822,6 +823,7 @@ class LiveBody(MineflayerObservationBody):
                 self._retirement = row
             self._death = None
         await self._recover_retired_body()
+        await self._recover_retired_effect(row)
         followup = self._next_step
         if followup is not None and row.kind == "probe" and row.request_id == followup.key:
             # accept() resolves the read to its owner. Let the completed body
@@ -1215,11 +1217,52 @@ class LiveBody(MineflayerObservationBody):
             return
         if archived is True:
             self._hold = False
-            self._held_operation = None
+            self._held_operation = self._pending_effect_release = None
             trace.emit("world.body_retirement", ref=ref, phase="RETIRED_UNKNOWN",
                        seq=fresh.seq, old_spawn=old.spawn_seq, death=proof.death_seq)
         if cancelled:
             raise asyncio.CancelledError
+
+    async def _recover_retired_effect(self, row):
+        """Accept only a newly observed, exact terminal writer certificate.
+
+        Ordinary observations do not retry an effect, nor imply it succeeded.
+        The sole reader can archive the one held operation after its former
+        coroutine and matching transport reply have been joined. The same
+        accepted frame then advertises fresh ordinary availability.
+        """
+        pending, held = self._pending_effect_release, self._held_operation
+        channel = self.channel
+        if (not self._hold or self._busy or pending is None or held is None
+                or self._stopping_effects() or not channel.live
+                or channel.latest is not row or channel.epoch != pending.epoch
+                or channel._waiting is not None or channel._unaccepted is not None
+                or channel._late_effect is not None
+                or held != (pending.ref, pending.before.session_id, pending.before.snapshot.actor)
+                or self._identity != (pending.ref.self_id, pending.ref.session_id)
+                or (channel.session, channel.actor) != held[1:]
+                or not pending.matches(row)):
+            return
+        try:
+            retired, cancelled = await _fenced_io(joined_io, pending.retire, self.journal, row)
+        except (OSError, MoveHold, sqlite3.Error, ValueError) as error:
+            # Do not retry an uncertain persistence transaction on every
+            # subsequent frame carrying the same writer certificate.
+            self._pending_effect_release = None
+            trace.emit("world.effect_retirement", ref=pending.ref, phase="HOLD",
+                       operation=pending.operation, seq=row.seq, error_type=type(error).__name__,
+                       reason=str(error)[:200])
+            return
+        if retired is True:
+            self._hold = False
+            self._held_operation = self._pending_effect_release = None
+            trace.emit("world.effect_retirement", ref=pending.ref, phase="RETIRED_UNKNOWN",
+                       operation=pending.operation, seq=row.seq, observation_kind=row.kind)
+        if cancelled:
+            raise asyncio.CancelledError
+
+    def _remember_effect_release(self, pending):
+        self._pending_effect_release = pending
 
     def _hold_owned(self, scope):
         # A separate reader/transport fault already latched HOLD; its cause
@@ -1596,6 +1639,7 @@ class LiveBody(MineflayerObservationBody):
                 self._trace_move_denial(ref, target, self.channel.latest, "ELIGIBILITY")
             return self._unissued_refusal(operation, target, ref)
         self._busy = True
+        self._pending_effect_release = None
         if operation == "MOVE":
             self._move_interrupt_owner = (ref, self.channel, self.channel.epoch,
                                           self.channel.actor, asyncio.Event())
@@ -1657,6 +1701,7 @@ class LiveBody(MineflayerObservationBody):
                 target,
                 valid,
                 stopping=self._stopping_effects, emergency=emergency,
+                release_witness=self._remember_effect_release,
             )
             if operation == "ATTACK" and isinstance(result, ObservedReceipt) and (
                 result.outcome, result.reason
@@ -1738,6 +1783,8 @@ class LiveBody(MineflayerObservationBody):
         finally:
             self._move_interrupt_owner = None
             self._busy = False
+            if not self._hold or self._held_operation is None:
+                self._pending_effect_release = None
             self._terrain_owner = self._terrain_before = None
             followup, self._next_step = self._next_step, None
             if followup is not None:
@@ -2313,8 +2360,48 @@ class LiveBody(MineflayerObservationBody):
     async def close(self):
         if self._action_stopping is not None:
             self._action_stopping = lambda: True  # A retired attachment never reopens admission.
-        if self.channel is not None:
-            self.channel.invalidate()
+        owner, channel = self._session, self.channel
+        if channel is not None:
+            channel.invalidate()
         await super().close()
-        if self._hold or self._busy:
+
+        if self.journal is None:
+            if self._hold or self._busy:
+                self.restart_safe = False
+            return
+        # Latch before any awaited journal read/write. A cancelled close
+        # cannot accidentally expose the read-only adapter's process-only flag.
+        process_safe, self.restart_safe = self.restart_safe, False
+        receipt = getattr(owner, "shutdown_receipt", None)
+        cancelled = False
+        try:
+            ready = await joined_io(self.journal.ready)
+            if (self._hold and not self._busy and channel is not None
+                    and type(receipt) is NativeShutdownReceipt
+                    and receipt.session_id == channel.session
+                    and owner is channel.child and owner.process_returncode == 0
+                    and self._identity is not None and self._identity[0] == self.journal.self_id):
+                # Only the actual old process owner's clean receipt authorizes
+                # retirement after close. A missing effect readback is still
+                # UNKNOWN; no new Body or operation is admitted here.
+                held = self._held_operation
+                if not ready and held is not None:
+                    ref, native, actor = held
+                    if (ref.self_id, ref.session_id) == self._identity and native == receipt.session_id:
+                        archived, cancelled = await _fenced_io(
+                            joined_io, self.journal.retire_native_shutdown, ref, native, actor, receipt,
+                        )
+                        if archived is True:
+                            ready = True  # Durable archive + ready readback inside the writer.
+                            trace.emit("world.native_session_retirement", ref=ref,
+                                       phase="RETIRED_UNKNOWN", ack_seq=receipt.ack_seq)
+                if ready:
+                    self._hold = False
+                    self._held_operation = self._pending_effect_release = None
+            self.restart_safe = process_safe is True and ready is True and not self._hold and not self._busy
+        except (OSError, MoveHold, sqlite3.Error, ValueError) as error:
             self.restart_safe = False
+            trace.emit("world.native_session_retirement", phase="HOLD",
+                       error_type=type(error).__name__, reason=str(error)[:200])
+        if cancelled:
+            raise asyncio.CancelledError

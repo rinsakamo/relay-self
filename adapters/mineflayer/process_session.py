@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 from adapters.mineflayer.python_protocol import (
@@ -58,6 +59,31 @@ class MineflayerProcessIOError(MineflayerProcessError):
     """Raised when JSONL input cannot be delivered to the child process."""
 
 
+@dataclass(frozen=True, slots=True)
+class NativeShutdownReceipt:
+    """Exact joined owner terminal, independent of any individual effect.
+
+    This is produced by the in-process shutdown exchange, not parsed from a
+    log, guessed from a process exit, or a claim that a block changed.
+    """
+    session_id: str
+    ack_seq: int
+    connection_end_seq: int
+    stdin_close_requested: bool
+    stdout_eof: bool
+    exit_code: int
+    fallback_attempted: bool
+
+    def __post_init__(self):
+        if (type(self.session_id) is not str or not self.session_id
+                or type(self.ack_seq) is not int or type(self.connection_end_seq) is not int
+                or not 0 < self.ack_seq < self.connection_end_seq < 2**53
+                or self.stdin_close_requested is not True or self.stdout_eof is not True
+                or type(self.exit_code) is not int or self.exit_code != 0
+                or self.fallback_attempted is not False):
+            raise ValueError("unconfirmed native shutdown owner")
+
+
 class MineflayerProcessSession:
     """Own one Node/Mineflayer bridge process without adding Self semantics."""
 
@@ -70,6 +96,7 @@ class MineflayerProcessSession:
         self._decoder = MineflayerStreamDecoder()
         self._started: MineflayerAdapterStarted | None = None
         self._receiving = self._closing = self._closed_cleanly = False
+        self._shutdown_receipt: NativeShutdownReceipt | None = None
         self._body_command = ContextVar("mineflayer_body_command", default=None)
 
     @classmethod
@@ -320,6 +347,10 @@ class MineflayerProcessSession:
             retreat_direction=retreat_direction,
         ))
 
+    @property
+    def shutdown_receipt(self) -> NativeShutdownReceipt | None:
+        return self._shutdown_receipt
+
     async def shutdown(self, *, timeout_s: float = 5.0) -> int:
         """Use the sole reader for a terminal request after normal reads have joined."""
 
@@ -372,6 +403,10 @@ class MineflayerProcessSession:
                     raise MineflayerProcessEnded("Mineflayer did not exit cleanly after shutdown")
                 if evidence["connection_end_seq"] is None:
                     raise MineflayerProcessEnded("Mineflayer connection end unconfirmed")
+                self._shutdown_receipt = NativeShutdownReceipt(
+                    evidence["session_id"], evidence["ack_seq"], evidence["connection_end_seq"],
+                    evidence["stdin_close_requested"], evidence["stdout_eof"], code, evidence["fallback_attempted"],
+                )
                 self._closed_cleanly = True
                 evidence.update(status="CLEAN", stage="complete")
                 return code

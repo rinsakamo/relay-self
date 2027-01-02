@@ -121,9 +121,13 @@ export function bodyFence(bot,pulse,scope) {
       effectRelease={live,id:command.action_id,request:base+':effect_release:'+command.effect,check}
       return true
     },
-    effectProof(request,actor) {
+    effectProof(request,actor,passive=false) {
+      // A later ordinary Body observation may carry the same old terminal
+      // only while its joined writer and exact actor/transport remain proven.
+      // This is not an action-result observation or another dispatch.
       if(!effectRelease || active!==0 || effectRelease.live!==live || !matches(actor) ||
-         request!==effectRelease.request || !controlsReleased(bot,pulse))return null
+         (passive ? request!==undefined : request!==effectRelease.request) ||
+         !controlsReleased(bot,pulse))return null
       try {
         if(effectRelease.check()!==true)return null
         return {action_id:effectRelease.id,actor:actorKey(actor)}
