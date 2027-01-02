@@ -427,8 +427,9 @@ async def start(
                                   world_disclosure=getattr(world, "world_disclosure", None))
                 context.prepare_understanding()
                 # Local optional CPU model, no runtime network/download.
-                # Only immutable, explicitly granted projections are prepared,
-                # before ordinary decisions. Missing model leaves lexical recall.
+                # Only immutable, explicitly granted projections are prepared.
+                # The existing Memory writer incrementally prepares new sources;
+                # a missing model leaves immediate lexical recall.
                 if disclosure is not None and getattr(channel,"talk_enabled",False) is True:
                     model_dir = semantic_recall_model_dir or os.environ.get("RELAY_BEKKO_MODEL_DIR")
                     if model_dir:

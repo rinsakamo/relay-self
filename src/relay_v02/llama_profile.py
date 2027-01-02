@@ -9,13 +9,14 @@ from pathlib import Path
 from .budget import STRUCTURED_QUESTION_SECONDS, STRUCTURED_QUESTION_TOKENS, THINK_DEV_TOKENS
 from .calibration import (
     calibration_inputs,
+    dream_cue_calibration_input,
     move_intent_calibration_inputs,
     question_calibration_inputs,
     talk_calibration_input,
 )
 from .llama_backend import BUILD, CONTEXT, SWA_FIXED_BUILD, validate_engine
 from .profile import Measurements, ProfileConfiguration, ProfilePreparation, ProfileStore, Sample
-from .think import parse_question, parse_reply
+from .think import parse_dream, parse_question, parse_reply
 
 
 async def _sample(handle):
@@ -85,6 +86,15 @@ async def measure_llama_profile(backend, configuration):
         raise ValueError("invalid calibration TALK result")
     record("THINK", talk.prompt, usage)
 
+    # The eighteenth probe exercises a real fitted DREAM with source-bound
+    # recall cues, not a new ordinary recognition or recall-time LLM call.
+    dream = dream_cue_calibration_input()
+    raw, usage = await _sample(backend.begin_dream(dream, admit=lambda: True, max_tokens=THINK_DEV_TOKENS))
+    parsed = parse_dream(dream, raw)
+    if parsed is None or not parsed.recall_cues:
+        raise ValueError("invalid calibration DREAM cue result")
+    record("THINK", dream.prompt, usage)
+
     # Store only the largest span observed to succeed, not 8192 as a claimed
     # measured limit. Do not silently turn this small probe into runtime budgets.
     # Only report labels actually boundary-checked by these probes. Each later
@@ -126,7 +136,7 @@ def llama_profile_preparation(directory: Path, rig: dict, *, force=False, engine
 
     # Include the protocol/probe revision in the key as well as the operator's
     # effective settings digest. Bump this tag if the measurements change.
-    signature = (f"llama-profile-v22-grounded-talk:{THINK_DEV_TOKENS}:"
+    signature = (f"llama-profile-v23-dream-cues:{THINK_DEV_TOKENS}:"
                  f"{STRUCTURED_QUESTION_TOKENS}:{STRUCTURED_QUESTION_SECONDS}:"
                  f"{configuration.settings_sha256}")
     if engine_build == SWA_FIXED_BUILD:

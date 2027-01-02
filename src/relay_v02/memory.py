@@ -41,7 +41,7 @@ from .dialogue_memory import (
     canonical_dialogue_time,
     project_dialogue_fact,
 )
-from .disclosure import SharedContext
+from .disclosure import MAX_SHARED_EXPERIENCES, SharedContext
 from .display_names import DisplayName, valid_display_names
 from .dream_experience import DreamExperience, dream_projection, related_outcome_pair
 from .experience_confidence import (
@@ -66,7 +66,13 @@ from .observations import (
 from .observed_effects import measured_effect
 from .prerequisites import item_name
 from .relationship import RELATIONSHIP_LIMIT, relationship_view
-from .semantic_recall import SemanticRecallIndex, create_indexes, dream_associations
+from .semantic_recall import (
+    SemanticRecallIndex,
+    create_indexes,
+    cue_source_digest,
+    dream_associations,
+    validate_cues,
+)
 from .shared_reply import observed_changes
 from .state import now, require, valid_id
 from .survival import FOOD_RESERVE_GOAL, HUNGER_GOAL
@@ -603,6 +609,9 @@ class Memory:
         self._dream_generation = None
         self._lock = Lock()
         self._semantic_recall = None
+        self._semantic_grant = None
+        self._semantic_session = None
+        self._semantic_pending = set()
         self._judgement_cache = OrderedDict()
         self._dialogue_sources = OrderedDict()
         self._display_seen = OrderedDict()
@@ -720,15 +729,22 @@ class Memory:
                  for row in event["names"])
             )
 
-    def _display_subject_labels(self, origin, kinds):
+    def _display_subject_labels(self, origin, kinds, observed_types=()):
         # This helper is called only after exact experience-grant verification.
         # Do not read another session, guess a subject role, or grant the
         # Knowledge record itself. Conflicting provenance is omitted.
-        output = {}
-        for role, subject in kinds.items():
-            if role not in {"item", "material", "product"}:
-                continue
-            key = self._display_key(origin, "item", subject)
+        output, conflicts = {}, set()
+        # Kind is obtained from the correlated observation, not a label
+        # guessed from the string. Crop display uses the observed block.
+        bindings = {("item", subject) for role, subject in kinds.items()
+                    if role in {"item", "material", "product"}}
+        bindings |= {("block" if role == "crop" else role, subject)
+                     for role, subject in observed_types}
+        # The crop type may also have a positively observed carried/drop
+        # item name. It changes no claim about harvesting or inventory gain.
+        bindings |= {("item", subject) for role, subject in observed_types if role == "crop"}
+        for kind, subject in sorted(bindings):
+            key = self._display_key(origin, kind, subject)
             rows = self._db.execute(
                 "SELECT id,payload FROM records WHERE kind='KNOWLEDGE' AND source='WorldBodyDisplay'"
                 " AND target_type=? LIMIT 17", (key,)).fetchall()
@@ -739,7 +755,7 @@ class Memory:
                 try:
                     payload = json.loads(raw)
                     name = DisplayName(**payload["name"])
-                    if (payload["session_id"] != origin or (name.kind, name.subject) != ("item", subject)
+                    if (payload["session_id"] != origin or (name.kind, name.subject) != (kind, subject)
                             or ident != self._display_record_id(origin, name)
                             or type(payload["sequence"]) is not int or payload["sequence"] < 0
                             or type(payload["observed_at"]) is not int or payload["observed_at"] < 0):
@@ -757,12 +773,19 @@ class Memory:
             forms = {language: next(iter(values)) for language, values in sorted(by_lang.items())[:4]
                      if len(values) == 1}
             if forms:
-                output[subject] = forms
-        return output
+                previous = output.get(subject, {})
+                # Conflicting labels for a registry spelling do not merge
+                # two types; keep only mutually compatible forms.
+                conflicts.update((subject, lang) for lang in previous.keys() & forms.keys()
+                                 if previous[lang] != forms[lang])
+                output[subject] = {lang: name for lang, name in {**previous, **forms}.items()
+                                   if (subject, lang) not in conflicts}
+        return {subject: forms for subject, forms in output.items() if forms}
 
     def _store(self, event, scope=None):
         if event.get("event_type") == "DISPLAY_NAMES_OBSERVED":
             self._store_display_names(event)
+            self._refresh_semantic_safely(event, scope)
             return
         key = event["session_id"] + ":" + event["event_id"]
         projection = _index_values(event, scope) if self._owned_scope(scope) else None
@@ -785,6 +808,7 @@ class Memory:
                 self._index_combat_judgement(key, event, scope)
         trace.emit("memory.write", kind="EXPERIENCE", event_id=event["event_id"],
                    record_id=key, session_id=event["session_id"])
+        self._refresh_semantic_safely(event, scope, indexed=projection is not None)
 
     def _index_subject_judgement(self, key, event, scope):
         # This projection is derived only from the exact recorded observed
@@ -1239,9 +1263,9 @@ class Memory:
                 results.append(fact)
         return tuple(results)
 
-    def _disclosed_experience(self, origin, event_id, session_id):
-        """Internal projection only, never the raw record."""
-        if origin == session_id:
+    def _disclosed_experience(self, origin, event_id, session_id, *, same_session=False):
+        """Internal projection only; an exact same-session grant is still historical."""
+        if origin == session_id and not same_session:
             return None
         record_id = f"{origin}:{event_id}"
         index = self._db.execute(
@@ -1259,7 +1283,9 @@ class Memory:
             return None
         view = dict(skill=projection.skill, outcome=projection.outcome,
                     reason=projection.reason, epistemic_status="REMEMBERED",
-                    scope_relationship="PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN")
+                    scope_relationship=projection.scope_relationship)
+        if projection.observed_types:
+            view["observed_types"] = [list(row) for row in projection.observed_types]
         kinds = {key: value for key, value in projection.target
                  if key in ("item", "material", "product", "kind") and observed_entity_kind(value)}
         if kinds:
@@ -1346,22 +1372,40 @@ class Memory:
         except (ValueError, TypeError, KeyError):
             return None
 
-    def _shared_recall_candidates(self, kind, disclosure, session_id):
-        # Caller holds the same Memory lock. Every row must pass the existing
-        # exact grant/projection check before becoming a lexical candidate.
+    def _shared_experience_refs(self, disclosure, session_id):
+        refs = disclosure.experience_refs
+        if disclosure.session_experiences and len(refs) < MAX_SHARED_EXPERIENCES:
+            # Only the exact current session's accepted physical records,
+            # with a bounded explicit owner opt-in. Never a dialogue grant.
+            recent = self._db.execute(
+                "SELECT session_id,event_id FROM experience_index WHERE session_id=?"
+                " AND json_valid(scope) AND json_extract(scope,'$[0]')=?"
+                " AND outcome IN ('SUCCESS','FAILED') ORDER BY at DESC,id DESC LIMIT ?",
+                (session_id, self._self_id, MAX_SHARED_EXPERIENCES),
+            ).fetchall()
+            refs = tuple(dict.fromkeys((*refs, *recent)))[:MAX_SHARED_EXPERIENCES]
+        return refs
+
+    def _shared_recall_candidates(self, kind, disclosure, session_id, *, experience_refs=None):
+        # Caller holds Memory's lock. Only a subset of the same exact grant
+        # may be prepared incrementally, never an ungranted replacement.
         if kind == "EXPERIENCE":
-            for origin, event_id in disclosure.experience_refs:
-                if origin == session_id:
+            refs = self._shared_experience_refs(disclosure, session_id)
+            for origin, event_id in refs:
+                if experience_refs is not None and (origin, event_id) not in experience_refs:
                     continue
-                row = self._disclosed_experience(origin, event_id, session_id)
+                row = self._disclosed_experience(origin, event_id, session_id, same_session=True)
                 if row is None:
                     view = self._disclosed_lifecycle(origin, event_id)
                     if view is None:
                         continue
                     topic, subjects, world = "body", (), None
+                    if origin == session_id:
+                        view["scope_relationship"] = "EARLIER_ACTION_CURRENT_STATE_UNVERIFIED"
                 else:
                     view, topic, projection = row
-                    subjects = tuple(view.get("subject", {}).values())
+                    subjects = tuple(dict.fromkeys((*view.get("subject", {}).values(),
+                                                    *(name for _, name in projection.observed_types))))
                     world = projection.observed_level if disclosure.experience_context else None
                     view.update(kind="EXPERIENCE", temporal_scope="HISTORICAL",
                                 observed_at=projection.at, observed_level=projection.observed_level)
@@ -1371,9 +1415,17 @@ class Memory:
                 if not disclosure.experience_context:
                     view.pop("observed_at", None)
                     view.pop("observed_level", None)
-                names = self._display_subject_labels(origin, view.get("subject", {}))
+                names = self._display_subject_labels(origin, view.get("subject", {}),
+                                                   view.get("observed_types", ()))
                 if names:
-                    view["display_names"] = {"source": "WorldBodyDisplay", "subjects": names}
+                    # Context's existing localized-name budget is eight
+                    # forms. Keep all validated aliases for retrieval only.
+                    visible = {}
+                    for subject, language, label in tuple((subject, language, label)
+                            for subject, forms in sorted(names.items())
+                            for language, label in sorted(forms.items()))[:8]:
+                        visible.setdefault(subject, {})[language] = label
+                    view["display_names"] = {"source": "WorldBodyDisplay", "subjects": visible}
                 yield RecallCandidate("EXPERIENCE", view, (topic,), subjects,
                     skill=view["skill"], world=world, outcome=view["outcome"],
                     timestamp=timestamp, identity=(origin, event_id),
@@ -1392,7 +1444,7 @@ class Memory:
             return tuple(row for kind in ("EXPERIENCE", "KNOWLEDGE")
                          for row in self._shared_recall_candidates(kind, disclosure, session_id))
 
-    def prepare_semantic_recall(self, candidates, encoder, *, session_id=None, generation=None):
+    def prepare_semantic_recall(self, candidates, encoder, *, session_id=None, generation=None, disclosure=None):
         # A session's explicit disclosure is prepared once before cognition;
         # raw Memory need not be scanned or embedded. Existing vectors are
         # reusable by normalized content digest, never a grant.
@@ -1403,7 +1455,45 @@ class Memory:
         index = SemanticRecallIndex(self._db, self._lock, encoder)
         added = index.prepare(candidates)
         self._semantic_recall = index
+        if isinstance(disclosure, SharedContext) and disclosure.self_id == self._self_id:
+            self._semantic_grant, self._semantic_session = disclosure, session_id
         return added
+
+    def _refresh_semantic_safely(self, event, scope, *, indexed=False):
+        try:
+            self._refresh_semantic(event, scope, indexed=indexed)
+        except (sqlite3.Error, ValueError, TypeError, RuntimeError, OSError, KeyError):
+            # Optional derived index failure must never corrupt writer progress.
+            pass
+
+    def _refresh_semantic(self, event, scope, *, indexed=False):
+        """The existing FIFO writer prepares only newly relevant digest keys.
+        Raw insert is complete even when the optional CPU index fails."""
+        index, grant, session = self._semantic_recall, self._semantic_grant, self._semantic_session
+        if index is None or grant is None:
+            return
+        origin = event["session_id"]
+        kind = event["event_type"]
+        ref = (origin, event["event_id"])
+        # Only dirty authorized records or a newly accepted label. DREAM
+        # reviews only mark pending source IDs; their next terminal drains it.
+        with self._lock:
+            pending = self._semantic_pending
+            if kind == "DISPLAY_NAMES_OBSERVED":
+                dirty = {pair for pair in grant.experience_refs if pair[0] == origin}
+                dynamic_labels = grant.session_experiences and origin == session
+            else:
+                dirty = {ref} if ref in grant.experience_refs or (
+                    grant.session_experiences and indexed and origin == session and self._owned_scope(scope)) else set()
+                dynamic_labels = False
+            if not (dirty or pending or dynamic_labels):
+                return
+            dirty |= pending
+            if dynamic_labels:
+                dirty.update(ref for ref in self._shared_experience_refs(grant, session) if ref[0] == origin)
+            rows = tuple(self._shared_recall_candidates("EXPERIENCE", grant, session, experience_refs=dirty))
+            self._semantic_pending = set()
+        index.prepare(rows)
 
     @property
     def semantic_recall_ready(self):
@@ -1452,6 +1542,9 @@ class Memory:
                 # The derived link must not outlive an unpublished review.
                 self._db.execute(
                     "DELETE FROM memory_association_evidence WHERE evidence IN "
+                    "(SELECT id FROM experience_index" + predicate + ")", parameters)
+                self._db.execute(
+                    "DELETE FROM memory_recall_cues WHERE evidence IN "
                     "(SELECT id FROM experience_index" + predicate + ")", parameters)
                 self._db.execute(
                     "UPDATE experience_index SET dream_generation=NULL,dream_session=NULL" + predicate,
@@ -1777,12 +1870,14 @@ class Memory:
                 return first, opposite
             return tuple(item for _,item in results[:RETRIEVED_LIMIT])
 
-    def review_dream_experiences(self, experiences, session_id, generation):
+    def review_dream_experiences(self, experiences, session_id, generation, *, recall_cues=()):
         """Mark only the exact still-pending presented records after a validated DREAM."""
         if (not self._valid_dream_session(session_id, generation)
                 or type(experiences) is not tuple or not 1 <= len(experiences) <= RETRIEVED_LIMIT
                 or any(type(row) is not DreamExperience or row.review_session != session_id for row in experiences)
                 or len({r.record_id for r in experiences}) != len(experiences)):
+            return False
+        if not validate_cues(recall_cues, {row.record_id for row in experiences}):
             return False
         with self._lock:
             if self._dream_session != session_id or generation < self._dream_generation:
@@ -1815,11 +1910,27 @@ class Memory:
                         "INSERT OR IGNORE INTO memory_association_evidence VALUES (?,?,?,?,?)",
                         dream_associations(expected),
                     )
+                    # Cues are derived metadata only. Digest binds the
+                    # exact shareable projection, not a new source/claim.
+                    cues = dict(recall_cues).get(expected.record_id, ())
+                    if cues:
+                        origin, event_id = expected.record_id.split(":", 1)
+                        raw = self._disclosed_experience(origin, event_id, session_id, same_session=True)
+                        if raw is None:
+                            continue
+                        view, _, _ = raw
+                        digest = cue_source_digest(expected.record_id, view)
+                        self._db.executemany(
+                            "INSERT OR IGNORE INTO memory_recall_cues VALUES (?,?,?)",
+                            ((expected.record_id, digest, cue) for cue in cues),
+                        )
             except sqlite3.Error:
                 self._db.execute("ROLLBACK TO dream_review")
                 raise
             finally:
                 self._db.execute("RELEASE dream_review")
+            if self._semantic_grant is not None:
+                self._semantic_pending.update(tuple(record_id.split(":", 1)) for record_id, _ in recall_cues)
         return True
 
     def historical_beds(self, scope):
@@ -1900,6 +2011,7 @@ class Memory:
             raise ValueError("invalid external knowledge batch")
         normalized = tuple(external.normalize(row, self._self_id) for row in rows)
         ids = tuple(external.record_key(row) for row in normalized)
+        inserted_ids = []
         with self._lock:
             if not self._db.in_transaction:
                 self._db.execute("BEGIN")
@@ -1914,6 +2026,7 @@ class Memory:
                         (ident, row["source"], json.dumps(payload, ensure_ascii=False)),
                     )
                     if inserted.rowcount == 1:
+                        inserted_ids.append(ident)
                         scope = json.dumps(row["scope"], separators=(",", ":")) if "scope" in row else ""
                         self._db.executemany("INSERT INTO external_knowledge_index VALUES (?,?,?,?,?,?,?)", (
                             (ident, row["domain"], scope, row.get("level", ""), subject, row["topic"], stamp)
@@ -1924,6 +2037,17 @@ class Memory:
                 raise
             finally:
                 self._db.execute("RELEASE external_import")
+        # Operator import is not on ordinary cognition. Prepare only newly
+        # inserted claims that are already explicitly allowed by this grant.
+        index, grant = self._semantic_recall, self._semantic_grant
+        if index is not None and grant is not None and inserted_ids:
+            try:
+                with self._lock:
+                    rows = tuple(row for ident in inserted_ids if ident in grant.knowledge_refs
+                                 if (row := self._recall_knowledge(ident)) is not None)
+                index.prepare(rows)
+            except (sqlite3.Error, ValueError, TypeError, RuntimeError, OSError, KeyError):
+                pass
         return ids
 
     def retrieve_external_knowledge(self, domain, scope, topic, subjects):
@@ -3305,6 +3429,8 @@ def memory(root, self_id, *, seed=None, seed_profile=None):
             id TEXT PRIMARY KEY REFERENCES records(id), scope TEXT NOT NULL, topic TEXT NOT NULL,
             at TEXT NOT NULL, skill TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL,
             session_id TEXT NOT NULL, event_id TEXT NOT NULL)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS experience_session_recent
+                      ON experience_index(session_id, at DESC, id DESC)""")
         db.execute("""CREATE INDEX IF NOT EXISTS experience_scope_topic_recent
                       ON experience_index(scope, topic, at DESC, id DESC)""")
         # One SQLite migration on already attributed rows only; no historical

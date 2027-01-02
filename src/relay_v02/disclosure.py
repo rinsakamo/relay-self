@@ -57,6 +57,9 @@ class SharedContext:
     # Explicitly authorize these details on the granted experience set.
     experience_context: bool = False
     live_activity: bool = False  # Optional current, bounded on-stream bodily facts, not memory.
+    # Separate explicit owner opt-in for bounded completed physical outcomes
+    # in this running session; no speech, other sessions, or inferred facts.
+    session_experiences: bool = False
 
     def __post_init__(self):
         if (not valid_id(self.self_id) or type(self.soul_version) is not str
@@ -70,6 +73,7 @@ class SharedContext:
                        for ref in self.experience_refs)
                 or len(set(self.experience_refs)) != len(self.experience_refs)
                 or type(self.experience_context) is not bool or type(self.live_activity) is not bool
+                or type(self.session_experiences) is not bool
                 or not _valid_refs(self.knowledge_refs, lambda value:
                                    fullmatch(r"external:[a-f0-9]{64}", value) is not None)
                 or not _valid_state_refs(self.understanding_refs, valid_id)

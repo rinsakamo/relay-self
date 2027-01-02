@@ -2335,7 +2335,7 @@ class Context:
         grant = self.disclosure_for(binding)
         if binding.talk is None or grant is None:
             return ()
-        return tuple(kind for kind,refs in (("EXPERIENCE",grant.experience_refs),
+        return tuple(kind for kind,refs in (("EXPERIENCE",grant.experience_refs or grant.session_experiences),
                     ("KNOWLEDGE",grant.knowledge_refs),("UNDERSTANDING",grant.understanding_refs),
                     ("WILL",grant.will_refs)) if refs)
 
@@ -2391,7 +2391,7 @@ class Context:
         rows += tuple(row for kind in ("UNDERSTANDING", "WILL")
                       for row in self._state_recall_candidates(grant, kind))
         return db.prepare_semantic_recall(rows, encoder, session_id=self.capability.perception.session_id,
-                                          generation=getattr(self.state,"generation",None))
+                                          generation=getattr(self.state,"generation",None), disclosure=grant)
 
     def _related_talk_snapshot(self, binding):
         kinds = self._talk_recall_kinds(binding)

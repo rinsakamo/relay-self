@@ -47,6 +47,7 @@ class StudioStartup:
     semantic_recall_model_dir: str | None = None
     activity: object = None  # Explicit validated normal World startup, not another Self.
     live_activity: bool = False
+    session_experiences: bool = False
 
     def __post_init__(self):
         require(type(self.world_id) is str and _WORLD.fullmatch(self.world_id) is not None,
@@ -57,13 +58,13 @@ class StudioStartup:
                 "invalid Studio phone audio")
         require(type(self.automatic_talk) is bool and type(self.talk_max_segments) is int
                 and 1 <= self.talk_max_segments <= 8, "invalid TALK configuration")
-        require(self.automatic_talk or not (self.knowledge_refs or self.understanding_refs or self.will_refs or self.experience_context),
+        require(self.automatic_talk or not (self.knowledge_refs or self.understanding_refs or self.will_refs or self.experience_context or self.session_experiences),
                 "typed recall requires AUTOMATIC TALK")
         model = self.semantic_recall_model_dir
         require(model is None or (
             self.automatic_talk and type(model) is str and model.strip() and model.isprintable()
         ), "semantic recall requires AUTOMATIC TALK and a local model directory")
-        require(type(self.live_activity) is bool
+        require(type(self.live_activity) is bool and type(self.session_experiences) is bool
                 and (self.activity is None or self.automatic_talk)
                 and (not self.live_activity or self.activity is not None), "invalid Studio activity")
         self.grant()
@@ -73,7 +74,7 @@ class StudioStartup:
             self.self_id, self.soul_version, self.experience_refs,
             "private-studio:" + self.world_id if self.relationships else None,
             self.knowledge_refs,self.understanding_refs,self.will_refs,self.experience_context,
-            self.live_activity,
+            self.live_activity, self.session_experiences,
         )
 
     @classmethod
@@ -81,7 +82,7 @@ class StudioStartup:
         require(type(data) is dict and {"world_id", "self_id", "soul_version"} <= data.keys()
                 <= {"world_id", "self_id", "soul_version", "experience_refs", "relationships", "presentation", "phone_audio",
                     "automatic_talk", "talk_max_segments", "knowledge_refs", "understanding_refs", "will_refs",
-                    "experience_context", "semantic_recall_model_dir", "live_activity"},
+                    "experience_context", "semantic_recall_model_dir", "live_activity", "session_experiences"},
                 "invalid closed Studio configuration")
         refs = data.get("experience_refs", [])
         require(type(refs) is list and all(type(row) is list for row in refs),

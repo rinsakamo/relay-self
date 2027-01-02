@@ -7,6 +7,7 @@ import pytest
 
 from relay_v02.calibration import (
     calibration_inputs,
+    dream_cue_calibration_input,
     move_intent_calibration_inputs,
     question_calibration_inputs,
     talk_calibration_input,
@@ -59,7 +60,7 @@ async def wires(build, cache):
         samples = await measure_llama_profile(f, cfg)
     finally:
         await f.close()
-    assert len(samples.samples) == len(f.wires) == 17
+    assert len(samples.samples) == len(f.wires) == 18
     return f.wires
 
 
@@ -68,6 +69,8 @@ def test_exact_full_calibration_semantics_and_cache_arms():
         return (await wires(BUILD, False), await wires(SWA_FIXED_BUILD, False),
                 await wires(SWA_FIXED_BUILD, True))
     legacy, off, on = asyncio.run(compare())
+    assert json.loads(legacy[-1]["messages"][1]["content"]) == json.loads(dream_cue_calibration_input().prompt)
+    assert "recall_cues" in legacy[-1]["response_format"]["schema"]["properties"]["result"]["properties"]
     for old, a, b in zip(legacy, off, on, strict=True):
         assert dict(a, cache_prompt=True) == b
         context, instruction = unpack(a)
@@ -133,7 +136,7 @@ def test_all_calibration_contexts_with_larger_souls_preserve_cross_level_prefix(
     selections, replies = calibration_inputs()
     move, route = move_intent_calibration_inputs()
     prompts = [*(p for p,_ in (*selections,move)),*(q.prompt for q in replies),
-               *(q.prompt for q in question_calibration_inputs()),route.prompt]
+               *(q.prompt for q in question_calibration_inputs()),route.prompt,dream_cue_calibration_input().prompt]
     for n in (16,128,512):
         soul = "素直で頑張り屋さん。" * n
         systems = []

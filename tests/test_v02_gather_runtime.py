@@ -104,9 +104,11 @@ def test_ordinary_select_gathers_only_evidenced_material(tmp_path, monkeypatch, 
                 assert not journal.ready()
             else:
                 assert ends[0]["reason"] == "OBSERVED_BLOCK_REMOVAL"
+                assert ends[0]["native_evidence"]["observed_types"] == [["block", "oak_log"]]
                 assert ends[1]["skill_id"] == "PICKUP"
                 if mode == "both":
                     assert ends[1]["reason"] == "OBSERVED_PICKUP"
+                    assert ends[1]["native_evidence"]["observed_types"] == [["item", "oak_log"]]
                     assert ends[1]["native_evidence"]["ack"] is None
                 else:
                     assert ends[1]["reason"] == "PICKUP_UNCONFIRMED"

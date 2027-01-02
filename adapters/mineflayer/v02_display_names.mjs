@@ -57,6 +57,15 @@ export function publicDisplayNames(snapshot, registry, version, extra=[]) {
       && Object.hasOwn(registry.language,alternative) ? alternative : null
     if (key) keys.set(kind+':'+id,{kind,subject:id,key})
   }
+  // A correlated LOOK sample is positive-only perception, even when
+  // nearby/hand are not otherwise ready. Its registry names are not offers.
+  const focus=snapshot.look_focus?.sample
+  if (focus?.witness) {
+    for (const e of focus.entities??[])
+      if (e.kind!=='player' && e.kind!=='item') add('entity',e.kind,registry.entitiesByName?.[e.kind])
+    for (const b of [...(focus.terrain??[]),...(focus.front_surface?[focus.front_surface]:[])])
+      if (!['air','cave_air','void_air'].includes(b.block)) add('block',b.block,registry.blocksByName?.[b.block])
+  }
   if (snapshot.readiness?.hand) {
     for (const v of snapshot.inventory??[]) if (v.count>0) add('item',v.name,registry.itemsByName?.[v.name])
   }

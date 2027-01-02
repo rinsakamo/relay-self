@@ -305,4 +305,6 @@ def related_candidates(rows, terms, previous=(), *, limit=2, source_text=None,
     if strongest >= 3 or lexical and terms <= recognized or semantic is None or not eligible:
         return contextual_lexical()
     approximate = semantic(tuple(eligible), semantic_text or source_text, limit=limit)
+    if lexical and approximate and approximate[0].projection.get("retrieval_basis") == "DREAM_CUE_CANDIDATE":
+        return contextual_lexical()
     return approximate or contextual_lexical()

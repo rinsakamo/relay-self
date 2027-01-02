@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .creation import corroborates_creation, placement_product
-from .observations import LIMITS, observed_entity_kind
+from .observations import LIMITS, observed_block_name, observed_entity_kind
 from .observed_effects import measured_effect
 from .walk import FRONTIER_DISTANCE, MOVE_DESTINATION_MAX_SEGMENTS, frontier_control, subject_target
 
@@ -26,6 +26,7 @@ class DreamExperience:
     observed_level: str | None = None
     # Verified experiments are distinct from ordinary physical terminals.
     verification: tuple = ()
+    observed_types: tuple = ()
 
     def view(self):
         result = dict(record_id=self.record_id, skill=self.skill, operation=self.operation,
@@ -39,6 +40,8 @@ class DreamExperience:
             result["facts"] = dict(self.facts)
         if self.verification:
             result["verification"] = dict(self.verification)
+        if self.observed_types:
+            result["observed_types"] = [list(row) for row in self.observed_types]
         return result
 
 
@@ -57,6 +60,23 @@ def _bounded_pair(value):
 def _ordered_native_evidence(evidence):
     seq = tuple(evidence.get(key) for key in ("before", "ack", "after"))
     return all(type(n) is int for n in seq) and 0 <= seq[0] < seq[1] < seq[2]
+
+
+def observed_types_projection(operation, outcome, evidence):
+    """Concrete types retained by Action only after matching its receipt.
+    Reject malformed, out-of-kind, nonterminal and opaque target data."""
+    allowed = {"DIG": {"block"}, "ACQUIRE": {"item"}, "HARVEST": {"crop"}, "LOOK": {"block", "entity"}}
+    rows = evidence.get("observed_types")
+    if (outcome != "SUCCESS" or operation not in allowed
+            or not _ordered_native_evidence(evidence)
+            or not isinstance(evidence.get("native_session"), str)
+            or not evidence["native_session"] or type(rows) is not list
+            or not 1 <= len(rows) <= (23 if operation == "LOOK" else 1)
+            or not all(type(row) is list and len(row) == 2 and type(row[0]) is str and row[0] in allowed[operation]
+                       and (observed_entity_kind(row[1]) if row[0] == "entity"
+                            else observed_block_name(row[1])) for row in rows)):
+        return ()
+    return tuple(dict.fromkeys(tuple(row) for row in rows))
 
 
 def dream_projection(record_id, event, skill, outcome, reason, at, session_id, review_session, level):
@@ -138,12 +158,20 @@ def dream_projection(record_id, event, skill, outcome, reason, at, session_id, r
                      ("hunger_after", readings[1][0]), ("inventory_after", readings[1][1]))
     elif skill == "SLEEP":
         target = (("kind", "bed"),)
+    observed_types = observed_types_projection(operation, outcome, evidence)
+    if observed_types and operation == "DIG":
+        target = (("material", observed_types[0][1]),)
+    elif observed_types and operation == "ACQUIRE":
+        target = (("item", observed_types[0][1]),)
+    elif observed_types and operation == "HARVEST":
+        target = (("kind", observed_types[0][1]),)
     return DreamExperience(
         record_id, skill, operation, outcome, reason, at,
         "EARLIER_ACTION_CURRENT_STATE_UNVERIFIED" if session_id == review_session
         else "PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN",
         review_session, target, facts,
         level if isinstance(level, str) and re.fullmatch(r"[a-z0-9_.-]{1,48}:[a-z0-9_./-]{1,64}", level) else None,
+        observed_types=observed_types,
     )
 
 

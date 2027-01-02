@@ -57,6 +57,9 @@ class FakeLlama(LlamaBackend):
         answer = "A" if select else '{"result":{"reply":"OK"},"understanding_delta":null}'
         if context.get("talk"):
             answer = '{"next":"END","say":{"kind":"UNKNOWN_PAST","refs":[],"speech":"まだ確認できないな。"}}'
+        elif context["profile"] == "DREAM":
+            answer = json.dumps({"result": {"evaluated_ids": [], "evaluated_experience_refs": list(context["experiences"]),
+                               "changes": [], "recall_cues": [{"ref": "exp:1", "cues": ["パンを食べた経験"]}]}})
         elif context["profile"] == "THINK_QUESTION":
             answer = '{"result":{"question":"Is the evidence sufficient?","hypotheses":[],"intent":{"kind":"REFLECT"}}}'
         return {
@@ -91,20 +94,20 @@ def test_startup_measures_then_reuses_across_individuals_and_recalibrates(tmp_pa
     async def all_cases():
         await case(roots[0], profile)
         await case(roots[1], profile)
-        assert len(backend.probes) == 17
+        assert len(backend.probes) == 18
         await case(roots[1], replace(profile, force=True))
-        assert len(backend.probes) == 34
+        assert len(backend.probes) == 36
         await case(
             roots[1], llama_profile_preparation(tmp_path / "profiles", {**RIG, "gpu": "other"})
         )
-        assert len(backend.probes) == 51
+        assert len(backend.probes) == 54
 
     asyncio.run(all_cases())
     assert measured[0] == measured[1]
     assert measured[0].stable_context_tokens == 74
     assert [s.kind for s in measured[0].samples] == (
         ["SELECT"] * 4 + ["THINK"] * 4 + ["QUESTION"] * 3
-        + ["STRUCTURED_QUESTION"] * 2 + ["QUESTION", "SELECT", "QUESTION", "THINK"]
+        + ["STRUCTURED_QUESTION"] * 2 + ["QUESTION", "SELECT", "QUESTION", "THINK", "THINK"]
     )
     assert all(s.response_ms > 0 for s in measured[0].samples)
     assert "not in calibration" not in str(backend.probes)
@@ -271,7 +274,7 @@ def test_representative_calibration_uses_real_context_and_the_exact_presented_la
         assert all(key in json.dumps(body["response_format"]) for key in request.presented_ids)
 
 
-@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13, 14, "15-external", "15-structured", 16, 17, 18, 21])
+@pytest.mark.parametrize("revision", [1, 2, 3, 4, 6, 11, 13, 14, "15-external", "15-structured", 16, 17, 18, 21, 22])
 def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revision):
     from hashlib import sha256
 
@@ -290,10 +293,10 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
                    16: "llama-profile-v16-structured-question-external-knowledge",
                    17: "llama-profile-v17-structured-question-knowledge-purpose",
                    18: "llama-profile-v18-move-intent-direction-uncertainty",
-                   21: "llama-profile-v21-brace-crisis"}.get(
+                   21: "llama-profile-v21-brace-crisis", 22: "llama-profile-v22-grounded-talk"}.get(
             revision, f"llama-profile-v{revision}"
         )
-        structured = "512:20:" if revision in ("15-structured", 16, 17, 18, 21) else ""
+        structured = "512:20:" if revision in ("15-structured", 16, 17, 18, 21, 22) else ""
         old_key = f"{old_tag}:{THINK_DEV_TOKENS}:{structured}{RIG['settings_sha256']}"
         old = replace(current, settings_sha256=sha256(old_key.encode()).hexdigest())
         stale = Measurements(
@@ -304,16 +307,16 @@ def test_old_probe_reports_stay_intact_but_never_activate_b_only(tmp_path, revis
         profile.store.save(old, stale)
         previous_bytes = profile.store.path(old).read_bytes()
         result = await profile.prepare(backend)
-        assert len(backend.probes) == 17 and await profile.prepare(backend) == result
-        assert len(backend.probes) == 17 and result.select_identifiers == ("A", "B", "C", "D", "E")
+        assert len(backend.probes) == 18 and await profile.prepare(backend) == result
+        assert len(backend.probes) == 18 and result.select_identifiers == ("A", "B", "C", "D", "E")
         assert profile.store.load(old) == stale
         assert profile.store.path(old).read_bytes() == previous_bytes
         assert profile.store.path(old) != profile.store.path(current)
-        from relay_v02.calibration import talk_calibration_input
+        from relay_v02.calibration import dream_cue_calibration_input, talk_calibration_input
         assert [s.input_chars for s in result.samples] == [
             len(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
-            for row in backend.probes[:-1]
-        ] + [len(talk_calibration_input().prompt)]
+            for row in backend.probes[:-2]
+        ] + [len(talk_calibration_input().prompt), len(dream_cue_calibration_input().prompt)]
         await backend.close()
 
     asyncio.run(case())
@@ -328,7 +331,7 @@ def test_observed_span_can_cover_first_long_case_but_not_its_own_full_output(tmp
             response = super()._http(path, payload)
             if path == "/v1/chat/completions":
                 # Explicit synthetic counters, never estimates based on characters.
-                counts = (180, 360, 690, 520, 240, 450, 1000, 1340, 300, 1200, 2000, 1000, 1300, 1450, 800, 500, 580)
+                counts = (180, 360, 690, 520, 240, 450, 1000, 1340, 300, 1200, 2000, 1000, 1300, 1450, 800, 500, 580, 590)
                 response["usage"]["prompt_tokens"] = counts[len(self.probes) - 1]
             return response
 
@@ -429,7 +432,7 @@ def test_incomplete_new_profile_never_reuses_legacy_question_ceiling(tmp_path):
                                    Sample("QUESTION", 26, 18, 1)), 100)
             profile.store.save(current, missing)
             measured = await profile.prepare(backend)
-            assert len(backend.probes) == 17 and measured.question_context_tokens is not None
+            assert len(backend.probes) == 18 and measured.question_context_tokens is not None
             assert profile.store.load(current) == measured
         finally:
             await backend.close()
@@ -498,8 +501,8 @@ def test_will_calibration_reserves_typed_output_without_weakening_length_guard(t
                 assert not list(tmp_path.glob("*.json"))
             else:
                 result = await profile.prepare(backend)
-                assert backend.reservations == [1]*4 + [256]*7 + [STRUCTURED_QUESTION_TOKENS]*2 + [256, 1, 256, 256]
-                assert [s.kind for s in result.samples[-9:-1]] == ["QUESTION"]*3 + ["STRUCTURED_QUESTION"]*2 + ["QUESTION", "SELECT", "QUESTION"]
+                assert backend.reservations == [1]*4 + [256]*7 + [STRUCTURED_QUESTION_TOKENS]*2 + [256, 1, 256, 256, 256]
+                assert [s.kind for s in result.samples[-10:-2]] == ["QUESTION"]*3 + ["STRUCTURED_QUESTION"]*2 + ["QUESTION", "SELECT", "QUESTION"]
         finally:
             await backend.close()
 
@@ -567,7 +570,7 @@ def test_v21_changes_combat_goal_select_and_keeps_other_v20_wire(tmp_path, monke
         await backend.connect()
         try:
             measured = await llama_profile_preparation(tmp_path, RIG).prepare(backend)
-            assert len(measured.samples) == len(backend.payloads) == 17
+            assert len(measured.samples) == len(backend.payloads) == 18
             return backend.payloads
         finally:
             await backend.close()
@@ -590,7 +593,7 @@ def test_v21_changes_combat_goal_select_and_keeps_other_v20_wire(tmp_path, monke
     retreat = [row for row in combat["options"].values()
                if isinstance(row, dict) and row.get("action_motive") == "RETREAT"]
     assert retreat and all(row["skill"]["profile"] == "AUTOMATIC" for row in retreat)
-    select, question = payloads[-3:-1]
+    select, question = payloads[-4:-2]
     assert select["messages"][1]["content"] == selection[0] and select["max_tokens"] == 1
     assert question["messages"][1]["content"] == request.prompt and question["max_tokens"] == 256
     select_context = json.loads(selection[0])
@@ -608,7 +611,7 @@ def test_v21_changes_combat_goal_select_and_keeps_other_v20_wire(tmp_path, monke
     assert not request.action_refs and not request.structured_output
 
 
-@pytest.mark.parametrize("failed_probe", [15, 16, 17])
+@pytest.mark.parametrize("failed_probe", [15, 16, 17, 18])
 def test_v18_partial_append_never_publishes_profile(tmp_path, failed_probe):
     class InvalidAppend(FakeLlama):
         def _http(self, path, payload=None):
@@ -624,7 +627,7 @@ def test_v18_partial_append_never_publishes_profile(tmp_path, failed_probe):
         await backend.connect()
         try:
             profile = llama_profile_preparation(tmp_path, RIG)
-            with pytest.raises(ValueError, match="invalid calibration QUESTION|invalid calibration TALK|valid terminal result"):
+            with pytest.raises(ValueError, match="invalid calibration QUESTION|invalid calibration TALK|invalid calibration DREAM cue|valid terminal result"):
                 await profile.prepare(backend)
             assert len(backend.probes) == failed_probe
             assert not list(tmp_path.glob("*.json"))

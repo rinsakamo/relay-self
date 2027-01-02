@@ -778,6 +778,14 @@ class MineflayerSnapshot:
                     allowed.update(("item", row.item) for row in objects.drops if row.item)
             if objects is not None:
                 allowed.update(("block", row.block) for row in objects.current_blocks)
+            focus = self.look_focus
+            if focus is not None and focus.witness is not None:
+                allowed.update(("entity", row.kind) for row in focus.entities
+                               if row.kind not in ("player", "item"))
+                allowed.update(("block", row.block) for row in focus.terrain
+                               if row.block not in ("air", "cave_air", "void_air"))
+                if focus.front_surface is not None:
+                    allowed.add(("block", focus.front_surface.block))
             if (not valid_display_names(self.display_names) or self.actor is None or self.health <= 0
                     or any((row.kind, row.subject) not in allowed for row in self.display_names)):
                 raise MineflayerAdapterProtocolError("unobserved public display name")

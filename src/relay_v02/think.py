@@ -596,6 +596,7 @@ class DreamResult:
     evaluated_ids: tuple[str, ...]
     changes: tuple[UnderstandingDelta, ...]
     evaluated_experience_refs: tuple[str, ...] = ()
+    recall_cues: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def _object(pairs):
@@ -1051,7 +1052,7 @@ def parse_dream(source, raw):
         fields = {"evaluated_ids", "changes"}
         if experience:
             fields.add("evaluated_experience_refs")
-        if not isinstance(main, dict) or set(main) != fields:
+        if not isinstance(main, dict) or not fields <= set(main) <= fields | ({"recall_cues"} if experience else set()):
             return None
         ids, changes = main["evaluated_ids"], main["changes"]
         if (
@@ -1068,6 +1069,17 @@ def parse_dream(source, raw):
         operations = tuple(_operation(op, review=True) for op in changes)
         if experience and any(op.op != "ADD" and op.entry_id not in source.presented_ids for op in operations):
             return None
-        return DreamResult(source, tuple(ids), operations, tuple(aliases))
+        # Optional bounded metadata in the already existing DREAM L2 result.
+        # Old saved/fixture results with no cues remain valid.
+        from .semantic_recall import validate_cues
+
+        cues = main.get("recall_cues", [])
+        if (type(cues) is not list or not all(type(row) is dict and set(row) == {"ref", "cues"}
+                and type(row["ref"]) is str and type(row["cues"]) is list for row in cues)):
+            return None
+        cues = tuple((row["ref"], tuple(row["cues"])) for row in cues)
+        if not validate_cues(cues, set(experience)):
+            return None
+        return DreamResult(source, tuple(ids), operations, tuple(aliases), cues)
     except (ValueError, TypeError, RecursionError):
         return None

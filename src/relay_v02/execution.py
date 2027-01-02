@@ -2374,6 +2374,11 @@ class Execution:
         # reviewed. Preserve direct original source references in the resulting
         # Understanding; these are historical, not current action authority.
         experiences = tuple(experience_refs[alias] for alias in evaluated)
+        from .semantic_recall import validate_cues
+
+        if not validate_cues(reply.recall_cues, set(experience_refs)):
+            return Result(ref, "FAILED", "DREAM_REJECTED")
+        cues = tuple((experience_refs[alias].record_id, phrases) for alias, phrases in reply.recall_cues)
         provenance = dict(session_id=ref.session_id, run_id=ref.run_id, request_id=ref.request_id,
                           opening_sequence=source.opening_sequence, input_sequence=source.input_sequence)
         if experiences:
@@ -2384,7 +2389,8 @@ class Execution:
                 source.revision, source.presented_ids, reply.evaluated_ids, reply.changes, provenance,
             )
             if experiences and not cap.memory.review_dream_experiences(
-                    experiences, p.session_id, state.dream_review_generation):
+                    experiences, p.session_id, state.dream_review_generation,
+                    **({"recall_cues": cues} if cues else {})):
                 raise ValueError("DREAM evidence no longer eligible")
         except (ValueError, sqlite3.Error):
             # A failed evidence update cannot leave an unbound new understanding.

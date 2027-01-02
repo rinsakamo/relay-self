@@ -201,6 +201,12 @@ def test_live_look_is_selectable_once_and_ack_never_proves_sight(tmp_path, monke
                 assert [row["kind"] for row in facts["entities"]] == (
                     ["sheep"] if mode in ("passed", "partial", "wall", "terrain") else []
                 )
+                expected_types = ([["entity","sheep"]] if mode in ("passed","partial","wall","terrain") else [])
+                if mode in ("wall","wall-only"):
+                    expected_types.append(["block","stone"])
+                if mode in ("terrain","terrain-only"):
+                    expected_types.append(["block",TERRAIN_CHEST["block"]])
+                assert result["native_evidence"].get("observed_types", []) == expected_types
                 if mode in ("wall", "wall-only"):
                     assert facts["front_surface"] == dict(block="stone", x=1, y=65, z=-1, distance=2)
                 else:

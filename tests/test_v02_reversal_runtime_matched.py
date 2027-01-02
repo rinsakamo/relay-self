@@ -183,6 +183,9 @@ def test_matched_same_cell_reversals_bring_review_without_losing_physical_choice
             await asyncio.sleep(.02)
             ended = [e for e in events(session, "RUN_ENDED") if e["skill_id"] in ("DIG", "PLACE")]
             assert [e["outcome"] for e in ended] == ["SUCCESS"] * len(before)
+            for e in ended:
+                if e["operation"] == "DIG":
+                    assert e["native_evidence"]["observed_types"] == [["block", material]]
             assert len(body.edits) == len(before)
             assert [kind for kind, _, _ in body.edits] == [
                 "PLACE" if i % 2 == 0 else "DIG" for i in range(len(body.edits))

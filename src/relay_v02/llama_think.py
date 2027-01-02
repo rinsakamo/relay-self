@@ -683,6 +683,15 @@ def dream_payload(source: DreamInput, *, model: str, max_tokens: int) -> dict:
             "type": "array", "items": {"enum": aliases}, "minItems": len(aliases), "maxItems": len(aliases),
         }
         result["required"].append("evaluated_experience_refs")
+        from .semantic_recall import MAX_RECALL_CUE_CHARS, MAX_RECALL_CUES
+
+        result["properties"]["recall_cues"] = {
+            "type": "array", "maxItems": len(aliases),
+            "items": _record(ref={"enum": aliases}, cues={
+                "type": "array", "minItems": 1, "maxItems": MAX_RECALL_CUES,
+                "items": _bounded_text(MAX_RECALL_CUE_CHARS),
+            }),
+        }
         instructions += (
             " Review every supplied experiences reference and list its exact alias once in"
             " result.evaluated_experience_refs. Use [] in evaluated_ids if there are no Understanding subjects."
@@ -695,5 +704,11 @@ def dream_payload(source: DreamInput, *, model: str, max_tokens: int) -> dict:
             " Preserve counterexamples and note the conditions needed to test applicability again."
             " Do not infer a universal rule, current target or permission. ADD only when justified;"
             " if no Understanding IDs are supplied, ADD is the only allowed change. [] is valid."
+            " Also return recall_cues: [{ref: supplied experience alias, cues: [short search phrase]}]."
+            " Use up to three brief concepts, paraphrases or possible recall questions per original,"
+            " in Self's language. Preserve the action, subject, negation and source."
+            " Only cues supported by that single experience; no other source, private IDs,"
+            " place details, speculation, invented result or new facts. Cues are search hints only."
+            " Use [] or omit if there is nothing useful. Keep the entire output within the token limit."
         )
     return _payload(source.prompt, instructions, schema, model, max_tokens)

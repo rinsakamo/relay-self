@@ -4,6 +4,8 @@ E13 expands E12's same selected Topic/Audience snapshot. It neither replaces
 Memory nor adds a planner or L1 inference. An owner-supplied disclosure
 remains the sole permission; the normal TALK lookup stays bounded to at most
 32 experience + 32 knowledge + 32 understanding + 32 Will exact references.
+The experience bound includes any explicitly authorized same-session
+completed physical experiences (see below).
 No global scan, model call, or knowledge injection on every L1. The result
 can contain at most two projections and is reused throughout one TALK episode.
 
@@ -13,14 +15,16 @@ can contain at most two projections and is reused throughout one TALK episode.
    unknown modifier: mark that retrieval as a lexical candidate rather than
    proven identity (including when the more specific name is not granted).
 2. Pre-index the current session's authorized typed candidate projections
-   before the ordinary cognition loop. A versioned digest-keyed vector index
+   before the ordinary cognition loop, then incrementally encode only newly
+   accepted permitted projections on the existing Memory writer. A versioned digest-keyed vector index
    resides in the same SQLite Memory; no raw record changes or new permission.
    Ineligible rows are not encoded as search input. The cached vector is
    reusable only when a freshly verified projection yields the same text.
 3. In the approximate fallback, compute at most one query vector on CPU
    using selected Topic + its originating Perception speech. Same-viewer
    correlated recent words retain their lexical tie-only purpose. Search
-   candidates by cosine similarity; one bounded association neighbor may
+   candidates by cosine similarity with a bounded scarcity-weighted Unicode
+   2/3-gram supplement. One bounded association neighbor may
    outrank the second semantic seed only when separately relevant, and its
    supporting source and target both are granted. No second hop, identity
    inference, same-world assertion, or unapproved data disclosure.
@@ -31,11 +35,16 @@ can contain at most two projections and is reused throughout one TALK episode.
    evidence is immutable, derived and reviewed once; repeated independent
    observations strengthen the link and its recall weight weakens lazily
    with a 30-day half-life. These are **reviewed observable typed links**, not
-   an invented taxonomy or LLM-generated world law. Unpublished DREAM review
-   recovery removes its derived links atomically. Different session/world
+   an invented taxonomy or LLM-generated world law. An ordinary DREAM
+   completion may also include up to three short recall cues per presented
+   experience. The same transaction binds them to the exact original
+   projection digest. If direct lexical/semantic candidates are absent, use
+   cue similarity only with positive original-content similarity. Never
+   expose cue text to L2 or make it a new fact or disclosure grant.
+   Unpublished DREAM review recovery removes the derived links and cues atomically. Different session/world
    details remain historical/unknown; level is not persistent world identity.
 5. Context Compiler emits the original approved projection with an optional
-   LEXICAL / SEMANTIC / ASSOCIATIVE_CANDIDATE retrieval hint, never the
+   LEXICAL / SEMANTIC / ASSOCIATIVE / DREAM_CUE_CANDIDATE retrieval hint, never the
    vector, raw ID, rank, weight or a new truth claim. Epistemic status remains
    unchanged (experience and external knowledge differ). Same Self/Soul and
    speaker/audience remain separate. L2 should hedge when the candidate does
@@ -99,11 +108,46 @@ print("BEKKO_CPU_READY")
 ' /path/to/verified/bekko
 ```
 
-This candidate only pre-indexes currently granted rows at session startup.
-It does not yet implement a DB-wide authorized ANN index, a hierarchical
-taxonomy learned from arbitrary DREAM prose, or automatic whole-Memory
-permission; these would require separate design. Synthetic thresholds
-are provisional. A known false semantic result must remain uncertain.
+## Same-day memory
+
+Recording and recall do not wait for DREAM. The accepted Memory writer
+stores each scoped event and makes its typed fields available to lexical
+recall immediately after insertion; optional CPU vectors are prepared by
+the same writer, not at each L1 or as a new L2. An in-flight FIFO write
+does not claim persistence before completion. Names, source and current
+speaker claims remain distinct; historical results do not establish
+current Body state. DIG/PICKUP use exact matched gathering type observations,
+HARVEST the corroborated crop, and LOOK the actual positive focus types.
+Older opaque terminals without such evidence stay unknown in that field.
+
+Exact same-session event grants now work for typed TALK recall. To allow
+only this session's bounded, completed **physical** experiences to enter
+a closed Studio's grant without knowing IDs in advance, an owner can
+explicitly opt in:
+
+```toml
+[studio_private]
+automatic_talk = true
+session_experiences = true   # default false; no raw speech or other-session grant
+experience_context = true   # independent permission to share time/level
+```
+
+The existing maximum of 32 experiences includes the explicitly supplied
+references first, then current-session candidates if slots remain. No
+public/world-local route inherits this private Studio permission. Explicit
+previous-world experience grants are still required. Cue ranking additionally
+requires the original's context-enabled grant; no cue text is spoken.
+Knowledge is instantly typed/unverified; current DREAM reviews physical
+experience and Understanding, not standalone imported Knowledge. Existing
+forgetting of evidence-based association applicability is unchanged.
+No fixed daily timer, second memory DB, extra LLM, DB-wide scan/embedding,
+or fixed vocabulary is introduced. Light SPLADE remains unadopted.
+
+The existing seventeen formal llama.cpp probes retain their sequence;
+a new eighteenth DREAM cue probe uses the ordinary Context/wire and a new
+profile key. Old saved profiles remain valid historical reports, not
+measurements of the new wire. Real-model qualification is separate from
+the CPU/mock suite. Synthetic thresholds are provisional.
 
 Run isolated tests with:
 ```bash

@@ -607,3 +607,32 @@ def move_intent_calibration_inputs():
     if request is None or request.structured_output or request.action_refs:
         raise ValueError("direction uncertainty QUESTION calibration input unavailable")
     return (prompt, tuple(options)), request
+
+
+
+def dream_cue_calibration_input():
+    """Append one ordinary DREAM context; preserve all prior seventeen probes."""
+    from .decision import Candidate, Goal, Skill
+    from .dream_experience import DreamExperience
+
+    self_id, session = _id(800), _id(801)
+    experience = DreamExperience(
+        f"{_id(802)}:{_id(803)}", "EAT", "EAT", "SUCCESS", "OBSERVED_CONSUMPTION",
+        "2026-12-01T00:00:00+00:00", "PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN",
+        session, target=(("item", "bread"),),
+        facts=(("hunger_before", 12), ("hunger_after", 16)),
+        observed_level="minecraft:overworld",
+    )
+    owner = SimpleNamespace(self_id=self_id, session_id=session, body_epoch=1, body_sequence=5)
+    state = SimpleNamespace(generation=2, understanding=_notes(()),
+                            soul=Soul("わたしは経験を慎重に振り返る。"))
+    goal = Goal("recovery:RECOVER:self", .4, "回復したい", 4)
+    candidate = Candidate(Skill("DREAM", "THINK", "Resting", "rest:4", profile="THINK"),
+                          goal.goal_id, goal.strength)
+    cap = SimpleNamespace(perception=owner, memory=SimpleNamespace(dream_candidates=lambda *_: (experience,)),
+                          goals={goal.goal_id: goal}, rest_opening=4, dream=lambda: candidate,
+                          current=lambda: {"health": 12, "stationary": 1, "resting": 1})
+    request = Context(state, cap).compile_dream(candidate, Ref(self_id, session, _id(804), _id(805)), 4096)
+    if request is None or len(request.experience_refs) != 1:
+        raise ValueError("ordinary DREAM cue calibration context unavailable")
+    return request

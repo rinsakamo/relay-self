@@ -11,7 +11,7 @@ from re import escape, finditer, fullmatch, search
 from .chat import MAX_CHAT_CHARS, SpeakingOpportunity, SpeechBinding, valid_text
 from .disclosure import SharedContext
 from .display_names import valid_localized_name
-from .observations import observed_entity_kind, valid_value
+from .observations import observed_block_name, observed_entity_kind, valid_value
 
 # This is the audience's positive, bounded live projection, not another Body
 # state store. New safe measurement fields can extend this disclosure contract.
@@ -71,7 +71,7 @@ OBSERVED_LABELS = ("【観測経験】", "[OBSERVED EXPERIENCE]")
 # must not become shareable merely because their field name ends in before/after.
 SHARED_MEASUREMENTS = frozenset(("hunger", "inventory", "material", "product", "cell"))
 SHARED_CHANGE_ATTRIBUTES = SHARED_MEASUREMENTS - {"cell"} | {"cell_occupancy"}
-RETRIEVAL_BASES = (None, "LEXICAL_CANDIDATE", "SEMANTIC_CANDIDATE", "ASSOCIATIVE_CANDIDATE")
+RETRIEVAL_BASES = (None, "LEXICAL_CANDIDATE", "SEMANTIC_CANDIDATE", "ASSOCIATIVE_CANDIDATE", "DREAM_CUE_CANDIDATE")
 
 
 def validate_chat_expressions(choices):
@@ -154,6 +154,8 @@ class SharedObservation:
     temporal_scope: str | None = None
     display_names: tuple[tuple[str, str, str], ...] = ()
     retrieval_basis: str | None = None
+    observed_types: tuple[tuple[str, str], ...] = ()
+    scope_relationship: str = "PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN"
 
     def __post_init__(self):
         if (self.retrieval_basis not in RETRIEVAL_BASES
@@ -166,9 +168,18 @@ class SharedObservation:
                     "item", "material", "product", "kind"
                 ) and observed_entity_kind(row[1]) for row in self.subject)
                 or len({row[0] for row in self.subject}) != len(self.subject)
+                or self.scope_relationship not in ("PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN",
+                                                    "EARLIER_ACTION_CURRENT_STATE_UNVERIFIED")
+                or type(self.observed_types) is not tuple or len(self.observed_types) > 23
+                or not all(type(row) is tuple and len(row) == 2
+                           and type(row[0]) is str and row[0] in {"block", "crop", "entity", "item"}
+                           and (observed_entity_kind(row[1]) if row[0] == "entity"
+                                else observed_block_name(row[1])) for row in self.observed_types)
+                or len(set(self.observed_types)) != len(self.observed_types)
                 or type(self.display_names) is not tuple or len(self.display_names) > 8
                 or not all(type(row) is tuple and len(row) == 3
-                           and row[0] in {v for k, v in self.subject if k in {"item","material","product"}}
+                           and row[0] in ({v for k, v in self.subject if k in {"item","material","product"}}
+                                          | {v for _, v in self.observed_types})
                            and valid_localized_name(row[1], row[2]) for row in self.display_names)
                 or len({(row[0], row[1]) for row in self.display_names}) != len(self.display_names)
                 or not all(type(row) is tuple and len(row) == 3 and _attribute(row[0])
@@ -201,16 +212,20 @@ class SharedObservation:
                    tuple(row.get("subject", {}).items()),
                    tuple((k, v["before"], v["after"]) for k, v in row.get("changes", {}).items()),
                    row.get("observed_level"), row.get("observed_at"), row.get("temporal_scope"), display,
-                   row.get("retrieval_basis"))
+                   row.get("retrieval_basis"),
+                   tuple(tuple(pair) for pair in row.get("observed_types", ())),
+                   row.get("scope_relationship", "PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN"))
 
     def view(self):
         row = dict(ref=self.ref, skill=self.skill, outcome=self.outcome, reason=self.reason,
                    epistemic_status="REMEMBERED",
-                   scope_relationship="PAST_SESSION_CURRENT_WORLD_BODY_UNKNOWN")
+                   scope_relationship=self.scope_relationship)
         if self.retrieval_basis is not None:
             row["retrieval_basis"] = self.retrieval_basis
         if self.subject:
             row["subject"] = dict(self.subject)
+        if self.observed_types:
+            row["observed_types"] = [list(pair) for pair in self.observed_types]
         if self.changes:
             row["changes"] = {k: {"before": a, "after": b} for k, a, b in self.changes}
         if self.display_names:

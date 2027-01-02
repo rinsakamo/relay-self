@@ -191,6 +191,8 @@ def test_c_wheat_uses_real_goal_selection_and_existing_journal(tmp_path, monkeyp
                 assert facts["site"] == TARGET and "inventory_gain" not in facts
                 if operation == "SOW":
                     assert facts["seed_count"] == [3, 2]
+                else:
+                    assert result["native_evidence"]["observed_types"] == [["crop", "wheat"]]
             else:
                 assert result["reason"] == "HOLD" and result["outcome"] == "UNKNOWN"
                 assert state == "PREPARED_UNRESOLVED" and not journal.ready()
@@ -318,6 +320,7 @@ def test_runtime_selects_independent_crop_without_native_stock_preference(tmp_pa
             result=events(session,"RUN_ENDED")[0]
             assert result["outcome"]=="SUCCESS"
             assert result["target"].endswith("#carrot") and journal.ready()
+            assert result["native_evidence"]["observed_types"] == [["crop", "carrot"]]
             assert child.sent==[(AGRO_EFFECTS["HARVEST"], result["target"])]
         finally:
             stop.set()

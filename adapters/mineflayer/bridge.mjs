@@ -145,15 +145,15 @@ function emitObservation (kind, requestId = undefined, goneId = undefined, atHom
       enrichObservedObjects(snapshot, items, seq, columns.level(), columns.epoch(), sight)
       if (kind === 'respawn') delete snapshot.observed_objects
     } else if (kind === 'surroundings') return
-    if (spawned && pulseReady && kind !== 'respawn' && config.version) {
-      const names = publicDisplayNames(snapshot, bot.registry, config.version, clientDisplayLanguages)
-      if (names.length) snapshot.display_names = names
-    }
     if (look) {
       const ready = kind !== 'respawn' && kind !== 'forcedMove' && kind !== 'death' &&
         lookAvailable()
       const view = kind === 'probe' ? look.read(requestId, seq, ready, sight?.frontSurface) : ready ? look.view() : null
       if (view) snapshot.look_focus = view
+    }
+    if (spawned && pulseReady && kind !== 'respawn' && config.version) {
+      const names = publicDisplayNames(snapshot, bot.registry, config.version, clientDisplayLanguages)
+      if (names.length) snapshot.display_names = names
     }
     const lifeReady = bed && spawned && pulseReady && snapshot.health > 0
     if (bed && (!lifeReady || lastLifeTick === null)) snapshot.time = null
